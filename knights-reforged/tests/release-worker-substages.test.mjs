@@ -69,6 +69,28 @@ for(const mode of ['success','one_byte_above_limit'])test('successful preparatio
  assert.equal(result.stdout,'Private release verification completed. No source database was changed.\n');assert.deepEqual(result.trace,successTrace);
 });
 
+test('the checker can borrow early-stage time and still finish cleanup before reporting',()=>{
+ const result=run('checker_borrowed_time');
+ assert.equal(result.status,0);assert.equal(result.stderr,'');
+ assert.equal(result.diagnostics[0].timeout_ms,900000);
+ assert.deepEqual(result.trace,successTrace);
+});
+
+test('slow preparation and restore clamp the checker deadline and leave time for reconciliation',()=>{
+ const result=run('checker_shared_limit');
+ assert.equal(result.status,0);assert.equal(result.stderr,'');
+ assert.equal(result.diagnostics[0].timeout_ms,610000);
+ assert.deepEqual(result.trace,successTrace);
+});
+
+test('a checker result at the shared cutoff fails closed without reconciliation or a report',()=>{
+ const result=run('checker_shared_expiry',{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});
+ assert.equal(result.status,1);assert.equal(result.stdout,'');
+ assert.equal(result.stderr,'Private release verification failed at copy-migrations-and-preservation'+suffix);
+ assert.equal(result.diagnostics[0].timeout_ms,610000);
+ assert.deepEqual(result.trace,[...verifiedTrace.slice(0,verifiedTrace.indexOf('copy-migration-check')+1),...cleanup]);
+});
+
 test('existing independent population requires its public key before backup or restore allocation',()=>{
  const result=run('world_missing_key');assert.equal(result.status,1);assert.equal(result.stdout,'');
  assert.equal(result.stderr,'Private release verification failed at read-only-source-status'+suffix);assert.deepEqual(result.trace,source);
@@ -197,11 +219,13 @@ for(const [mode,category,exitCode,signal]of[
  assert.equal(result.status,1);assert.equal(result.stdout,'');
  assert.equal(result.stderr,'Private release verification failed at copy-migrations-and-preservation'+suffix);
  assert.equal(result.diagnostics.length,2,'one start and one failure even after error/duplicate close events');
- assert.deepEqual(result.diagnostics[0],{gate:'copy-migrations-and-preservation',event:'start',elapsed_ms:0,timeout_ms:600000});
+ const {timeout_ms:checkerTimeout}=result.diagnostics[0];
+ assert.ok(checkerTimeout>releaseBudget.checkerMs&&checkerTimeout<=releaseBudget.checkerMaxMs);
+ assert.deepEqual(result.diagnostics[0],{gate:'copy-migrations-and-preservation',event:'start',elapsed_ms:0,timeout_ms:checkerTimeout});
  const failure=result.diagnostics[1];
  assert.deepEqual(Object.keys(failure).sort(),['category','elapsed_ms','event','exit_code','gate','signal','timeout_ms']);
  assert.equal(failure.gate,'copy-migrations-and-preservation');assert.equal(failure.event,'failure');assert.equal(failure.category,category);
- assert.equal(failure.timeout_ms,600000);assert.ok(Number.isSafeInteger(failure.elapsed_ms)&&failure.elapsed_ms>=0&&failure.elapsed_ms<15000);
+ assert.equal(failure.timeout_ms,checkerTimeout);assert.ok(Number.isSafeInteger(failure.elapsed_ms)&&failure.elapsed_ms>=0&&failure.elapsed_ms<15000);
  assert.equal(failure.exit_code,exitCode);assert.equal(failure.signal,signal);
  assert.deepEqual(result.trace.slice(-cleanup.length),cleanup,'plaintext cleanup and lock/connection cleanup remain intact');
  assert.ok(!result.trace.some(event=>event.startsWith('registration-')||event==='report-upload'));

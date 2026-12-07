@@ -8,6 +8,8 @@ export const sha=/^[a-f0-9]{40}$/;
 export const protocol='kingdom-release-job-v2';
 export const releaseBudget=Object.freeze({
  preparationMs:720000,restoreMs:900000,checkerMs:600000,reconciliationMs:60000,
+ // The checker can borrow unused preparation or restore time within the shared deadline.
+ checkerMaxMs:900000,
  cleanupMs:120000,reportMs:60000,receiptMs:30000,headroomMs:120000,
  verifyMs:1200000,verifyCleanupMs:30000,controllerSetupMs:180000,controllerExportMs:720000,grantSeconds:3600
 });
