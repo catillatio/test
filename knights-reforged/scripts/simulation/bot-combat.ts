@@ -120,8 +120,9 @@ export function simulateBotCombat(options:SimulationOptions){
     let trivial=false;
     if(policy==='phase49'){const r=botVictoryRewards(b.wallet,a.level,b.level,victory,attack,botDefense(b));gold=r.loot.amount;award=scaleBotExperience(r.xp.unreducedAmount,xpPercent,r.xp.repeatMultiplier).amount;multiplier=r.loot.multiplier;trivial=r.xp.trivial;}
     else{const entries=budgets[ai]!.filter(e=>e.at>t-DAY),available=entries.length<6&&!entries.some(e=>e.target===b.id);if(available)entries.push({at:t,target:b.id});budgets[ai]=entries;const r=victoryExperience47(a.level,b.level,available,attack,botDefense(b));gold=victoryLoot45(b.wallet,victory,true,available,b.level).amount;award=r.amount;trivial=r.trivial;multiplier=available?[100,75,50,25,10][Math.min(victory-1,4)]!:0;}
-    assert.ok(gold<=b.wallet);b.wallet-=gold;credit(a,BigInt(gold));loot+=gold;award=Math.min(award,MAX-a.xp);a.xp+=award;xp+=award;
-    const progress=advanceLevel(a.level,a.levelXp,award);a.level=progress.level;a.levelXp=progress.progress;
+    assert.ok(gold<=b.wallet);b.wallet-=gold;credit(a,BigInt(gold));loot+=gold;
+    const progress=advanceLevel(a.level,a.levelXp,Math.min(award,MAX-a.xp));
+    award=progress.xpAwarded;a.xp+=award;xp+=award;a.level=progress.level;a.levelXp=progress.progress;
     if(progress.gained){levelUps+=progress.gained;refillSpirit+=a.maxSpirit-a.spirit;refillHealth+=a.maxHealth-a.health;a.spirit=a.maxSpirit;a.health=a.maxHealth;a.spiritAt=t;a.hpAt=t;}
     for(const reached of thresholds)if(before.level<reached&&a.level>=reached)milestones.push({player:ai,level:reached,calendarHours:t/H,activeHours:activeMs/H});
     if(award===1)oneXpWins++;if(!gold)zeroGoldWins++;if(victory>1)repeatWins++;if(trivial)trivialWins++;

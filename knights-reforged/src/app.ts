@@ -33,8 +33,7 @@ import { getState, getBattle, recentBattles, listOpponents, type CharacterState 
 import { executeCommand, type CommandKind } from './commands.js';
 import {realmPolicy} from './realm-policy.js';
 import {contentCatalog,approvedExpansionArt,preparedExpansionArt,expansionArtUse,questRarities} from './expansion-content.js';
-import {experienceView,regionFilter,rememberRegion} from './experience.js';
-import {experienceRules} from './experience-rules.js';
+import {displayedExperienceRules as experienceRules,experienceView,regionFilter,rememberRegion} from './experience.js';
 import {gameplay} from './gameplay-rules.js';
 import {announcements} from './announcements.js';
 import {authenticationAttempt} from './security.js';

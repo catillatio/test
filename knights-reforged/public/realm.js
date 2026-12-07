@@ -8,15 +8,24 @@ if(root){
   function apply(state){
     if(!state||!Number.isSafeInteger(state.stateVersion)||state.stateVersion<version||!Number.isFinite(Date.parse(state.serverTime)))return;
     version=state.stateVersion;serverTime=Date.parse(state.serverTime);synced=performance.now();incomeNext=Date.parse((state.payment?state.payment.nextAt:state.land?.nextPaymentAt)||'');
-    text('[data-wallet-gold]',Number(state.gold).toLocaleString('en'));const level=root.querySelector('[data-level]');if(level)level.textContent=String(state.level);text('[data-level-xp]',state.levelXp);text('[data-level-required]',state.levelRequirement);
+    text('[data-wallet-gold]',Number(state.gold).toLocaleString('en'));const level=root.querySelector('[data-level]');if(level)level.textContent=String(state.level);
     for(const element of document.querySelectorAll('[data-wallet-gold]'))element.dataset.goldDigits=String(state.gold).length;
     if(state.payment){
       const p=state.payment,element=root.querySelector('[data-payment-gold]');
       if(element){element.dataset.flow=p.gold>0?'positive':p.gold<0?'negative':'neutral';element.textContent=(p.gold>0?'+':'')+(Math.abs(p.gold)>=1000000?new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(p.gold):Number(p.gold).toLocaleString('en'));element.classList.toggle('cost',p.gold<0);element.classList.toggle('gold',p.gold>=0);element.title=p.gold.toLocaleString('en')+' gold';}
     }
     const hourly=root.querySelector('[data-hourly-income]');if(hourly&&state.economy){const n=state.economy.netHourlyIncome;hourly.textContent=(n>0?'+':'')+Number(n).toLocaleString('en');hourly.dataset.flow=n<0?'negative':'positive';hourly.classList.toggle('upkeep-cost',n<0);hourly.classList.toggle('gold',n>=0);}
-    text('[data-xp-remaining]',state.xpToNext);
-    const xp=document.querySelector('[data-xp-meter]');if(xp){xp.max=state.levelRequirement;xp.value=state.levelXp;}
+    if(state.levelRequirement===0){
+      text('[data-next-level-label]','MAX LEVEL');
+      text('[data-progression-level]',state.level);
+      text('[data-xp-panel-title]','Experience');
+      text('[data-xp-panel-detail]',state.xp.toLocaleString('en')+' earned XP.');
+      document.querySelector('[data-xp-summary]')?.setAttribute('aria-label','Experience and skills');
+      document.querySelectorAll('[data-xp-meter], [data-next-level-meter], [data-next-unlock]').forEach(element=>element.remove());
+    }else{
+      text('[data-level-xp]',state.levelXp);text('[data-level-required]',state.levelRequirement);text('[data-xp-remaining]',state.xpToNext);
+      const xp=document.querySelector('[data-xp-meter]');if(xp){xp.max=state.levelRequirement;xp.value=state.levelXp;}
+    }
     for(const name of ['health','mana','spirit']){
       const maximum=state['max'+name[0].toUpperCase()+name.slice(1)];
       text('[data-resource-value="'+name+'"]',state[name]);text('[data-resource-max="'+name+'"]',maximum);

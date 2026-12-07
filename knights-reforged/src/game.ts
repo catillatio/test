@@ -13,7 +13,7 @@ import {settleBotFinance} from './bot-finance.js';
 import { type Database, transaction, type Sql } from './db.js';
 import { GameError } from './errors.js';
 import { rules, regenerate } from './rules.js';
-import { alpha,selectEquipment,activeArmy,areRivals,lootById,trainedPower,type QuestDefinition,type OwnedItem } from './alpha-rules.js';
+import { alpha,MAX_LEVEL,selectEquipment,activeArmy,areRivals,lootById,trainedPower,type QuestDefinition,type OwnedItem } from './alpha-rules.js';
 import {progressionEconomy} from './progression-economy-rules.js';
 import { settleLand } from './land.js';
 import { estateState,type EstateState } from './estate.js';
@@ -127,12 +127,13 @@ export async function stateFrom(sql:Sql,row:CharacterRow,now:Date,runtime:GameRu
   const accountCreated=new Date(row.account_id?(await sql.query('SELECT created_at FROM accounts WHERE id=$1',[row.account_id])).rows[0]!.created_at:now);
   const untrainedAttack=rules.baseAttack+(row.attained_level-1)*rules.attackPerLevel+(army.participants-1)*rules.unit.attack+attackEquipment.attack;
   const untrainedDefense=rules.baseDefense+(row.attained_level-1)*rules.defensePerLevel+(army.participants-1)*rules.unit.defense+defenseEquipment.defense;
-  const nextLevel=[...alpha.items,...alpha.quests,...alpha.properties].filter(item=>item.level>row.attained_level).reduce((n,item)=>Math.min(n,item.level),Infinity);
+  const nextLevel=[...alpha.items,...alpha.quests,...alpha.properties].filter(item=>item.level>row.attained_level&&item.level<=MAX_LEVEL).reduce((n,item)=>Math.min(n,item.level),Infinity);
   const nextUnlock=Number.isFinite(nextLevel)?{level:nextLevel,names:[...alpha.items,...alpha.quests,...alpha.properties].filter(item=>item.level===nextLevel).map(item=>propertyName(item.id,item.name))}:null;
   const incomeReceipt=(await sql.query('SELECT transaction_id AS id,gold,created_at AS "createdAt" FROM character_income_feedback WHERE character_id=$1',[row.id])).rows[0] as {id:string;gold:number;createdAt:string}|undefined;
-  const requirement=requirementForEpoch(row.attained_level,await readProgressionEpoch(sql,row.id));
+  const capped=row.attained_level>=MAX_LEVEL;
+  const requirement=capped?0:requirementForEpoch(row.attained_level,await readProgressionEpoch(sql,row.id));
   const equipmentDiscoveries=world.expanded?(await sql.query(`SELECT e.item_id,e.quantity,e.created_at FROM inventory_acquisition_events e WHERE e.character_id=$1 AND e.source_kind='quest_drop' ORDER BY e.created_at DESC,e.id DESC LIMIT 8`,[row.id])).rows.map(e=>({itemId:e.item_id,name:equipmentCatalog.definition(e.item_id)!.name,quantity:e.quantity,createdAt:new Date(e.created_at).toISOString()})):[];
-  return {...(world.expanded?{equipmentDiscoveries,rareEquipmentEnabled:world.rareDrops}:{}),incomeReceipt:incomeReceipt??null,healing:healingQuote(row.health,row.max_health,row.attained_level,wallet.balance),payment:upcomingPayment(land,upkeep,wallet.balance,now,!isBot),nextUnlock,invitationCode:row.identity_kind==='abandoned'?'':await invitationCode(sql,row.id),id:row.id,name:row.name,xp:row.xp,level:row.attained_level,levelXp:row.level_xp,levelRequirement:requirement,xpToNext:requirement-row.level_xp,
+  return {...(world.expanded?{equipmentDiscoveries,rareEquipmentEnabled:world.rareDrops}:{}),incomeReceipt:incomeReceipt??null,healing:healingQuote(row.health,row.max_health,row.attained_level,wallet.balance),payment:upcomingPayment(land,upkeep,wallet.balance,now,!isBot),nextUnlock,invitationCode:row.identity_kind==='abandoned'?'':await invitationCode(sql,row.id),id:row.id,name:row.name,xp:row.xp,level:row.attained_level,levelXp:row.level_xp,levelRequirement:requirement,xpToNext:capped?0:requirement-row.level_xp,
     health:row.health,maxHealth:row.max_health,mana:row.mana,maxMana:row.max_mana,spirit:row.spirit,maxSpirit:row.max_spirit,energy:row.mana,
     bankedGold:(await sql.query('SELECT balance FROM vault_accounts WHERE character_id=$1',[row.id])).rows[0]?.balance??0,gold:wallet.balance,units,attack:callingPower(trainedPower(untrainedAttack,row.attack_training),calling.attackPercent),defense:callingPower(trainedPower(untrainedDefense,row.defense_training),calling.defensePercent),
     equipped:Boolean(sword),inventoryId:sword?.inventoryId??null,inventory,questsCompleted:progress.reduce((n,p)=>n+p.completions,0),quests,loot,awards,

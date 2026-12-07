@@ -33,12 +33,25 @@ test('E2a legacy XP is identical and future epochs freeze the current entitlemen
  for(const level of [1,10,50,100,200,500])for(const award of [0,1,1000,1000000])assert.deepEqual(advanceProgression(level,0,award),advanceLevel(level,0,award));
  const level=100,old=levelRequirement(level),epoch=prepareProgressionEpoch(level,old-2,'xp-post50-150-1');
  assert.equal(requirementForEpoch(level,epoch),old);assert.equal(progressionRequirement(100,'xp-post50-150-1'),11750);
- assert.deepEqual(advanceProgression(level,old-2,2,epoch),{level:101,progress:0,points:1,gained:1});
+ assert.deepEqual(advanceProgression(level,old-2,2,epoch),{level:101,progress:0,points:1,gained:1,xpAwarded:2});
  assert.equal(requirementForEpoch(101,epoch),progressionRequirement(101,'xp-post50-150-1'));
- assert.deepEqual(advanceProgression(level,old-2,0,epoch),{level:100,progress:old-2,points:0,gained:0});
+ assert.deepEqual(advanceProgression(level,old-2,0,epoch),{level:100,progress:old-2,points:0,gained:0,xpAwarded:0});
  assert.throws(()=>advanceProgression(99,0,1,epoch));assert.throws(()=>requirementForEpoch(level,{...epoch,boundaryRequirement:1}));
  const sql={query:async()=>{throw new Error('Legacy progression must not create/read future metadata.');}};
  assert.equal(await readProgressionEpoch(sql,'unused','xp-legacy-1'),undefined);await assert.rejects(readProgressionEpoch(sql,'unused','xp-post50-150-1'));
+});
+test('epoch progression keeps the old boundary and post-boundary requirements through 101',()=>{
+ const threshold=levelRequirement(99),epoch=prepareProgressionEpoch(99,threshold-2,'xp-post50-150-1');
+ for(let level=1;level<=100;level++){
+  const {thresholds,laterBase,laterStep}=alpha.progression;
+  const legacy=level<thresholds.length?thresholds[level]!-thresholds[level-1]!:laterBase+(level-thresholds.length)*laterStep;
+  assert.equal(progressionRequirement(level),legacy);
+  assert.equal(progressionRequirement(level,epoch.policyId),legacy+Math.max(0,level-50)*150);
+ }
+ const nextRequirement=progressionRequirement(100,epoch.policyId);
+ assert.deepEqual(advanceProgression(99,threshold-2,2+nextRequirement-1,epoch),{level:100,progress:nextRequirement-1,points:1,gained:1,xpAwarded:nextRequirement+1});
+ assert.deepEqual(advanceProgression(99,threshold-2,1000000,epoch),{level:101,progress:0,points:2,gained:2,xpAwarded:nextRequirement+2});
+ assert.deepEqual(advanceProgression(101,0,100,epoch),{level:101,progress:0,points:0,gained:0,xpAwarded:0});
 });
 test('E2a catalog separates purchase unlocks, ownership, history and explicit nonoverlapping equivalents',()=>{
  const classic=structuredClone(alpha.items.find(i=>i.id==='eclipse-greatsword')!),mirror={...classic,id:'fixture-grounded',name:'Grounded blade'},retired={...classic,id:'fixture-retired'};
