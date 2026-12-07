@@ -15,6 +15,13 @@ import {checkJobReport,releaseBudget,requestLifetimeMs} from '../../deployment/r
 const mode=process.env.FIXTURE_MODE;
 const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backend_unreadable'].includes(mode);
 const request=JSON.parse(Buffer.from(process.env.KINGDOM_RELEASE_JOB_REQUEST,'base64url'));
+const checkerTiming={
+ checker_borrowed_time:{prepareMs:600000,restoreMs:527000,checkerMs:768000},
+ checker_shared_limit:{prepareMs:715000,restoreMs:895000,checkerMs:609999},
+ checker_shared_expiry:{prepareMs:715000,restoreMs:895000,checkerMs:610000}
+}[mode];
+let clock=Date.parse(request.createdAt);
+if(checkerTiming)Date.now=()=>clock;
 const secret='SYNTHETIC_UNSAFE_EXCEPTION_DETAIL_MUST_NOT_BE_LOGGED';
 const record=label=>appendFileSync(process.env.FIXTURE_TRACE,label+'\n');
 const fail=()=>{const error=new Error(secret);error.gate=secret;error.category=secret;throw error;};
@@ -68,13 +75,14 @@ const copy={async query(sql){
  if(sql==='ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC'){record('restore-privilege-defaults');if(mode==='privilege_defaults_failure')return fail();return {rows:[]};}
  return block();
 },async end(){record('copy-close');}};
-let currentTool,expectedToolTimer;
+let currentTool,expectedToolTimer,phaseWatchdogMs;
 const phases=['population','snapshot-before','migrate','snapshot-after','preservation-compare','migrate-replay','snapshot-replay','replay-compare'];
 const progressLines=phases.flatMap((phase,i)=>['start','complete'].map((event,j)=>'UPGRADE_PROGRESS: '+JSON.stringify({phase,event,elapsed_ms:i*2+j})+'\n'));
 const fixture={
  setTimeout(callback,ms){
   const isToolTimer=expectedToolTimer!==undefined;
-  if(isToolTimer){assert.equal(ms,expectedToolTimer,'Only atomic pg_restore receives the longer tool deadline');expectedToolTimer=undefined;}
+  if(isToolTimer){assert.equal(ms,expectedToolTimer,'The subprocess must observe its configured deadline');expectedToolTimer=undefined;}
+  else phaseWatchdogMs=ms;
   assert.ok(ms>=0&&ms<=requestLifetimeMs(request.mode),'Every watchdog is bounded by the request lifetime');
   const short=isToolTimer&&(mode==='migration_timeout'&&currentTool==='copy-migration-check'||stalledRestore&&currentTool==='restore-copy');
   if(short)record('timeout-armed');
@@ -167,7 +175,7 @@ const fixture={
   assert.equal(options.env.KINGDOM_COPY_REGISTRATION_DATABASE_URL,undefined,'Registrar credentials must not enter backup/migration subprocesses');
   assert.equal(options.timeout,undefined,'The worker owns and diagnoses the termination timer');
   assert.equal(options.detached,process.platform==='linux');
-  expectedToolTimer=restoring?releaseBudget.restoreMs:600000;
+  expectedToolTimer=upgrade?phaseWatchdogMs:(restoring?releaseBudget.restoreMs:600000);
   const task=new EventEmitter();task.stdout=new PassThrough();task.stderr=new PassThrough();task.stdin=new PassThrough();
   task.kill=signal=>{
    if(restoring&&stalledRestore){
@@ -192,7 +200,7 @@ const fixture={
       {phase:'population',event:'start',elapsed_ms:0,secret},
       {phase:'population',event:'start',elapsed_ms:-1},
       {phase:'population',event:'start',elapsed_ms:.5},
-      {phase:'population',event:'start',elapsed_ms:600001},
+      {phase:'population',event:'start',elapsed_ms:releaseBudget.checkerMaxMs+1},
       {phase:'population',event:'private-'+secret,elapsed_ms:0},
       {phase:'replay-compare',event:'complete',elapsed_ms:0}])task.stderr.write('UPGRADE_PROGRESS: '+JSON.stringify(record)+'\n');
      task.stderr.write('UPGRADE_PROGRESS: '+secret.repeat(30)+'\n');
@@ -208,7 +216,7 @@ const fixture={
      }else task.stderr.write(progressLines[n]);
      if(mode.startsWith('migration_table_progress')&&n%2===0&&['snapshot-before','snapshot-after','snapshot-replay'].includes(phases[n/2])){
       const event={phase:phases[n/2],table:'battles',rows:1002,duration_ms:1,elapsed_ms:n};
-      for(const invalid of [null,[],{...event,secret},{...event,table:secret},{...event,rows:-1},{...event,rows:.5},{...event,elapsed_ms:600001},{...event,duration_ms:n+1},{...event,phase:'migrate'}])task.stderr.write('UPGRADE_TABLE: '+JSON.stringify(invalid)+'\n');
+      for(const invalid of [null,[],{...event,secret},{...event,table:secret},{...event,rows:-1},{...event,rows:.5},{...event,elapsed_ms:releaseBudget.checkerMaxMs+1},{...event,duration_ms:n+1},{...event,phase:'migrate'}])task.stderr.write('UPGRADE_TABLE: '+JSON.stringify(invalid)+'\n');
       const line='UPGRADE_TABLE: '+JSON.stringify(event)+'\n';task.stderr.write(line.slice(0,13));task.stderr.write(line.slice(13));task.stderr.write(line);
       task.stderr.write('UPGRADE_TABLE: '+secret.repeat(30)+'\n');
      }
@@ -217,6 +225,11 @@ const fixture={
    }
    if(upgrade&&mode==='migration_output_at_limit')output=output.padEnd(1000000,' ');
    if(upgrade&&['migration_output_limit_zero','migration_output_limit_signal'].includes(mode))output='x'.repeat(1000001);
+   if(checkerTiming){
+    if(executable==='pg_restore'&&args[0]==='--list'&&args[1]===temporary+'/restored.dump')clock+=checkerTiming.prepareMs;
+    if(restoring)clock+=checkerTiming.restoreMs;
+    if(upgrade)clock+=checkerTiming.checkerMs;
+   }
    task.stdout.end(failed?secret:output);task.stderr.end(secret);task.emit('close',failed?1:0,null);
   });
   return task;

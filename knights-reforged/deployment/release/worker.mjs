@@ -46,12 +46,14 @@ function startWorkerBudget(request){
  const check=()=>{if(Date.now()>=phaseEndsAt)expire();abort.signal.throwIfAborted();};
  return {
   signal:abort.signal,check,
-  phase(ms,start=Date.now()){
+  phase(ms,{start=Date.now(),reserveMs=0}={}){
    check();
    clearTimeout(phaseTimer);
-   phaseEndsAt=Math.min(workEndsAt,start+ms);
+   phaseEndsAt=Math.min(workEndsAt-reserveMs,start+ms);
    check();
-   phaseTimer=setTimeout(expire,Math.max(0,phaseEndsAt-Date.now()));
+   const remaining=Math.max(0,phaseEndsAt-Date.now());
+   phaseTimer=setTimeout(expire,remaining);
+   return remaining;
   },
   cleanup(){
    if(Date.now()>=phaseEndsAt)expire();
@@ -204,7 +206,7 @@ async function main(){
  const {source,restore}=checkWorkerEnvironment(process.env,request);
  const budget=startWorkerBudget(request);
  try{
-  if(request.mode==='prepare')budget.phase(releaseBudget.preparationMs,Date.parse(request.createdAt));
+  if(request.mode==='prepare')budget.phase(releaseBudget.preparationMs,{start:Date.parse(request.createdAt)});
   budget.check();
   await verifyRealm(request,source,restore,budget);
   budget.check();
@@ -291,8 +293,9 @@ async function verifyRealm(request,source,restore,budget){
   unfinishedCopy=request.copy;
   await tool('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore),timeout:releaseBudget.restoreMs});
   unfinishedCopy=undefined;
-  budget.phase(releaseBudget.checkerMs);
-  gate='copy-migrations-and-preservation';const result=await tool(process.execPath,['deployment/check-upgrade.mjs'],{env:{...process.env,KINGDOM_RESTORE_TEST_DATABASE:request.copy},progress:true,timeout:releaseBudget.checkerMs});
+  gate='copy-migrations-and-preservation';
+  const checkerTimeout=budget.phase(releaseBudget.checkerMaxMs,{reserveMs:releaseBudget.reconciliationMs});
+  const result=await tool(process.execPath,['deployment/check-upgrade.mjs'],{env:{...process.env,KINGDOM_RESTORE_TEST_DATABASE:request.copy},progress:true,timeout:checkerTimeout});
   report.restoredCopy=JSON.parse(result);
   budget.phase(releaseBudget.reconciliationMs);
   if(process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1'||sourceStatus.erasureRecorded){
