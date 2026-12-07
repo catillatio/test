@@ -10,9 +10,10 @@ import http from 'node:http';import https from 'node:https';
 import net from 'node:net';import tls from 'node:tls';
 import dns from 'node:dns';import dgram from 'node:dgram';
 import child from 'node:child_process';import workers from 'node:worker_threads';
-import {checkJobReport} from '../../deployment/release/protocol.mjs';
+import {checkJobReport,releaseBudget,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 
 const mode=process.env.FIXTURE_MODE;
+const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backend_unreadable'].includes(mode);
 const request=JSON.parse(Buffer.from(process.env.KINGDOM_RELEASE_JOB_REQUEST,'base64url'));
 const secret='SYNTHETIC_UNSAFE_EXCEPTION_DETAIL_MUST_NOT_BE_LOGGED';
 const record=label=>appendFileSync(process.env.FIXTURE_TRACE,label+'\n');
@@ -52,10 +53,14 @@ const restore={
    if(sql==='SELECT count(*)::int AS n FROM pg_database WHERE datname=$1'){
     record('copy-check');assert.deepEqual(values,[request.copy]);if(mode==='copy_query_failure')return fail();return {rows:[{n:mode==='existing_copy'?1:0}]};
    }
-   if(sql==='SELECT pg_advisory_unlock(61824087)'){record('advisory-unlock');return {rows:[]};}
+   if(sql==='SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datname=$1) AS active'){
+    record('restore-session-check');assert.deepEqual(values,[request.copy]);if(mode==='restore_backend_unreadable')return fail();
+    return {rows:[{active:mode==='restore_backend_lingers'}]};
+   }
+   if(sql==='SELECT pg_advisory_unlock(61824087)'){record('advisory-unlock');if(mode==='unlock_failure')return fail();return {rows:[]};}
    return block();
   },release(){record('restore-release');}
- };},async end(){record('restore-close');}
+ };},async end(){record('restore-close');if(mode==='pool_close_failure')return fail();}
 };
 const copy={async query(sql){
  if(sql.startsWith('SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_proc')){record('restore-privilege-inspect');return {rows:[{present:mode==='privilege_target_not_empty'}]};}
@@ -63,15 +68,22 @@ const copy={async query(sql){
  if(sql==='ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC'){record('restore-privilege-defaults');if(mode==='privilege_defaults_failure')return fail();return {rows:[]};}
  return block();
 },async end(){record('copy-close');}};
-let currentTool;
+let currentTool,expectedToolTimer;
 const phases=['population','snapshot-before','migrate','snapshot-after','preservation-compare','migrate-replay','snapshot-replay','replay-compare'];
 const progressLines=phases.flatMap((phase,i)=>['start','complete'].map((event,j)=>'UPGRADE_PROGRESS: '+JSON.stringify({phase,event,elapsed_ms:i*2+j})+'\n'));
 const fixture={
  setTimeout(callback,ms){
-  assert.equal(ms,600000,'Every real tool retains the original ten-minute deadline');
-  const short=mode==='migration_timeout'&&currentTool==='copy-migration-check';
+  const isToolTimer=expectedToolTimer!==undefined;
+  if(isToolTimer){assert.equal(ms,expectedToolTimer,'Only atomic pg_restore receives the longer tool deadline');expectedToolTimer=undefined;}
+  assert.ok(ms>=0&&ms<=requestLifetimeMs(request.mode),'Every watchdog is bounded by the request lifetime');
+  const short=isToolTimer&&(mode==='migration_timeout'&&currentTool==='copy-migration-check'||stalledRestore&&currentTool==='restore-copy');
   if(short)record('timeout-armed');
-  return realSetTimeout(()=>{if(short)record('timeout-fired');callback();},short?5:ms);
+  // Accelerate the finalization and hard cleanup watchdogs for a stalled
+  // journal reader, leaving every callback and absolute check in place.
+  const journalStall=mode==='journal_stalls'&&ms<=releaseBudget.cleanupMs;
+  const cleanupStall=mode==='cleanup_stalls'&&ms<=releaseBudget.cleanupMs;
+  const lingeringExit=mode==='lingering_handle'&&ms<=releaseBudget.verifyCleanupMs;
+  return realSetTimeout(()=>{if(short)record('timeout-fired');callback();},short||journalStall||cleanupStall||lingeringExit||stalledRestore&&ms===5000?5:ms);
  },
  clearTimeout(timer){realClearTimeout(timer);},
  createDatabase(url){
@@ -79,6 +91,13 @@ const fixture={
   if(url===process.env.KINGDOM_RESTORE_DATABASE_URL){record('restore-pool');if(mode==='pool_failure')return fail();return restore;}
   const expected=new URL(process.env.KINGDOM_RESTORE_DATABASE_URL);expected.pathname='/'+request.copy;
   if(url===expected.href){record('copy-pool');return copy;}
+  return block();
+ },
+ async assertErasureFence(db,options){
+  record('erasure-fence');assert.equal(db,copy);
+  assert.deepEqual(options,{required:true,publicKey:process.env.KINGDOM_ERASURE_VERIFY_KEY,journalUrl:process.env.KINGDOM_ERASURE_JOURNAL_URL,
+   journalToken:process.env.KINGDOM_ERASURE_JOURNAL_READ_TOKEN,journalScope:process.env.KINGDOM_ERASURE_SCOPE_DIGEST});
+  if(mode==='journal_stalls')return new Promise(()=>{});
   return block();
  },
  async assertGraveyardFence(db,options){record('world-population-fence');assert.equal(db,copy);assert.deepEqual(options,{publicKey:process.env.KINGDOM_GRAVEYARD_VERIFY_KEY});if(mode==='world_copy_failure')return fail();},
@@ -89,7 +108,11 @@ const fixture={
   const required=Number(status.sourceBytes)*5+134217728;
   return {bavail:mode==='insufficient_space'?required-1:mode==='exact_space_limit'?required:mode==='one_byte_above_limit'?required+1:1000000000,bsize:1};
  },
- async rm(path,options){record('temporary-cleanup');assert.equal(path,temporary);assert.deepEqual(options,{recursive:true,force:true});},
+ async rm(path,options){
+  record('temporary-cleanup');assert.equal(path,temporary);assert.deepEqual(options,{recursive:true,force:true});
+  if(mode==='cleanup_failure')return fail();
+  if(mode==='cleanup_stalls')return new Promise(()=>{});
+ },
  async fileDigest(path){
   if(path===temporary+'/realm.dump.age'){record('cipher-digest');return cipher;}
   if(path===temporary+'/realm.dump'){record('plain-digest');return plain;}
@@ -98,7 +121,8 @@ const fixture={
  },
  async putFile(url,path,options){
   assert.equal(url,request.urls.backupPut);assert.equal(path,temporary+'/realm.dump.age');
-  if(options){assert.deepEqual(options,{verifyExisting:true});record('conditional-upload');}else record('encrypted-upload');
+  assert.ok(options.signal instanceof AbortSignal);
+  if(options.verifyExisting)record('conditional-upload');else record('encrypted-upload');
  },
  async getFile(url,path,expected){record('encrypted-download');assert.equal(url,request.urls.backupGet);assert.equal(path,temporary+'/downloaded.dump.age');assert.deepEqual(expected,cipher);},
  async captureCopyIdentity(client,q,report){
@@ -113,10 +137,12 @@ const fixture={
  async putReport(url,report){
   record('report-upload');assert.equal(url,request.urls.reportPut);checkJobReport(report,request);assert.equal(Object.hasOwn(report,'urls'),false);
   if(mode==='report_failure')return fail();
+  if(mode==='lingering_handle')realSetTimeout(()=>{},10000);
  },
  spawn(executable,args,options){
   const upgrade=executable===process.execPath&&args[0]==='deployment/check-upgrade.mjs';
-  currentTool=upgrade?'copy-migration-check':'other';
+  const restoring=executable==='pg_restore'&&args[0]!=='--list';
+  currentTool=upgrade?'copy-migration-check':restoring?'restore-copy':'other';
   let output='',failed=false;
   if(executable==='pg_dump'){
    record('backup');failed=mode==='backup_failure';assert.equal(options.env.PGOPTIONS,'-c default_transaction_read_only=on -c statement_timeout=600000');
@@ -139,15 +165,22 @@ const fixture={
    output=JSON.stringify({passed:mode!=='invalid_migration_report',accounts:452,bots:450,existingTablesVerified:64,migrationReplay:'unchanged',liveDatabaseConnected:false,restoredDatabase:request.copy,restoredHost:request.restoreHost,sha256:'3'.repeat(64)});
   }else return block();
   assert.equal(options.env.KINGDOM_COPY_REGISTRATION_DATABASE_URL,undefined,'Registrar credentials must not enter backup/migration subprocesses');
-  assert.equal(options.timeout,undefined,'The worker owns and diagnoses the unchanged SIGTERM timer');
+  assert.equal(options.timeout,undefined,'The worker owns and diagnoses the termination timer');
+  assert.equal(options.detached,process.platform==='linux');
+  expectedToolTimer=restoring?releaseBudget.restoreMs:600000;
   const task=new EventEmitter();task.stdout=new PassThrough();task.stderr=new PassThrough();task.stdin=new PassThrough();
   task.kill=signal=>{
+   if(restoring&&stalledRestore){
+    assert.ok(['SIGTERM','SIGKILL'].includes(signal));record('kill-'+signal);
+    if(signal==='SIGKILL')task.emit('close',null,signal);
+    return true;
+   }
    assert.equal(signal,'SIGTERM');
    if(upgrade&&['migration_timeout','migration_output_limit_zero','migration_output_limit_signal'].includes(mode))record('kill-SIGTERM');
    task.emit('close',upgrade&&mode==='migration_output_limit_zero'?0:null,upgrade&&mode==='migration_output_limit_zero'?null:signal);return true;
   };
   queueMicrotask(()=>{
-   if(upgrade&&mode==='migration_timeout')return;
+   if(upgrade&&mode==='migration_timeout'||restoring&&stalledRestore)return;
    if(upgrade&&mode==='migration_spawn_event_error'){task.emit('error',new Error(secret));task.stderr.end(secret);task.emit('close',-2,null);return;}
    if(upgrade&&['migration_signal','migration_unknown_signal'].includes(mode)){
     task.stdout.end(output);task.stderr.end(secret);task.emit('close',null,mode==='migration_signal'?'SIGKILL':secret);return;
@@ -194,6 +227,7 @@ const mocks={
  'node:timers':'export const setTimeout=(...args)=>globalThis.releaseWorkerFixture.setTimeout(...args); export const clearTimeout=(...args)=>globalThis.releaseWorkerFixture.clearTimeout(...args);',
  'node:child_process':'export const spawn=(...args)=>globalThis.releaseWorkerFixture.spawn(...args);',
  'node:fs/promises':['mkdtemp','readFile','writeFile','rm','statfs'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n'),
+ '../../dist/privacy/erasure.js':'export const assertErasureFence=(...args)=>globalThis.releaseWorkerFixture.assertErasureFence(...args);',
  '../../dist/privacy/graveyard.js':'export const assertGraveyardFence=(...args)=>globalThis.releaseWorkerFixture.assertGraveyardFence(...args);',
  '../../dist/db.js':'export const createDatabase=(...args)=>globalThis.releaseWorkerFixture.createDatabase(...args);',
  // This historical 450-bot fixture has no installed cohort. The real 900

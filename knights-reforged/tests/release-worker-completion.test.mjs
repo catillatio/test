@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {waitForWorkerCompletion} from '../deployment/release/deployment.mjs';
+import {recoveryObservationMs,releaseBudget} from '../deployment/release/protocol.mjs';
 
 const ids=Array.from({length:5},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
 const expected={projectId:ids[0],environmentId:ids[1],serviceId:ids[2]},deploymentId=ids[3];
@@ -94,10 +95,16 @@ test('missing deployment evidence fails closed without consulting another deploy
  assert.equal(h.calls.length,1);assert.deepEqual(h.statuses,['IDENTITY_REJECTED']);
 });
 
-test('pending worker stops at the original 20-minute maximum, even if a later deadline is requested',async t=>{
- const h=harness(t,()=>response(deployment({status:'QUEUED',instances:[]})));const result=capture(h.wait({deadline:epoch+3600000}));await flush();
- for(let i=0;i<240;i++){t.mock.timers.tick(5000);await flush();}
+test('pending worker retains a 20-minute default when a recovery deadline is absent',async t=>{
+ const h=harness(t,()=>response(deployment({status:'QUEUED',instances:[]})));const result=capture(h.wait());await flush();
+ for(let i=0;i<releaseBudget.verifyMs/5000;i++){t.mock.timers.tick(5000);await flush();}
  rejected(await result);assert.equal(h.calls.length,240);assert.deepEqual(h.statuses,['WAITING','DEADLINE']);
+});
+
+test('an explicit recovery deadline can exceed 20 minutes but cannot exceed the 41:30 ceiling',async t=>{
+ const h=harness(t,()=>response(deployment({status:'QUEUED',instances:[]})));const result=capture(h.wait({deadline:epoch+3600000}));await flush();
+ for(let i=0;i<recoveryObservationMs/5000;i++){t.mock.timers.tick(5000);await flush();}
+ rejected(await result);assert.equal(h.calls.length,498);assert.deepEqual(h.statuses,['WAITING','DEADLINE']);
 });
 
 test('a shorter deadline stops before another status read',async t=>{

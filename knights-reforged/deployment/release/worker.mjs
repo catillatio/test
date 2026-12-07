@@ -16,33 +16,110 @@ import {setTimeout,clearTimeout} from 'node:timers';
 import {createDatabase} from '../../dist/db.js';
 import {validateDeploymentEnvironment} from '../environment.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {protocol,checkRequest,checkWorkerEnvironment,checkJobReport} from './protocol.mjs';
+import {protocol,checkRequest,checkWorkerEnvironment,checkJobReport,releaseBudget,reportDeadline} from './protocol.mjs';
 import {fileDigest,putFile,getFile,putReport} from './transfer.mjs';
 import {captureCopyIdentity,registerVerifiedCopy} from './retention/observation.mjs';
 let gate='configuration';
 
+function startWorkerBudget(request){
+ // Keep separate allowances for cleanup, report publication and receipt.
+ const exitAt=reportDeadline(request)-releaseBudget.receiptMs;
+ const cleanupMs=request.mode==='prepare'?releaseBudget.cleanupMs:releaseBudget.verifyCleanupMs;
+ const cleanupEndsAt=exitAt-(request.mode==='prepare'?releaseBudget.reportMs:0);
+ const workEndsAt=cleanupEndsAt-cleanupMs;
+ const abort=new AbortController();
+ let phaseEndsAt=workEndsAt,phaseTimer,exitTimer,armedExitAt=Infinity;
+ const forceExit=()=>{console.error('PRIVATE_VERIFICATION_DEADLINE: STOP');process.exit(1);};
+ const clearExit=()=>{clearTimeout(exitTimer);armedExitAt=Infinity;};
+ const armExit=at=>{
+  if(at>=armedExitAt)return;
+  clearExit();
+  armedExitAt=at;
+  exitTimer=setTimeout(forceExit,Math.max(0,at-Date.now()));
+ };
+ const expire=()=>{
+  if(abort.signal.aborted)return;
+  armExit(Math.min(exitAt,Date.now()+cleanupMs));
+  abort.abort(new Error('Private verification deadline reached.'));
+ };
+ const workTimer=setTimeout(expire,Math.max(0,workEndsAt-Date.now()));
+ const check=()=>{if(Date.now()>=phaseEndsAt)expire();abort.signal.throwIfAborted();};
+ return {
+  signal:abort.signal,check,
+  phase(ms,start=Date.now()){
+   check();
+   clearTimeout(phaseTimer);
+   phaseEndsAt=Math.min(workEndsAt,start+ms);
+   check();
+   phaseTimer=setTimeout(expire,Math.max(0,phaseEndsAt-Date.now()));
+  },
+  cleanup(){
+   if(Date.now()>=phaseEndsAt)expire();
+   clearTimeout(workTimer);clearTimeout(phaseTimer);
+   phaseEndsAt=Math.min(cleanupEndsAt,Date.now()+cleanupMs);
+   armExit(phaseEndsAt);
+  },
+  report(){
+   // Only successful, timely cleanup can replace its hard stop with the
+   // remaining report phase. An earlier abort remains fatal.
+   check();
+   clearExit();
+   phaseEndsAt=Math.min(exitAt,Date.now()+releaseBudget.reportMs);
+   phaseTimer=setTimeout(expire,Math.max(0,phaseEndsAt-Date.now()));
+   armExit(phaseEndsAt);
+  },
+  close(){
+   clearTimeout(workTimer);clearTimeout(phaseTimer);
+   // Let a fully closed worker exit normally. A leaked handle must not keep
+   // the single-use container alive beyond its bounded shutdown period.
+   armExit(Math.min(exitAt,Date.now()+releaseBudget.verifyCleanupMs));
+   exitTimer.unref();
+  }
+ };
+}
+
 const toolGates=new Set(['read-only-backup','backup-encryption','encrypted-export-round-trip','isolated-restore','copy-migrations-and-preservation']);
 const knownSignals=new Set(['SIGHUP','SIGINT','SIGQUIT','SIGILL','SIGTRAP','SIGABRT','SIGBUS','SIGFPE','SIGKILL','SIGSEGV','SIGPIPE','SIGTERM','SIGXCPU','SIGXFSZ','SIGSYS']);
 const upgradePhases=['population','snapshot-before','migrate','snapshot-after','preservation-compare','migrate-replay','snapshot-replay','replay-compare'];
-function execute(executable,args,{env=process.env,input,timeout=600000,progress=false}={}){
+function execute(executable,args,{env=process.env,input,timeout=600000,progress=false,signal:budgetSignal}={}){
  return new Promise((resolve,reject)=>{
+  budgetSignal?.throwIfAborted();
   env={...env};delete env.KINGDOM_COPY_REGISTRATION_DATABASE_URL;
   const started=process.hrtime.bigint(),toolGate=toolGates.has(gate)?gate:'verification-tool';
   const elapsed=()=>Number((process.hrtime.bigint()-started)/1000000n);
   const emit=details=>console.error('PRIVATE_VERIFICATION_TOOL: '+JSON.stringify({gate:toolGate,...details}));
   if(toolGate==='copy-migrations-and-preservation')emit({event:'start',elapsed_ms:0,timeout_ms:timeout});
-  let child,timer,output='',settled=false,firstFailure=null;
+  let child,timer,killTimer,output='',settled=false,firstFailure=null;
+  const clear=()=>{
+   settled=true;
+   clearTimeout(timer);clearTimeout(killTimer);
+   budgetSignal?.removeEventListener('abort',onAbort);
+  };
   const finish=(category,code=null,signal=null)=>{
-   if(settled)return;settled=true;clearTimeout(timer);
+   if(settled)return;clear();
    emit({event:'failure',category:firstFailure??category,elapsed_ms:elapsed(),timeout_ms:timeout,
     exit_code:Number.isInteger(code)&&code>=0&&code<=255?code:null,signal:knownSignals.has(signal)?signal:null});
    output='';reject(new Error('Private verification tool failed.'));
   };
-  try{child=spawn(executable,args,{env,stdio:['pipe','pipe','pipe']});}
+  try{child=spawn(executable,args,{env,detached:process.platform==='linux',stdio:['pipe','pipe','pipe']});}
   catch{finish('SPAWN_FAILURE');return;}
-  // Own the same SIGTERM deadline so its cause survives the child's close event.
-  // This never changes the ceiling, retries a tool, or certifies partial output.
-  timer=setTimeout(()=>{if(settled)return;firstFailure??='TIMEOUT';try{child.kill('SIGTERM');}catch{}},timeout);
+  timer=setTimeout(onAbort,timeout);
+  budgetSignal?.addEventListener('abort',onAbort,{once:true});
+  // Railway workers are Linux containers. Signal the entire isolated process
+  // group, including any helper that leaves the direct child's stdio behind.
+  const processGroup=process.platform==='linux'&&Number.isSafeInteger(child.pid)&&child.pid>0;
+  const signalTool=signal=>{
+   try{if(processGroup)process.kill(-child.pid,signal);else child.kill(signal);}
+   catch(error){if(error?.code!=='ESRCH')console.error('PRIVATE_TOOL_TERMINATION: UNCONFIRMED');}
+  };
+  function onAbort(){stop('TIMEOUT');}
+  function stop(category){
+   if(settled||firstFailure)return;
+   firstFailure=category;
+   if(toolGate==='isolated-restore'&&executable==='pg_restore')console.error('PRIVATE_RESTORE_TERMINATION: REQUESTED');
+   killTimer=setTimeout(()=>signalTool('SIGKILL'),5000);
+   signalTool('SIGTERM');
+  }
   let line='',discarding=false,nextProgress=0,lastProgress=-1;const seen=new Set(),seenTables=new Set();
   const acceptProgress=text=>{
    if(!progress||settled||firstFailure)return;
@@ -82,14 +159,17 @@ function execute(executable,args,{env=process.env,input,timeout=600000,progress=
   child.stdout.on('data',chunk=>{
    if(settled||firstFailure)return;
    const text=String(chunk);
-   if(output.length+text.length>1000000){firstFailure='OUTPUT_LIMIT';output='';try{child.kill('SIGTERM');}catch{};return;}
+   if(output.length+text.length>1000000){output='';stop('OUTPUT_LIMIT');return;}
    output+=text;
   });
   child.once('error',()=>finish('SPAWN_FAILURE'));
   child.once('close',(code,signal)=>{
    if(settled)return;
+   if(budgetSignal?.aborted||elapsed()>=timeout)firstFailure??='TIMEOUT';
+   // A descendant can outlive a direct child that respected SIGTERM.
+   if(firstFailure&&processGroup)signalTool('SIGKILL');
    if(firstFailure||signal!=null||code!==0){finish(signal!=null?'SIGNAL':'EXIT_NONZERO',code,signal);return;}
-   settled=true;clearTimeout(timer);resolve(output);
+   clear();resolve(output);
   });
   child.stdin.end(input);
  });
@@ -122,8 +202,43 @@ async function main(){
  assert.match(process.env.KINGDOM_RELEASE_JOB_REQUEST??'',/^[A-Za-z0-9_-]{1,30000}$/,'A private release request is required.');
  const request=checkRequest(JSON.parse(Buffer.from(process.env.KINGDOM_RELEASE_JOB_REQUEST,'base64url').toString('utf8')));
  const {source,restore}=checkWorkerEnvironment(process.env,request);
+ const budget=startWorkerBudget(request);
+ try{
+  if(request.mode==='prepare')budget.phase(releaseBudget.preparationMs,Date.parse(request.createdAt));
+  budget.check();
+  await verifyRealm(request,source,restore,budget);
+  budget.check();
+ }finally{budget.close();}
+}
+async function cleanupRecovery(scratch,lock,folder,unfinishedCopy){
+ try{
+  const cleanup=await Promise.allSettled([
+   folder?rm(folder,{recursive:true,force:true}):undefined,
+   unfinishedCopy?confirmRestoreStopped(lock,unfinishedCopy):undefined
+  ]);
+  for(const result of cleanup)if(result.status==='rejected')throw result.reason;
+ }finally{
+  try{
+   if(lock)try{await lock.query('SELECT pg_advisory_unlock(61824087)');}finally{lock.release();}
+  }finally{await scratch.end();}
+ }
+}
+async function confirmRestoreStopped(lock,copy){
+ try{
+  const {rows}=await lock.query('SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datname=$1) AS active',[copy]);
+  assert.equal(rows[0]?.active,false,'A session remains active on the unfinished restore copy.');
+  console.error('PRIVATE_RESTORE_TERMINATION: CONFIRMED');
+ }catch(error){
+  console.error('PRIVATE_RESTORE_TERMINATION: UNCONFIRMED');
+  throw error;
+ }
+}
+async function verifyRealm(request,source,restore,budget){
+ const signal=budget.signal;
+ const tool=(executable,args,options)=>execute(executable,args,{...options,signal});
  gate='candidate-fingerprint';assert.equal(await candidateDigest(),request.candidateDigest,'The private job is not the checked candidate.');
  gate='read-only-source-status';
+ budget.check();
  const sourceStatus=await readStatus(source.url);
  assert.ok(!sourceStatus.erasureRecorded||process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1','Erasure restore guard must remain enabled.');
  assert.ok(!sourceStatus.worldRecorded||process.env.KINGDOM_GRAVEYARD_VERIFY_KEY,'Independent population verification key must remain configured.');
@@ -132,12 +247,12 @@ async function main(){
   protocol,passed:true,workerDeploymentId:process.env.RAILWAY_DEPLOYMENT_ID,sourceClusterDigest,accounts:sourceStatus.accounts,bots:sourceStatus.bots,population:sourceStatus.population};
  if(request.mode==='verify'){
   Object.assign(report,{schemaHead:sourceStatus.schemaHead,active_bots:sourceStatus.active_bots,initialized:sourceStatus.initialized});
-  gate='post-deployment-report';checkJobReport(report,request);await putReport(request.urls.reportPut,report);return;
+  gate='post-deployment-report';budget.check();checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});return;
  }
  // All administrative operations below target the independent verification
  // cluster. The original PostgreSQL receives read-only queries and pg_dump.
- gate='independent-verification-database-connection';const scratch=createDatabase(restore.url.href);
- let lock,folder;
+ gate='independent-verification-database-connection';budget.check();const scratch=createDatabase(restore.url.href);
+ let lock,folder,unfinishedCopy,registrationReady=false;
  try{
   lock=await scratch.connect();
   gate='independent-verification-working-directory';folder=await mkdtemp(join(tmpdir(),'kingdom-release-'));
@@ -154,26 +269,32 @@ async function main(){
   const available=await statfs(folder),sourceBytes=BigInt(sourceStatus.sourceBytes);
   assert.ok(BigInt(available.bavail)*BigInt(available.bsize)>sourceBytes*5n+134217728n,'Insufficient temporary verification space.');
   const dump=join(folder,'realm.dump'),encrypted=join(folder,'realm.dump.age'),downloaded=join(folder,'downloaded.dump.age'),restored=join(folder,'restored.dump'),identity=join(folder,'restore.agekey');
-  gate='read-only-backup';await execute('pg_dump',['--format=custom','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+dump],{env:pgEnvironment(source,true)});
-  await execute('pg_restore',['--list',dump]);const plain=await fileDigest(dump);assert.ok(plain.bytes>100000);
-  gate='backup-encryption';await execute('age-keygen',['-o',identity]);const ephemeral=(await execute('age-keygen',['-y',identity])).trim();
-  await execute('age',['--encrypt','--recipient',request.backupRecipient,'--recipient',ephemeral,'--output',encrypted,dump]);
-  gate='encrypted-export';const cipher=await fileDigest(encrypted);await putFile(request.urls.backupPut,encrypted);
+  gate='read-only-backup';await tool('pg_dump',['--format=custom','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+dump],{env:pgEnvironment(source,true)});
+  await tool('pg_restore',['--list',dump]);const plain=await fileDigest(dump,{signal});assert.ok(plain.bytes>100000);
+  gate='backup-encryption';await tool('age-keygen',['-o',identity]);const ephemeral=(await tool('age-keygen',['-y',identity])).trim();
+  await tool('age',['--encrypt','--recipient',request.backupRecipient,'--recipient',ephemeral,'--output',encrypted,dump]);
+  gate='encrypted-export';const cipher=await fileDigest(encrypted,{signal});await putFile(request.urls.backupPut,encrypted,{signal});
   // Exercise the provider's actual precondition enforcement. Re-sending the
   // identical ciphertext cannot damage recovery if a provider ignores it,
   // but any response other than Precondition Failed stops this release.
-  gate='conditional-write-enforcement';await putFile(request.urls.backupPut,encrypted,{verifyExisting:true});
-  gate='encrypted-export-round-trip';await getFile(request.urls.backupGet,downloaded,cipher);
-  await execute('age',['--decrypt','--identity',identity,'--output',restored,downloaded]);
-  assert.deepEqual(await fileDigest(restored),plain,'The exported encrypted recovery object cannot restore the original archive.');
-  await execute('pg_restore',['--list',restored]);
-  gate='isolated-restore';await execute('createdb',['--maintenance-db='+restore.name,'--',request.copy],{env:pgEnvironment(restore)});
+  gate='conditional-write-enforcement';await putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal});
+  gate='encrypted-export-round-trip';await getFile(request.urls.backupGet,downloaded,cipher,{signal});
+  await tool('age',['--decrypt','--identity',identity,'--output',restored,downloaded]);
+  assert.deepEqual(await fileDigest(restored,{signal}),plain,'The exported encrypted recovery object cannot restore the original archive.');
+  await tool('pg_restore',['--list',restored]);
+  budget.phase(releaseBudget.restoreMs);
+  gate='isolated-restore';await tool('createdb',['--maintenance-db='+restore.name,'--',request.copy],{env:pgEnvironment(restore)});
+  budget.check();
   const restoreCopyUrl=new URL(restore.url);restoreCopyUrl.pathname='/'+request.copy;
   const restoreCopyDb=createDatabase(restoreCopyUrl.href);
   try{await prepareRecoveryFunctionPrivileges(restoreCopyDb);}finally{await restoreCopyDb.end();}
-  await execute('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore)});
-  gate='copy-migrations-and-preservation';const result=await execute(process.execPath,['deployment/check-upgrade.mjs'],{env:{...process.env,KINGDOM_RESTORE_TEST_DATABASE:request.copy},progress:true});
+  unfinishedCopy=request.copy;
+  await tool('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore),timeout:releaseBudget.restoreMs});
+  unfinishedCopy=undefined;
+  budget.phase(releaseBudget.checkerMs);
+  gate='copy-migrations-and-preservation';const result=await tool(process.execPath,['deployment/check-upgrade.mjs'],{env:{...process.env,KINGDOM_RESTORE_TEST_DATABASE:request.copy},progress:true,timeout:releaseBudget.checkerMs});
   report.restoredCopy=JSON.parse(result);
+  budget.phase(releaseBudget.reconciliationMs);
   if(process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1'||sourceStatus.erasureRecorded){
    gate='copy-erasure-reconciliation';const copyUrl=new URL(restore.url);copyUrl.pathname='/'+request.copy;const copyDb=createDatabase(copyUrl.href);
    try{assert.ok(process.env.KINGDOM_ERASURE_JOURNAL_URL,'Independent erasure journal reader required.');await assertErasureFence(copyDb,{required:true,publicKey:process.env.KINGDOM_ERASURE_VERIFY_KEY,journalUrl:process.env.KINGDOM_ERASURE_JOURNAL_URL,journalToken:process.env.KINGDOM_ERASURE_JOURNAL_READ_TOKEN,journalScope:process.env.KINGDOM_ERASURE_SCOPE_DIGEST});}
@@ -182,28 +303,27 @@ async function main(){
   gate='copy-world-population-reconciliation';const worldCopyUrl=new URL(restore.url);worldCopyUrl.pathname='/'+request.copy;const worldCopyDb=createDatabase(worldCopyUrl.href);
   try{await assertGraveyardFence(worldCopyDb,{publicKey:process.env.KINGDOM_GRAVEYARD_VERIFY_KEY});}finally{await worldCopyDb.end();}
   report.backup={sha256:plain.sha256,bytes:plain.bytes,encryptedSha256:cipher.sha256,encryptedBytes:cipher.bytes,recipient:request.backupRecipient,conditionalWriteVerified:true,exportRoundTripVerified:true};
-  // Optional metadata preparation is isolated from every mandatory safety gate.
-  // Capture OID before upload so independently retained evidence supports replay.
-  let registrationReady=false;
+  // Capture the optional copy identity while the verification lock is held,
+  // so independently retained evidence supports replay.
   if(process.env.KINGDOM_COPY_REGISTRATION_ENABLED&&process.env.KINGDOM_COPY_REGISTRATION_ENABLED!=='0'){
    try{report.verifiedCopyIdentity=await captureCopyIdentity(lock,request,report,process.env);registrationReady=true;}
    catch{console.error('COPY_REGISTRATION: FAIL');}
   }
-  gate='verified-recovery-report';checkJobReport(report,request);await putReport(request.urls.reportPut,report);
-  if(registrationReady){
-   try{
-    await registerVerifiedCopy({request,report,backupKey:'kingdom-releases/'+request.sha+'/'+request.jobId+'/realm.dump.age'},process.env);
-    console.log('COPY_REGISTRATION: PASS');
-   }catch{console.error('COPY_REGISTRATION: FAIL');}
-  }
  }finally{
-  // No database or durable backup is automatically deleted. Only this job's
-  // temporary plaintext and ephemeral decryption key are removed.
-  try{if(folder)await rm(folder,{recursive:true,force:true});}
-  finally{
-   if(lock){await lock.query('SELECT pg_advisory_unlock(61824087)').catch(()=>{});lock.release();}
-   await scratch.end();
-  }
+  // Only job-owned temporary files are removed. Keep the verification lock
+  // until worker cleanup and any failed-restore session check have finished.
+  budget.cleanup();
+  try{await cleanupRecovery(scratch,lock,folder,unfinishedCopy);}
+  catch(error){gate='recovery-cleanup';throw error;}
+ }
+ gate='verified-recovery-report';budget.report();
+ checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});
+ budget.check();
+ if(registrationReady){
+  try{
+   await registerVerifiedCopy({request,report,backupKey:'kingdom-releases/'+request.sha+'/'+request.jobId+'/realm.dump.age'},process.env);
+   console.log('COPY_REGISTRATION: PASS');
+  }catch{console.error('COPY_REGISTRATION: FAIL');}
  }
 }
 main().then(()=>console.log('Private release verification completed. No source database was changed.')).catch(()=>{
