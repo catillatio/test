@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {releaseInputs,checkEnvironmentProtection} from '../deployment/release/guard.mjs';
-import {checkRequest,checkWorkerEnvironment,checkJobReport,privateDatabase,copyName,protocol} from '../deployment/release/protocol.mjs';
+import {checkRequest,checkWorkerEnvironment,checkJobReport,privateDatabase,copyName,protocol,releaseBudget,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {signProof,verifyProof,requireReleaseProof} from '../deployment/release/proof.mjs';
 import {recoveryStore} from '../deployment/release/store.mjs';
 import {putFile,putReport,getFile,getReport} from '../deployment/release/transfer.mjs';
@@ -17,11 +17,24 @@ const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).rep
 const valid={GITHUB_REF:'refs/heads/release/production',GITHUB_EVENT_NAME:'workflow_dispatch',KINGDOM_RELEASE_ENABLED:'true',KINGDOM_RELEASE_TRANSPORT:'private-job-v2',KINGDOM_RAILWAY_AUTODEPLOY_DISABLED:'true',
  GITHUB_SHA:'a'.repeat(40),GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_GAME_SERVICE_ID:ids[2],RAILWAY_PG_SERVICE_ID:ids[3],RAILWAY_RELEASE_WORKER_SERVICE_ID:ids[4],RAILWAY_VERIFY_PG_SERVICE_ID:ids[5],
  KINGDOM_PRODUCTION_ORIGIN:'https://realm.example',KINGDOM_DATABASE_HOST:'game-db.railway.internal',KINGDOM_DATABASE_NAME:'railway',KINGDOM_RESTORE_DATABASE_HOST:'verify-db.railway.internal'};
-const grant=(method='GET')=>{const url=new URL('https://recovery.storage.example/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':'3600','X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':method==='PUT'?'host;if-none-match':'host'}))url.searchParams.set(key,value);return url.href;};
+function grant(method,issuedAt,lifetimeSeconds=releaseBudget.grantSeconds){
+ const url=new URL('https://recovery.storage.example/object');
+ const signingDate=new Date(issuedAt).toISOString().replace(/[-:]|[.]\d{3}/g,'');
+ for(const [key,value]of Object.entries({
+  'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Date':signingDate,'X-Amz-Expires':String(lifetimeSeconds),
+  'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':method==='PUT'?'host;if-none-match':'host',
+ }))url.searchParams.set(key,value);
+ return url.href;
+}
 const jobId='gh_123_1_'+'c'.repeat(32);
-function request(){return {protocol,mode:'prepare',jobId,sha:valid.GITHUB_SHA,candidateDigest:'d'.repeat(64),createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+1800000).toISOString(),
- projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[4],sourceHost:valid.KINGDOM_DATABASE_HOST,sourceDatabase:'railway',restoreHost:valid.KINGDOM_RESTORE_DATABASE_HOST,
- origin:valid.KINGDOM_PRODUCTION_ORIGIN,backupOrigin:'https://recovery.storage.example',backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant('PUT'),backupGet:grant(),reportPut:grant('PUT')}};}
+function request(issuedAt=Date.now()){
+ const mode='prepare';
+ return {protocol,mode,jobId,sha:valid.GITHUB_SHA,candidateDigest:'d'.repeat(64),
+  createdAt:new Date(issuedAt).toISOString(),expiresAt:new Date(issuedAt+requestLifetimeMs(mode)).toISOString(),
+  projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[4],sourceHost:valid.KINGDOM_DATABASE_HOST,sourceDatabase:'railway',restoreHost:valid.KINGDOM_RESTORE_DATABASE_HOST,
+  origin:valid.KINGDOM_PRODUCTION_ORIGIN,backupOrigin:'https://recovery.storage.example',backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),
+  urls:{backupPut:grant('PUT',issuedAt),backupGet:grant('GET',issuedAt),reportPut:grant('PUT',issuedAt)}};
+}
 const env={NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1',KINGDOM_RELEASE_WORKER:'1',RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[4],RAILWAY_DEPLOYMENT_ID:ids[5],APP_ORIGIN:'https://realm.example',KINGDOM_BACKUP_ORIGIN:'https://recovery.storage.example',DATABASE_URL:'postgres://fixture:fixture@game-db.railway.internal/railway',KINGDOM_RESTORE_DATABASE_URL:'postgres://fixture:fixture@verify-db.railway.internal/railway'};
 function report(){const r=request();return {...r,passed:true,workerDeploymentId:ids[5],sourceClusterDigest:'1'.repeat(64),restoreClusterDigest:'2'.repeat(64),accounts:452,bots:450,
  backup:{sha256:'3'.repeat(64),bytes:200000,encryptedSha256:'4'.repeat(64),encryptedBytes:200500,recipient:r.backupRecipient,conditionalWriteVerified:true,exportRoundTripVerified:true},
@@ -46,9 +59,28 @@ test('private database selection rejects public targets, source copies, connecti
  assert.throws(()=>checkWorkerEnvironment({...env,KINGDOM_RESTORE_DATABASE_URL:env.DATABASE_URL},request()));
 });
 test('worker request requires current nonce, scoped conditional HTTPS grants and an independent restore service',()=>{
- checkRequest(request());checkWorkerEnvironment(env,request());
- for(const changed of [{mode:'initialize'},{copy:'railway'},{sha:'latest'},{expiresAt:new Date(Date.now()-1).toISOString()},{createdAt:new Date(Date.now()+120000).toISOString()},{restoreHost:valid.KINGDOM_DATABASE_HOST},{urls:{...request().urls,backupPut:grant('GET')}},{urls:{...request().urls,backupGet:grant().replace('https:','http:')}}])assert.throws(()=>checkRequest({...request(),...changed}));
- for(const changed of [{RAILWAY_SERVICE_ID:ids[2]},{KINGDOM_RELEASE_WORKER:undefined},{KINGDOM_DEV_PASSWORD:'fixture'},{NODE_TLS_REJECT_UNAUTHORIZED:'0'},{KINGDOM_BACKUP_ORIGIN:'https://other.example'}])assert.throws(()=>checkWorkerEnvironment({...env,...changed},request()));
+ const issuedAt=Date.now(),job=request(issuedAt);
+ checkRequest(job,{now:issuedAt});checkWorkerEnvironment(env,job);
+ for(const changed of [
+  {mode:'initialize'},{copy:'railway'},{sha:'latest'},{expiresAt:new Date(issuedAt-1).toISOString()},
+  {createdAt:new Date(issuedAt+120000).toISOString()},{restoreHost:valid.KINGDOM_DATABASE_HOST},
+  {urls:{...job.urls,backupPut:job.urls.backupGet}},{urls:{...job.urls,backupGet:job.urls.backupGet.replace('https:','http:')}},
+ ])assert.throws(()=>checkRequest({...job,...changed},{now:issuedAt}));
+ for(const changed of [{RAILWAY_SERVICE_ID:ids[2]},{KINGDOM_RELEASE_WORKER:undefined},{KINGDOM_DEV_PASSWORD:'fixture'},{NODE_TLS_REJECT_UNAUTHORIZED:'0'},{KINGDOM_BACKUP_ORIGIN:'https://other.example'}])assert.throws(()=>checkWorkerEnvironment({...env,...changed},job));
+});
+test('worker requests reject missing, malformed, and prematurely expiring grants',()=>{
+ const issuedAt=Date.parse('2050-01-01T00:00:00Z'),job=request(issuedAt);
+ const checkBackupGet=backupGet=>checkRequest({...job,urls:{...job.urls,backupGet}},{now:issuedAt});
+ assert.equal(checkBackupGet(job.urls.backupGet).expiresAt,job.expiresAt);
+
+ const unsignedDate=new URL(job.urls.backupGet);
+ unsignedDate.searchParams.delete('X-Amz-Date');
+ assert.throws(()=>checkBackupGet(unsignedDate.href),/Invalid recovery grant lifetime/);
+ unsignedDate.searchParams.set('X-Amz-Date','invalid');
+ assert.throws(()=>checkBackupGet(unsignedDate.href),/Invalid recovery grant lifetime/);
+
+ const shortLifetime=Math.floor((Date.parse(job.expiresAt)-issuedAt-1)/1000);
+ assert.throws(()=>checkBackupGet(grant('GET',issuedAt,shortLifetime)),/must cover the request lifetime/);
 });
 test('official S3 signing binds conditional uploads, exact object keys and one-hour grants without network access',async()=>{
  const store=recoveryStore({KINGDOM_BACKUP_ENDPOINT:'https://storage.example',KINGDOM_BACKUP_BUCKET:'realm-backups',KINGDOM_BACKUP_REGION:'auto',KINGDOM_BACKUP_ACCESS_KEY_ID:'fixture-only',KINGDOM_BACKUP_SECRET_ACCESS_KEY:'fixture-only'});

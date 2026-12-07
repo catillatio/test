@@ -1,13 +1,13 @@
 // Approved GitHub environment only. Railway control uses documented HTTPS
 // deployments. No SSH, remote shell, public PostgreSQL or TOFU is used.
 import assert from 'node:assert/strict';
-import {randomBytes,createPrivateKey,createPublicKey} from 'node:crypto';
+import {randomBytes,createHash,createPrivateKey,createPublicKey} from 'node:crypto';
 import {readFile,writeFile,mkdir,mkdtemp,cp,rm} from 'node:fs/promises';
 import {join,dirname} from 'node:path';
 import {spawn} from 'node:child_process';
 import {releaseInputs} from './guard.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {checkRequest,checkJobReport,copyName,protocol} from './protocol.mjs';
+import {checkRequest,checkJobReport,checkGrantExpiry,copyName,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
 import {getFile,getReport,fileDigest} from './transfer.mjs';
 import {recoveryStore} from './store.mjs';
 import {signProof} from './proof.mjs';
@@ -15,7 +15,7 @@ import {verifyQueuedDeployment,waitForWorkerCompletion} from './deployment.mjs';
 import {uploadSource} from './upload.mjs';
 import {checkImageApproval,imageRegistrySetup,imageRegistryCredentials} from './image-policy.mjs';
 import {authenticateImage} from './image.mjs';
-import {deployImage,verifyImageDeployment} from './image-deploy.mjs';
+import {deployImage,preflightImageTarget,verifyImageDeployment} from './image-deploy.mjs';
 import {railwayClient} from './registrar-config.mjs';
 
 const base=new URL('../../',import.meta.url).pathname;
@@ -42,6 +42,7 @@ function command(executable,args,{cwd=base}={}){
  });
 }
 async function main(){
+ const startedAt=Date.now();
  process.umask(0o077);
  const mode=process.argv[2];assert.ok(['prepare','promote'].includes(mode));
  const settings=releaseInputs(process.env);
@@ -57,9 +58,18 @@ async function main(){
   const target=JSON.parse(await readFile(join(process.env.RUNNER_TEMP,'verified-image-target.json'),'utf8'));
   registrySetup=imageRegistrySetup(process.env);assert.equal(target.registrySetup,registrySetup);
   assert.equal(target.sha,settings.sha);assert.equal(target.jobId,settings.id);assert.equal(target.definitionDigest,approval.definitionDigest);
-  assert.ok(Number.isFinite(target.checkedAt)&&target.checkedAt<=Date.now()+10000&&target.expiresAt>Date.now()&&target.expiresAt-target.checkedAt<=2700000);
+  assert.ok(Number.isFinite(target.checkedAt)&&target.checkedAt<=Date.now()+10000&&
+   target.expiresAt>target.checkedAt&&target.expiresAt-target.checkedAt<=2700000);
   assert.match(target.runningTargetDigest,/^[a-f0-9]{64}$/);imageTargetDigest=target.runningTargetDigest;
-  if(mode==='promote')await authenticateImage(approval,process.env);
+  if(mode==='prepare')assert.ok(target.expiresAt>Date.now());
+  else{
+   await authenticateImage(approval,process.env);
+   // The original preflight identifies the unchanged baseline. A long recovery
+   // may outlive its lease. Authenticate the same target again before signing;
+   // deployImage still re-reads and compares it at the mutation boundary.
+   const {baseline}=await preflightImageTarget({...settings,registrySetup},approval,{token:process.env.RAILWAY_TOKEN});
+   assert.equal(createHash('sha256').update(baseline).digest('hex'),imageTargetDigest);
+  }
   return approval;
  });
  const store=recoveryStore(),out=process.env.GITHUB_WORKSPACE+'/.release-artifacts';
@@ -79,12 +89,21 @@ async function main(){
   const jobId=settings.id+'_'+randomBytes(16).toString('hex'),prefix='kingdom-releases/'+settings.sha+'/'+jobId+'/';
   const reportKey=prefix+jobMode+'.json',backupKey=prefix+'realm.dump.age';
   const reportPut=await store.grant(reportKey,'PUT'),reportGet=await store.grant(reportKey,'GET');
-  const request=checkRequest({protocol,mode:jobMode,jobId,sha:settings.sha,candidateDigest:await candidateDigest(),
-   createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+1800000).toISOString(),
+  const urls={reportPut,...(jobMode==='prepare'?{backupPut:await store.grant(backupKey,'PUT'),backupGet:await store.grant(backupKey,'GET')}:{})};
+  const fingerprint=await candidateDigest(),createdAt=Date.now(),expiresAt=createdAt+requestLifetimeMs(jobMode);
+  if(jobMode==='prepare')await during('BACKUP_RESTORE_VERIFICATION',()=>{
+   assert.ok(createdAt-startedAt<releaseBudget.controllerSetupMs,'Controller preparation setup deadline reached.');
+  });
+  const request=checkRequest({protocol,mode:jobMode,jobId,sha:settings.sha,candidateDigest:fingerprint,
+   createdAt:new Date(createdAt).toISOString(),expiresAt:new Date(expiresAt).toISOString(),
    projectId:settings.projectId,environmentId:settings.environmentId,gameServiceId:settings.gameServiceId,workerServiceId:settings.workerServiceId,
    sourceHost:settings.sourceHost,sourceDatabase:settings.sourceDatabase,restoreHost:settings.restoreHost,
    origin:settings.origin,backupOrigin:new URL(reportPut).origin,backupRecipient:process.env.KINGDOM_BACKUP_RECIPIENT,
-   copy:copyName(jobId),urls:{reportPut,...(jobMode==='prepare'?{backupPut:await store.grant(backupKey,'PUT'),backupGet:await store.grant(backupKey,'GET')}:{})}});
+   copy:copyName(jobId),urls});
+  checkGrantExpiry(reportGet,expiresAt);
+  // The same absolute request clock covers staging, upload, startup, worker
+  // completion and report retrieval. Polling and retries cannot renew it.
+  const deadline=reportDeadline(request);
   // Runtime-only grants are never put into image layers or recovery artifacts.
   await stage(settings.workerServiceId,{KINGDOM_RELEASE_WORKER:'1',KINGDOM_RELEASE_JOB_REQUEST:Buffer.from(JSON.stringify(request)).toString('base64url')});
   // A whitelisted, standalone source bundle cannot inherit the game's start,
@@ -99,24 +118,36 @@ async function main(){
     await mkdir(dirname(join(bundle,path)),{recursive:true});await cp(join(base,path),join(bundle,path),{recursive:true,errorOnExist:true,force:false});
    }
    await cp(join(base,'deployment/release/Dockerfile'),join(bundle,'Dockerfile'),{errorOnExist:true,force:false});
+   await during('BACKUP_RESTORE_VERIFICATION',()=>{
+    const latestStart=jobMode==='prepare'?createdAt+releaseBudget.preparationMs:deadline-releaseBudget.receiptMs-releaseBudget.verifyCleanupMs;
+    assert.ok(Date.now()<latestStart,'Private verification startup deadline reached.');
+   });
    deploymentId=await deploy(settings.workerServiceId,bundle);
   }finally{await rm(bundle,{recursive:true,force:true});}
   console.log('Private verification job queued through the authenticated Railway deployment API.');
-  // One shared budget: waiting must not extend the report window or job expiry.
-  const deadline=Math.min(Date.now()+1200000,Date.parse(request.expiresAt));
   await during('BACKUP_RESTORE_VERIFICATION',()=>waitForWorkerCompletion(deploymentId,{projectId:settings.projectId,environmentId:settings.environmentId,serviceId:settings.workerServiceId},
    {token:process.env.RAILWAY_TOKEN,deadline,onStatus:code=>console.log('PRIVATE_WORKER_COMPLETION: '+code)}));
   const report=await during('BACKUP_RESTORE_VERIFICATION',async()=>checkJobReport(await getReport(reportGet,{wait:true,deadline,onStatus:code=>console.log('PRIVATE_REPORT_READ: '+code)}),request));
-  await during('DEPLOYMENT_IDENTITY',()=>assert.equal(report.workerDeploymentId,deploymentId,'Evidence came from a different worker deployment.'));
+  await during('DEPLOYMENT_IDENTITY',()=>{
+   assert.ok(Date.now()<deadline,'Private verification receipt deadline reached.');
+   assert.equal(report.workerDeploymentId,deploymentId,'Evidence came from a different worker deployment.');
+  });
   return {request,report,backupKey};
  }
  try{
   if(mode==='prepare'){
    const {request,report,backupKey}=await requestJob('prepare');
    await during('BACKUP_RESTORE_VERIFICATION',async()=>{
-    await getFile(await store.grant(backupKey,'GET'),out+'/realm.dump.age',{sha256:report.backup.encryptedSha256,bytes:report.backup.encryptedBytes});
+    const deadline=Date.now()+releaseBudget.controllerExportMs,signal=AbortSignal.timeout(releaseBudget.controllerExportMs);
+    const grant=await store.grant(backupKey,'GET');
+    signal.throwIfAborted();
+    assert.ok(Date.now()<deadline,'Controller ciphertext export deadline reached.');
+    await getFile(grant,out+'/realm.dump.age',{sha256:report.backup.encryptedSha256,bytes:report.backup.encryptedBytes},{signal});
+    signal.throwIfAborted();
+    assert.ok(Date.now()<deadline,'Controller evidence handoff deadline reached.');
     const {urls,...publicRequest}=request;
-    await writeFile(out+'/backup-manifest.json',JSON.stringify({request:publicRequest,report,backupKey},null,2));
+    await writeFile(out+'/backup-manifest.json',JSON.stringify({request:publicRequest,report,backupKey},null,2),{signal});
+    assert.ok(Date.now()<deadline,'Controller evidence handoff deadline reached.');
    });
    console.log('Encrypted recovery independently exported and verified; isolated restored-copy migration/replay passed.');
    return;

@@ -4,37 +4,39 @@ import {mkdtempSync,writeFileSync,readFileSync,rmSync,existsSync} from 'node:fs'
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
 import {spawn,spawnSync} from 'node:child_process';
-import {copyName,protocol} from '../deployment/release/protocol.mjs';
+import {copyName,protocol,releaseBudget,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 
 const folder=mkdtempSync(join(tmpdir(),'worker-substages-'));after(()=>rmSync(folder,{recursive:true,force:true}));
 const worker=new URL('../deployment/release/worker.mjs',import.meta.url),preload=fileURLToPath(new URL('./fixtures/release-worker.mjs',import.meta.url));
 const ids=Array.from({length:5},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
-const grant=()=>{const url=new URL('https://recovery.fixture.invalid/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':'3600','X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);return url.href;};
+const grant=now=>{const url=new URL('https://recovery.fixture.invalid/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':'3600','X-Amz-Date':new Date(now).toISOString().replace(/[-:]|[.]\d{3}/g,''),'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);return url.href;};
 const env={PATH:process.env.PATH,NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1',KINGDOM_RELEASE_WORKER:'1',
  RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[3],RAILWAY_DEPLOYMENT_ID:ids[4],
  APP_ORIGIN:'https://realm.fixture.invalid',KINGDOM_BACKUP_ORIGIN:'https://recovery.fixture.invalid',
  DATABASE_URL:'postgres://fixture:fixture@game-db.railway.internal/railway',KINGDOM_RESTORE_DATABASE_URL:'postgres://fixture:fixture@verify-db.railway.internal/railway'};
 let number=0;
-function run(mode,{jobMode='prepare',overrides={}}={}){
- const jobId='gh_123_1_'+'a'.repeat(32);
- const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+1800000).toISOString(),
+function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0}={}){
+ const jobId='gh_123_1_'+'a'.repeat(32),created=Date.now()-requestAgeMs;
+ const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+requestLifetimeMs(jobMode)).toISOString(),
   projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[3],sourceHost:'game-db.railway.internal',sourceDatabase:'railway',restoreHost:'verify-db.railway.internal',
-  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(),backupGet:grant(),reportPut:grant()}};
+  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created),backupGet:grant(created),reportPut:grant(created)}};
  const trace=join(folder,'trace-'+number++),forbidden=trace+'-forbidden';writeFileSync(trace,'');
  const result=spawnSync(process.execPath,['--import',preload,fileURLToPath(worker)],{env:{...env,FIXTURE_MODE:mode,FIXTURE_WORKER_URL:worker.href,FIXTURE_TRACE:trace,FIXTURE_FORBIDDEN:forbidden,
   KINGDOM_RELEASE_JOB_REQUEST:Buffer.from(JSON.stringify(request)).toString('base64url'),...overrides},encoding:'utf8',timeout:15000});
  assert.equal(result.error,undefined,'The offline worker subprocess must finish.');
  assert.equal(existsSync(forbidden),false,'Real network, DNS, child processes and unexpected external operations are blocked.');
  assert.doesNotMatch(result.stdout+result.stderr,/SYNTHETIC_UNSAFE_EXCEPTION_DETAIL_MUST_NOT_BE_LOGGED|synthetic-credential-must-not-leak|fixture\.invalid|railway\.internal|postgres:/,'Raw tool/provider output and credentials stay private');
- const diagnostics=[],progress=[],tables=[];
+ const diagnostics=[],progress=[],tables=[],termination=[];
  const stderr=result.stderr.split('\n').filter(line=>{
   if(line.startsWith('PRIVATE_VERIFICATION_TOOL: ')){diagnostics.push(JSON.parse(line.slice('PRIVATE_VERIFICATION_TOOL: '.length)));return false;}
   if(line.startsWith('UPGRADE_PROGRESS: ')){progress.push(JSON.parse(line.slice('UPGRADE_PROGRESS: '.length)));return false;}
   if(line.startsWith('UPGRADE_TABLE: ')){tables.push(JSON.parse(line.slice('UPGRADE_TABLE: '.length)));return false;}
+  if(line.startsWith('PRIVATE_RESTORE_TERMINATION: ')){termination.push(line.slice('PRIVATE_RESTORE_TERMINATION: '.length));return false;}
   return true;
  }).join('\n');
- return {...result,stderr,rawStderr:result.stderr,diagnostics,progress,tables,trace:readFileSync(trace,'utf8').trim().split('\n').filter(Boolean)};
+ return {...result,stderr,rawStderr:result.stderr,diagnostics,progress,tables,termination,trace:readFileSync(trace,'utf8').trim().split('\n').filter(Boolean)};
 }
 const source=['source-pool','source-connect','source-read-only','source-status','source-privacy-schema','source-erasure-status','source-world-population','source-rollback','source-release','source-close'];
 const prerequisites=['restore-pool','restore-connect','temporary-directory','cluster-query','advisory-lock','copy-check','storage-check'];
@@ -59,8 +61,9 @@ for(const [mode,substage,last,tail]of[
  assert.deepEqual(result.trace,[...source,...prerequisites.slice(0,prerequisites.indexOf(last)+1),...tail]);
 });
 
-const successTrace=[...source,...prerequisites,'backup','archive-list','plain-digest','ephemeral-key','ephemeral-recipient','encrypt','cipher-digest',
- 'encrypted-upload','conditional-upload','encrypted-download','decrypt','restored-digest','archive-list','create-copy','copy-pool','restore-privilege-inspect','restore-privilege-defaults','restore-privilege-verify','copy-close','restore-copy','copy-migration-check','copy-pool','world-population-fence','copy-close','report-upload',...cleanup];
+const verifiedTrace=[...source,...prerequisites,'backup','archive-list','plain-digest','ephemeral-key','ephemeral-recipient','encrypt','cipher-digest',
+ 'encrypted-upload','conditional-upload','encrypted-download','decrypt','restored-digest','archive-list','create-copy','copy-pool','restore-privilege-inspect','restore-privilege-defaults','restore-privilege-verify','copy-close','restore-copy','copy-migration-check','copy-pool','world-population-fence','copy-close'];
+const successTrace=[...verifiedTrace,...cleanup,'report-upload'];
 for(const mode of ['success','one_byte_above_limit'])test('successful preparation retains the complete backup and restoration gates: '+mode,()=>{
  const result=run(mode);assert.equal(result.status,0);assert.equal(result.stderr,'');
  assert.equal(result.stdout,'Private release verification completed. No source database was changed.\n');assert.deepEqual(result.trace,successTrace);
@@ -76,7 +79,7 @@ test('independent population fence follows migration verification and precedes e
 test('failed population reconciliation cannot upload or register successful recovery',()=>{
  const result=run('world_copy_failure',{overrides:{KINGDOM_GRAVEYARD_VERIFY_KEY:'synthetic-public-key',KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});assert.equal(result.status,1);assert.equal(result.stdout,'');
  assert.equal(result.stderr,'Private release verification failed at copy-world-population-reconciliation'+suffix);
- assert.deepEqual(result.trace,[...successTrace.slice(0,successTrace.indexOf('report-upload')),...cleanup]);
+ assert.deepEqual(result.trace,[...verifiedTrace,...cleanup]);
  assert.ok(!result.trace.some(event=>event.startsWith('registration-')||event==='report-upload'));
 });
 
@@ -100,24 +103,68 @@ for(const [mode,gate,trace,overrides]of[
  assert.equal(result.stderr,'Private release verification failed at '+gate+suffix);assert.deepEqual(result.trace,trace);
 });
 
+test('a startup beyond the preparation deadline opens no database or report connection',()=>{
+ const result=run('success',{requestAgeMs:releaseBudget.preparationMs+1000});
+ assert.equal(result.status,1);assert.deepEqual(result.trace,[]);assert.equal(result.stdout,'');
+});
+
+for(const [mode,receipt]of[
+ ['restore_stalls','CONFIRMED'],['restore_backend_lingers','UNCONFIRMED'],['restore_backend_unreadable','UNCONFIRMED']
+])test('a failed atomic restore reports exact-copy termination evidence and cannot proceed: '+mode,()=>{
+ const result=run(mode);
+ assert.equal(result.status,1);assert.equal(result.stdout,'');
+ assert.deepEqual(result.trace.slice(-6),['kill-SIGKILL',cleanup[0],'restore-session-check',...cleanup.slice(1)]);
+ assert.deepEqual(result.termination,['REQUESTED',receipt]);
+ assert.ok(result.trace.indexOf('kill-SIGTERM')<result.trace.indexOf('kill-SIGKILL'));
+ assert.ok(!result.trace.includes('copy-migration-check')&&!result.trace.includes('report-upload'));
+ assert.equal(result.diagnostics.at(-1).category,'TIMEOUT');
+ assert.equal(result.diagnostics.at(-1).timeout_ms,releaseBudget.restoreMs);
+ assert.equal(result.diagnostics.at(-1).signal,'SIGKILL');
+});
+
+for(const mode of ['cleanup_failure','unlock_failure','pool_close_failure','cleanup_stalls'])test('incomplete scratch cleanup blocks report and registration: '+mode,()=>{
+ const result=run(mode,{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});
+ assert.equal(result.status,1);assert.equal(result.stdout,'');
+ assert.ok(result.trace.includes('temporary-cleanup'));
+ assert.ok(!result.trace.includes('report-upload')&&!result.trace.includes('registration-write'));
+ assert.equal(result.stderr,mode==='cleanup_stalls'?'PRIVATE_VERIFICATION_DEADLINE: STOP\n':
+  'Private release verification failed at recovery-cleanup'+suffix);
+ if(mode!=='cleanup_stalls')assert.deepEqual(result.trace.slice(-cleanup.length),cleanup);
+});
+
+test('a stalled journal check exits after its cleanup allowance without reporting success',()=>{
+ const result=run('journal_stalls',{overrides:{KINGDOM_ERASURE_RECONCILIATION_REQUIRED:'1',KINGDOM_ERASURE_JOURNAL_URL:'https://journal.fixture.invalid/',
+  KINGDOM_ERASURE_VERIFY_KEY:'synthetic-key',KINGDOM_ERASURE_JOURNAL_READ_TOKEN:'synthetic-journal-token',KINGDOM_ERASURE_SCOPE_DIGEST:'9'.repeat(64)}});
+ assert.equal(result.status,1);assert.equal(result.stdout,'');
+ assert.equal(result.stderr,'PRIVATE_VERIFICATION_DEADLINE: STOP\n');
+ assert.ok(result.trace.includes('erasure-fence'));assert.ok(!result.trace.includes('report-upload'));
+});
+
+test('a leaked handle after report and cleanup cannot keep the worker alive',()=>{
+ const result=run('lingering_handle');
+ assert.equal(result.status,1);
+ assert.deepEqual(result.trace,successTrace);
+ assert.equal(result.stderr,'PRIVATE_VERIFICATION_DEADLINE: STOP\n');
+});
+
 test('post-deployment verification stays read-only and skips all restore prerequisites',()=>{
  const result=run('success',{jobMode:'verify'});assert.equal(result.status,0);assert.equal(result.stderr,'');
  assert.equal(result.stdout,'Private release verification completed. No source database was changed.\n');assert.deepEqual(result.trace,[...source,'report-upload']);
 });
 
 for(const [mode,expected,events]of[
- ['success','PASS',['registration-identity','report-upload','registration-write']],
- ['registration_failure','FAIL',['registration-identity','report-upload','registration-write']],
- ['registration_identity_failure','FAIL',['registration-identity','report-upload']]
+ ['success','PASS',['report-upload','registration-write']],
+ ['registration_failure','FAIL',['report-upload','registration-write']],
+ ['registration_identity_failure','FAIL',['report-upload']]
 ])test('opt-in registration is ordered after verified report upload and failure is metadata-only: '+mode,()=>{
  const result=run(mode,{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1',KINGDOM_COPY_REGISTRATION_DATABASE_URL:'synthetic-credential-must-not-leak'}});
  assert.equal(result.status,0);assert.equal(result.stderr,expected==='FAIL'?'COPY_REGISTRATION: FAIL\n':'');assert.equal(result.stdout,(expected==='PASS'?'COPY_REGISTRATION: PASS\n':'')+'Private release verification completed. No source database was changed.\n');
- assert.deepEqual(result.trace,[...successTrace.slice(0,successTrace.indexOf('report-upload')),...events,...cleanup]);
+ assert.deepEqual(result.trace,[...verifiedTrace,'registration-identity',...cleanup,...events]);
 });
 test('an opt-in report upload failure cannot register or be swallowed by optional error handling',()=>{
  const result=run('report_failure',{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});assert.equal(result.status,1);assert.equal(result.stdout,'');
  assert.equal(result.stderr,'Private release verification failed at verified-recovery-report'+suffix);
- assert.deepEqual(result.trace,[...successTrace.slice(0,successTrace.indexOf('report-upload')),'registration-identity','report-upload',...cleanup]);
+ assert.deepEqual(result.trace,[...verifiedTrace,'registration-identity',...cleanup,'report-upload']);
 });
 test('an opt-in migration failure cannot capture identity, upload success or register metadata',()=>{
  const result=run('migration_failure',{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});assert.equal(result.status,1);assert.equal(result.stdout,'');
@@ -234,4 +281,32 @@ test('per-table progress forwards only bounded aggregate records in the active s
 test('table timings cannot certify a failed checker or create a recovery registration',()=>{
  const result=run('migration_table_progress_failure',{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});assert.equal(result.status,1);assert.equal(result.stdout,'');assert.equal(result.tables.length,1);
  assert.equal(result.diagnostics.at(-1).category,'EXIT_NONZERO');assert.ok(!result.trace.some(event=>event.startsWith('registration-')||event==='report-upload'));assert.deepEqual(result.trace.slice(-cleanup.length),cleanup);
+});
+
+test('real timeout removes a stubborn descendant after the restore leader exits',{timeout:8000,skip:process.platform!=='linux'},async()=>{
+ const text=readFileSync(worker,'utf8'),runtime=text.slice(text.indexOf('const toolGates='),text.indexOf('\nfunction pgEnvironment'));
+ const marker=join(folder,'stubborn-descendant'),abort=new AbortController(),messages=[];
+ let leader;
+ const execute=new Function('spawn','setTimeout','clearTimeout','process','console',"let gate='isolated-restore';\n"+runtime+'\nreturn execute;')(
+  (...args)=>(leader=spawn(...args)),setTimeout,clearTimeout,process,{error:line=>messages.push(line)});
+ const nested="process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},100)";
+ const parent="require('node:child_process').spawn(process.execPath,['-e',process.argv[2],process.argv[1]],{stdio:'ignore'}).unref();setInterval(()=>{},100)";
+ const result=execute(process.execPath,['-e',parent,marker,nested],{timeout:4500,signal:abort.signal}).then(()=>null,error=>error);
+ let descendant;
+ const isRunning=()=>{
+  try{return !/\) [ZX] /.test(readFileSync('/proc/'+descendant+'/stat','utf8'));}catch(error){if(error.code==='ENOENT')return false;throw error;}
+ };
+ try{
+  for(let i=0;i<100&&!existsSync(marker);i++)await delay(20);
+  descendant=Number(readFileSync(marker,'utf8'));
+  assert.equal(isRunning(),true,'Wait for the descendant to install its SIGTERM handler');
+  abort.abort();
+  assert.match((await result)?.message??'',/Private verification tool failed/);
+  for(let i=0;i<50&&isRunning();i++)await delay(20);
+  assert.equal(isRunning(),false,'SIGKILL also reaches helpers without inherited stdio');
+  assert.equal(JSON.parse(messages.at(-1).slice('PRIVATE_VERIFICATION_TOOL: '.length)).category,'TIMEOUT');
+ }finally{
+  abort.abort();
+  if(leader?.pid)try{process.kill(-leader.pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}
+ }
 });

@@ -161,3 +161,32 @@ test('first-transition credential handoff stays after independent recovery/proof
 test('pre-backup credential setup binding rejects a changed mode without touching provider or proof',()=>{
  const r=run('image_setup_mismatch','prepare',imageEnv);assert.equal(r.status,1);assert.match(r.stderr,/IMAGE_CANDIDATE_VERIFICATION: FAIL/);assert.ok(!r.trace.some(x=>['stage','proof','image_deploy','upload'].includes(x)));
 });
+
+test('the original target identity can survive a long recovery only after fresh preflight',()=>{
+ const r=run('image_late_unchanged','promote',imageEnv);
+ assert.equal(r.status,0,r.stderr);
+ assert.ok(r.trace.indexOf('image_preflight')<r.trace.indexOf('proof'));
+ assert.ok(r.trace.indexOf('proof')<r.trace.indexOf('image_deploy'));
+});
+
+test('a changed target after long recovery fails before signing or deployment',()=>{
+ const r=run('image_late_drifted','promote',imageEnv);
+ assert.equal(r.status,1);
+ assert.match(r.stderr,/IMAGE_CANDIDATE_VERIFICATION: FAIL/);
+ assert.ok(r.trace.includes('image_preflight'));
+ assert.ok(!r.trace.includes('proof')&&!r.trace.includes('image_deploy'));
+});
+
+test('controller setup that consumes its own allowance cannot stage a recovery request',()=>{
+ const result=run('controller_setup_elapsed');
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'BACKUP_RESTORE_VERIFICATION: FAIL\n'+generic);
+ assert.deepEqual(result.trace,['store_close']);
+});
+
+test('a late controller ciphertext transfer cannot publish a recovery manifest',()=>{
+ const result=run('controller_export_elapsed');
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'BACKUP_RESTORE_VERIFICATION: FAIL\n'+generic);
+ assert.deepEqual(result.trace,[...completed,'report','download','store_close']);
+});

@@ -9,7 +9,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {recoveryStore} from '../deployment/release/store.mjs';
-import {protocol,copyName,checkJobReport} from '../deployment/release/protocol.mjs';
+import {protocol,copyName,checkJobReport,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {signProof} from '../deployment/release/proof.mjs';
 
 const env={...process.env};for(const key of ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH'])delete env[key];
@@ -55,7 +55,8 @@ try{
  const fingerprint=await candidateDigest();
  async function request(mode='prepare'){
   const jobId='gh_123_1_'+randomBytes(16).toString('hex'),prefix='kingdom-releases/'+'a'.repeat(40)+'/'+jobId+'/';
-  return {protocol,mode,jobId,sha:'a'.repeat(40),candidateDigest:fingerprint,createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+1800000).toISOString(),projectId,environmentId,gameServiceId,workerServiceId,sourceHost,sourceDatabase:'railway_test',restoreHost,origin:common.APP_ORIGIN,backupOrigin:'https://recovery.test:8443',backupRecipient:recipient,copy:copyName(jobId),urls:{reportPut:await grant(prefix+mode+'.json','PUT'),...(mode==='prepare'?{backupPut:await grant(prefix+'realm.dump.age','PUT'),backupGet:await grant(prefix+'realm.dump.age','GET')}:{})}};
+  const createdAt=Date.now();
+  return {protocol,mode,jobId,sha:'a'.repeat(40),candidateDigest:fingerprint,createdAt:new Date(createdAt).toISOString(),expiresAt:new Date(createdAt+requestLifetimeMs(mode)).toISOString(),projectId,environmentId,gameServiceId,workerServiceId,sourceHost,sourceDatabase:'railway_test',restoreHost,origin:common.APP_ORIGIN,backupOrigin:'https://recovery.test:8443',backupRecipient:recipient,copy:copyName(jobId),urls:{reportPut:await grant(prefix+mode+'.json','PUT'),...(mode==='prepare'?{backupPut:await grant(prefix+'realm.dump.age','PUT'),backupGet:await grant(prefix+'realm.dump.age','GET')}:{})}};
  }
  async function runWorker(request,{trust=true,overrides={}}={}){
   const file=await envFile('worker.env',{...common,DATABASE_URL:reader,KINGDOM_RELEASE_WORKER:'1',RAILWAY_SERVICE_ID:workerServiceId,RAILWAY_DEPLOYMENT_ID:randomUUID(),KINGDOM_BACKUP_ORIGIN:'https://recovery.test:8443',NO_PROXY:sourceHost+','+restoreHost+',recovery.test,127.0.0.1,localhost',...(trust?{NODE_EXTRA_CA_CERTS:'/test-ca.pem'}:{}),KINGDOM_RELEASE_JOB_REQUEST:Buffer.from(JSON.stringify(request)).toString('base64url'),...overrides});

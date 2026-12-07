@@ -798,6 +798,11 @@
       "weight": 1
     },
     {
+      "file": "tests/release-deadlines.test.mjs",
+      "lane": "unit",
+      "weight": 1
+    },
+    {
       "file": "tests/release-deployment.test.mjs",
       "lane": "unit",
       "weight": 1

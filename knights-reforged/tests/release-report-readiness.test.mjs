@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {getReport,getFile} from '../deployment/release/transfer.mjs';
-import {checkJobReport,copyName,protocol} from '../deployment/release/protocol.mjs';
+import {checkJobReport,copyName,protocol,recoveryObservationMs} from '../deployment/release/protocol.mjs';
 
 // No sockets, credentials, provider responses or real-time polling. Simulate an
 // exact-object S3 grant before/after the worker's conditional report PUT.
@@ -55,11 +55,20 @@ for(const code of [403,404])test('persistent '+code+' fails closed at the existi
  t.mock.timers.tick(30000);await flush();assert.equal(h.requests.length,400);
 });
 
-test('a caller cannot extend the existing 20-minute maximum',async t=>{
- const h=harness(t,()=>pending(403));const result=capture(h.read({deadline:epoch+3600000}));await flush();
- t.mock.timers.tick(1200000);await flush();
- assert.ok((await result).error);assert.equal(h.requests.length,1);
+test('a caller cannot extend the maximum recovery observation window',async t=>{
+ const h=harness(t,()=>pending(403));
+ const result=capture(h.read({deadline:epoch+recoveryObservationMs+30000}));await flush();
+ assert.equal(h.requests.length,1);
+
+ t.mock.timers.tick(recoveryObservationMs-1);await flush();
+ assert.equal(h.requests.length,2);assert.deepEqual(h.statuses,['HTTP_403']);
+
+ t.mock.timers.tick(1);await flush();
  assert.deepEqual(h.statuses,['HTTP_403','DEADLINE']);
+ const {error}=await result;
+ assert.match(error?.message??'',/The private verification report could not be retrieved/);
+ assert.equal(h.requests.length,2);
+ t.mock.timers.tick(30000);await flush();assert.equal(h.requests.length,2);
 });
 
 test('a shorter deadline stops before another GET, including a partial polling interval',async t=>{

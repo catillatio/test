@@ -2,9 +2,10 @@
 // boundaries; its guards, crypto, identity verifier, report checks and catch run.
 import {registerHooks,syncBuiltinESMExports} from 'node:module';
 import {appendFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {copyName,protocol} from '../../deployment/release/protocol.mjs';
+import {copyName,protocol,releaseBudget,reportDeadline,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 import {getReport as readReport} from '../../deployment/release/transfer.mjs';
 import {signProof as signReleaseProof,verifyProof} from '../../deployment/release/proof.mjs';
 import {approval as imageApproval} from './release-image.mjs';
@@ -15,6 +16,7 @@ import child from 'node:child_process';import workers from 'node:worker_threads'
 
 const ids=JSON.parse(process.env.FIXTURE_IDS),mode=process.env.FIXTURE_MODE;
 const deploymentId='77777777-7777-4777-8777-777777777777';
+const baseline='fixture authenticated target baseline',baselineDigest=createHash('sha256').update(baseline).digest('hex');
 const secret='synthetic-private-provider-output https://fixture:fixture@private.invalid/?signature=fixture';
 const record=label=>appendFileSync(process.env.FIXTURE_TRACE,label+'\n');
 const block=()=>{appendFileSync(process.env.FIXTURE_FORBIDDEN,'blocked\n');throw new Error(secret);};
@@ -25,7 +27,7 @@ syncBuiltinESMExports();
 
 function grant(method='GET'){
  const url=new URL('https://recovery.fixture.invalid/object');
- for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':'3600',
+ for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':'3600','X-Amz-Date':new Date().toISOString().replace(/[-:]|[.]\d{3}/g,''),
   'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':method==='PUT'?'host;if-none-match':'host'}))url.searchParams.set(key,value);
  return url.href;
 }
@@ -49,7 +51,7 @@ function saved(){
  if(mode==='image_backup_failed')report.restoredCopy.passed=false;
  return {request,report,backupKey};
 }
-let request,workerCompleted=false,completionReads=0,completionStarted;
+let request,workerCompleted=false,completionReads=0;
 const fixture={
  store:()=>({grant:async(key,method)=>grant(method),close:()=>record('store_close')}),
  signProof:(...args)=>{
@@ -63,7 +65,13 @@ const fixture={
  },
  readFile:async path=>{
   if(String(path).endsWith('/verified-image-candidate.json')){record('read_image_candidate');if(mode==='image_candidate_missing')throw Error(secret);return JSON.stringify(imageApproval());}
-  if(String(path).endsWith('/verified-image-target.json')){record('read_image_target');if(mode==='image_target_missing')throw Error(secret);return JSON.stringify({sha:process.env.GITHUB_SHA,jobId:'gh_123_1',registrySetup:mode==='image_setup_mismatch'?'mismatched':process.env.KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS==='true'?'install-read-only':'preconfigured',definitionDigest:imageApproval().definitionDigest,checkedAt:Date.now()-1000,expiresAt:mode==='image_target_stale'?0:Date.now()+2600000,runningTargetDigest:'f'.repeat(64)});}
+  if(String(path).endsWith('/verified-image-target.json')){
+   record('read_image_target');if(mode==='image_target_missing')throw Error(secret);
+   const checkedAt=Date.now()-(mode.startsWith('image_late_')?2800000:1000);
+   return JSON.stringify({sha:process.env.GITHUB_SHA,jobId:'gh_123_1',
+    registrySetup:mode==='image_setup_mismatch'?'mismatched':process.env.KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS==='true'?'install-read-only':'preconfigured',
+    definitionDigest:imageApproval().definitionDigest,checkedAt,expiresAt:mode==='image_target_stale'?0:checkedAt+2700000,runningTargetDigest:baselineDigest});
+  }
   record('read_retained');if(mode==='retained_missing')throw new Error(secret);return JSON.stringify(saved());
  },
  writeFile:async(path,text)=>{record('manifest');if(mode==='manifest_failure')throw new Error(secret);
@@ -73,7 +81,7 @@ const fixture={
  cp:async()=>{if(mode==='bundle_failure')throw new Error(secret);},rm:async()=>record('cleanup'),
  fileDigest:async()=>{record('digest');return {sha256:(mode==='retained_corrupt'?'0':'4').repeat(64),bytes:200500};},
  getReport:async(url,options)=>{
-  if(!workerCompleted||!Number.isFinite(options?.deadline)||options.deadline>Date.parse(request.expiresAt)||options.deadline>completionStarted+1200000)return block();
+  if(!workerCompleted||options?.deadline!==reportDeadline(request))return block();
   record('report');if(mode==='report_failure')throw new Error(secret);
   if(mode==='report_readiness'||mode==='report_denied'||mode==='report_bad_status'||mode==='report_timeout_status')return readReport(url,{...options,...(mode==='report_denied'?{deadline:Date.now()+500}:{})});
   const report=reportFor(request);
@@ -81,8 +89,24 @@ const fixture={
   if(mode==='report_identity')report.workerDeploymentId=ids[3];
   return report;
  },
- getFile:async()=>{record('download');if(mode==='download_failure')throw new Error(secret);},
+ getFile:async(_url,_path,_expected,{signal}={})=>{
+  record('download');if(mode==='download_failure')throw new Error(secret);
+  if(!(signal instanceof AbortSignal))return block();
+  if(mode==='controller_export_elapsed'){
+   const now=Date.now();Date.now=()=>now+releaseBudget.controllerExportMs+1;
+  }
+ },
+ candidateDigest:async()=>{
+  if(mode==='controller_setup_elapsed'){
+   const now=Date.now();Date.now=()=>now+releaseBudget.controllerSetupMs+1;
+  }
+  return 'd'.repeat(64);
+ },
  authenticateImage:async()=>{record('image_authenticate');if(mode==='image_registry_failed')throw Error(secret);},
+ preflightImageTarget:async(settings,image,{token})=>{
+  record('image_preflight');if(token!==process.env.RAILWAY_TOKEN||settings.sha!==image.candidate.sha)return block();
+  return {baseline:mode==='image_late_drifted'?baseline+' changed':baseline};
+ },
  deployImage:async(settings,image,values,options)=>{
   record('image_deploy');
   if(process.env.KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS==='true'){if(settings.registrySetup!=='install-read-only'||options.credentials?.username!=='catillatio'||options.credentials?.password!==process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN)return block();}
@@ -90,7 +114,7 @@ const fixture={
   if(mode==='image_provider_failure')throw Error(secret);
   const p=verifyProof(values.KINGDOM_RELEASE_BACKUP_PROOF,process.env.KINGDOM_RELEASE_VERIFY_KEY,
    {RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[2],APP_ORIGIN:'https://realm.fixture.invalid',DATABASE_URL:'postgres://fixture:fixture@game-db.railway.internal/railway',KINGDOM_RESTORE_DATABASE_URL:'postgres://fixture:fixture@verify-db.railway.internal/railway',KINGDOM_RELEASE_SHA:values.KINGDOM_RELEASE_SHA,KINGDOM_RESTORE_TEST_DATABASE:values.KINGDOM_RESTORE_TEST_DATABASE,KINGDOM_RELEASE_ARTIFACT_KIND:'oci-image-v1',KINGDOM_RELEASE_IMAGE_REFERENCE:values.KINGDOM_RELEASE_IMAGE_REFERENCE,KINGDOM_RELEASE_IMAGE_DIGEST:values.KINGDOM_RELEASE_IMAGE_DIGEST},'d'.repeat(64),{imageIdentity:image.candidate.identity});
-  if(p.protocol!=='kingdom-release-proof-v3'||p.image.definitionDigest!==imageApproval().definitionDigest||settings.imageTargetDigest!=='f'.repeat(64))return block();
+  if(p.protocol!=='kingdom-release-proof-v3'||p.image.definitionDigest!==imageApproval().definitionDigest||settings.imageTargetDigest!==baselineDigest)return block();
   return '88888888-8888-4888-8888-888888888888';
  },
  verifyImageDeployment:async()=>{record('image_identity');return {status:'SUCCESS'};},
@@ -103,6 +127,7 @@ const fixture={
     record('stage');failure=mode==='stage_failure';
     const encoded=args.find(value=>value.startsWith('KINGDOM_RELEASE_JOB_REQUEST='));if(!encoded)return block();
     request=JSON.parse(Buffer.from(encoded.slice('KINGDOM_RELEASE_JOB_REQUEST='.length),'base64url'));
+    if(Date.parse(request.expiresAt)-Date.parse(request.createdAt)!==requestLifetimeMs(request.mode))return block();
    }else if(service===ids[2]){
     record('game_stage');failure=mode==='game_stage';
     const value=key=>args.find(arg=>arg.startsWith(key+'='))?.slice(key.length+1);
@@ -140,7 +165,6 @@ globalThis.fetch=async(url,options)=>{
  if(url!=='https://backboard.railway.com/graphql/v2'||options.method!=='POST'||options.redirect!=='error')return block();
  const body=JSON.parse(options.body);if(body.variables.id!==deploymentId)return block();
  if(/^query KingdomReleaseWorkerCompletion/.test(body.query)){
-  if(completionStarted===undefined)completionStarted=Date.now();
   const running=mode==='worker_delayed'&&++completionReads===1;
   record(running?'worker_running':'worker_completion');
   if(mode==='worker_api_failure')throw new Error(secret);
@@ -158,10 +182,10 @@ const mocks={
  'node:child_process':'export const spawn=(...args)=>globalThis.releaseFixture.spawn(...args);',
  'node:fs/promises':['readFile','writeFile','mkdir','mkdtemp','cp','rm'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n'),
  './store.mjs':'export const recoveryStore=()=>globalThis.releaseFixture.store();',
- './candidate.mjs':"export const candidateDigest=async()=>'d'.repeat(64);",
+ './candidate.mjs':'export const candidateDigest=(...args)=>globalThis.releaseFixture.candidateDigest(...args);',
  './proof.mjs':'export const signProof=(...args)=>globalThis.releaseFixture.signProof(...args);',
  './image.mjs':'export const authenticateImage=(...args)=>globalThis.releaseFixture.authenticateImage(...args);',
- './image-deploy.mjs':'export const deployImage=(...args)=>globalThis.releaseFixture.deployImage(...args);export const verifyImageDeployment=(...args)=>globalThis.releaseFixture.verifyImageDeployment(...args);',
+ './image-deploy.mjs':'export const deployImage=(...args)=>globalThis.releaseFixture.deployImage(...args);export const verifyImageDeployment=(...args)=>globalThis.releaseFixture.verifyImageDeployment(...args);export const preflightImageTarget=(...args)=>globalThis.releaseFixture.preflightImageTarget(...args);',
  './transfer.mjs':['getFile','getReport','fileDigest'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n')
 };
 const sources=new Map(Object.entries(mocks).map(([name,source])=>['release-fixture:'+encodeURIComponent(name),source]));

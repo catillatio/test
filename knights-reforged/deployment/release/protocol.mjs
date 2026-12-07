@@ -6,6 +6,20 @@ export const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}
 export const digest=/^[a-f0-9]{64}$/;
 export const sha=/^[a-f0-9]{40}$/;
 export const protocol='kingdom-release-job-v2';
+export const releaseBudget=Object.freeze({
+ preparationMs:720000,restoreMs:900000,checkerMs:600000,reconciliationMs:60000,
+ cleanupMs:120000,reportMs:60000,receiptMs:30000,headroomMs:120000,
+ verifyMs:1200000,verifyCleanupMs:30000,controllerSetupMs:180000,controllerExportMs:720000,grantSeconds:3600
+});
+export const recoveryObservationMs=releaseBudget.preparationMs+releaseBudget.restoreMs+releaseBudget.checkerMs+
+ releaseBudget.reconciliationMs+releaseBudget.cleanupMs+releaseBudget.reportMs+releaseBudget.receiptMs;
+export function requestLifetimeMs(mode){
+ assert.ok(['prepare','verify'].includes(mode));
+ return mode==='prepare'?recoveryObservationMs+releaseBudget.headroomMs:releaseBudget.verifyMs;
+}
+export function reportDeadline(request){
+ return Date.parse(request.expiresAt)-(request.mode==='prepare'?releaseBudget.headroomMs:0);
+}
 export function copyName(jobId){return 'kc_'+createHash('sha256').update(jobId).digest('hex').slice(0,32)+'_restore_test';}
 export function httpsOrigin(value){
  const url=new URL(value);assert.equal(url.protocol,'https:');
@@ -21,6 +35,16 @@ export function privateDatabase(value){
  assert.ok(!name.endsWith('_restore_test'),'A restored copy cannot be the source database.');
  return {url,host:url.hostname,name};
 }
+export function checkGrantExpiry(url,expiresAt){
+ const signed=new URL(url).searchParams;
+ const stamp=signed.get('X-Amz-Date')??'',duration=Number(signed.get('X-Amz-Expires'));
+ const parts=/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(stamp);
+ assert.ok(parts&&Number.isSafeInteger(duration)&&duration>0&&duration<=releaseBudget.grantSeconds,'Invalid recovery grant lifetime.');
+ const [,year,month,day,hour,minute,second]=parts;
+ const iso=year+'-'+month+'-'+day+'T'+hour+':'+minute+':'+second+'.000Z',signedAt=Date.parse(iso);
+ assert.ok(Number.isFinite(signedAt)&&new Date(signedAt).toISOString()===iso&&signedAt+duration*1000>=expiresAt,
+  'The recovery grant must cover the request lifetime.');
+}
 export function checkRequest(request,{now=Date.now()}={}){
  assert.equal(request.protocol,protocol);assert.ok(['prepare','verify'].includes(request.mode));
  assert.match(request.jobId,/^gh_[0-9]{1,20}_[0-9]{1,5}_[a-f0-9]{32}$/);
@@ -28,8 +52,10 @@ export function checkRequest(request,{now=Date.now()}={}){
  for(const key of ['projectId','environmentId','gameServiceId','workerServiceId'])assert.match(request[key],uuid);
  assert.notEqual(request.gameServiceId,request.workerServiceId);
  assert.equal(request.copy,copyName(request.jobId));
- assert.ok(Number.isFinite(Date.parse(request.createdAt))&&Number.isFinite(Date.parse(request.expiresAt)));
- assert.ok(Date.parse(request.createdAt)<=now+60000&&Date.parse(request.expiresAt)>now&&Date.parse(request.expiresAt)-Date.parse(request.createdAt)<=3600000,'Release job request is stale or invalid.');
+ const createdAt=Date.parse(request.createdAt),expiresAt=Date.parse(request.expiresAt);
+ assert.ok(Number.isFinite(createdAt)&&Number.isFinite(expiresAt));
+ assert.ok(createdAt<=now+60000&&expiresAt>createdAt&&reportDeadline(request)>now&&expiresAt-createdAt<=requestLifetimeMs(request.mode),
+  'Release job request is stale or invalid.');
  for(const key of ['sourceHost','restoreHost'])assert.match(request[key],/^[a-z0-9.-]+\.railway\.internal$/);
  assert.notEqual(request.sourceHost,request.restoreHost,'Restore testing must use a separate PostgreSQL service.');
  assert.match(request.sourceDatabase,/^[a-zA-Z0-9_-]{1,63}$/);assert.ok(!request.sourceDatabase.endsWith('_restore_test'));
@@ -40,7 +66,7 @@ export function checkRequest(request,{now=Date.now()}={}){
   const url=new URL(request.urls[key]);assert.equal(url.origin,request.backupOrigin);
   assert.equal(url.protocol,'https:');assert.ok(!url.username&&!url.password&&!url.hash);
   assert.equal(url.searchParams.get('X-Amz-Algorithm'),'AWS4-HMAC-SHA256');
-  assert.ok(Number(url.searchParams.get('X-Amz-Expires'))>0&&Number(url.searchParams.get('X-Amz-Expires'))<=3600);
+  checkGrantExpiry(url,expiresAt);
   assert.match(url.searchParams.get('X-Amz-Signature')??'',digest);
   if(key.endsWith('Put'))assert.ok((url.searchParams.get('X-Amz-SignedHeaders')??'').split(';').includes('if-none-match'),'Uploads must be conditional, never overwrite recovery data.');
  }

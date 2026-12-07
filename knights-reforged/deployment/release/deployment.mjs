@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import timers from 'node:timers/promises';
-import {uuid} from './protocol.mjs';
+import {uuid,recoveryObservationMs,releaseBudget} from './protocol.mjs';
 
 // Railway CLI v5.70.0, existing-service `up --detach --json`, returns only
 // deploymentId and logsUrl. Neither the upload output nor its URL establishes
@@ -43,7 +43,7 @@ export async function verifyQueuedDeployment(output,expected,{token,fetcher=glob
 const completionQuery=`query KingdomReleaseWorkerCompletion($id: String!) {
  deployment(id: $id) { id projectId environmentId serviceId status deploymentStopped instances { id status } }
 }`;
-export async function waitForWorkerCompletion(deploymentId,expected,{token,deadline=Date.now()+1200000,signal,onStatus=()=>{},fetcher=globalThis.fetch}={}){
+export async function waitForWorkerCompletion(deploymentId,expected,{token,deadline=Date.now()+releaseBudget.verifyMs,signal,onStatus=()=>{},fetcher=globalThis.fetch}={}){
  const seen=new Set(),status=code=>{if(!seen.has(code)){seen.add(code);onStatus(code);}};
  const fail=code=>{status(code);throw new Error('Exact private worker completion could not be verified. Production promotion stopped.');};
  try{
@@ -52,7 +52,7 @@ export async function waitForWorkerCompletion(deploymentId,expected,{token,deadl
   assert.ok(typeof token==='string'&&token.trim()&&!/[\r\n]/.test(token));
   assert.notEqual(process.env.NODE_TLS_REJECT_UNAUTHORIZED,'0');assert.ok(Number.isFinite(deadline));
  }catch{fail('CONFIGURATION_REJECTED');}
- const end=Math.min(deadline,Date.now()+1200000);
+ const end=Math.min(deadline,Date.now()+recoveryObservationMs);
  const check=()=>{if(signal?.aborted)fail('ABORTED');if(Date.now()>=end)fail('DEADLINE');};
  let instanceId;
  for(;;){
