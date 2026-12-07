@@ -43,9 +43,9 @@ export function raritySchedule(startLevel:number,session:typeof questSessions[nu
    // are already legitimately earned. No invented unlocks or free equipment.
    const quest:QuestDefinition|undefined=expandedContent.quests.filter(q=>q.level<=level&&questRarities.quests[q.id]).sort((a,b)=>b.level-a.level||a.id.localeCompare(b.id))[0];
    if(!quest||mana<quest.mana)continue;
-   if(mana===maxMana)updated=at;mana-=quest.mana;completions++;xpEarned+=quest.xp;
+   if(mana===maxMana)updated=at;mana-=quest.mana;completions++;
    for(const id of questRarities.quests[quest.id]!)counts[id]=(counts[id]??0)+1;
-   const next=advanceProgression(level,progress,quest.xp,epoch);level=next.level;progress=next.progress;
+   const next=advanceProgression(level,progress,quest.xp,epoch);level=next.level;progress=next.progress;xpEarned+=next.xpAwarded;
    if(next.gained){levelups+=next.gained;mana=maxMana;updated=at;}
   }
   if([30,60,90].includes(day+1))checkpoints.push({day:day+1,completions,level,levelups,xpEarned,opportunities:{...counts},rates:[250,500,1000].map(ppm=>({ppm,items:Object.fromEntries(Object.entries(counts).map(([id,n])=>[id,{opportunities:n,expectedCopies:n*ppm/1000000,chanceAtLeastOne:1-(1-ppm/1000000)**n,expectedHourlyUpkeep:n*ppm/1000000*expandedContent.items.find(i=>i.id===id)!.upkeep}])),anyChance:1-(1-ppm/1000000)**Object.values(counts).reduce((a,b)=>a+b,0)}))});

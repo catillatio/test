@@ -68,7 +68,7 @@ test('E2a stored future epoch is dormant, grants serialize once per crossing and
   await r.db.query('INSERT INTO character_progression_epochs(character_id,policy_id,boundary_level,boundary_requirement,starting_progress) VALUES($1,$2,$3,$4,$5)',[a.id,epoch.policyId,epoch.boundaryLevel,epoch.boundaryRequirement,epoch.startingProgress]);
   assert.deepEqual(await readProgressionEpoch(r.db,a.id,'xp-post50-150-1'),epoch);
   await Promise.all([transaction(r.db,sql=>grantExperience(sql,a.id,1,new Date())),transaction(r.db,sql=>grantExperience(sql,a.id,1,new Date()))]);
-  let state=await r.me(a);assert.equal(state.level,101);assert.equal(state.levelXp,0);assert.equal(state.skillPoints,1);assert.equal(state.levelRequirement,levelRequirement(101));assert.equal(state.health,100);assert.equal(state.mana,20);assert.equal(state.spirit,3);
+  let state=await r.me(a);assert.equal(state.level,101);assert.equal(state.levelXp,0);assert.equal(state.skillPoints,1);assert.equal(state.levelRequirement,0);assert.equal(state.xpToNext,0);assert.equal(state.health,100);assert.equal(state.mana,20);assert.equal(state.spirit,3);
   await r.db.query('UPDATE characters SET health=20,mana=2,spirit=1 WHERE id=$1',[a.id]);await transaction(r.db,sql=>grantExperience(sql,a.id,0,new Date()));state=await r.me(a);assert.equal(state.health,20);assert.equal(state.mana,2);assert.equal(state.spirit,1);
   await assert.rejects(r.db.query('UPDATE character_progression_epochs SET boundary_requirement=1 WHERE character_id=$1',[a.id]));
   assert.equal((await r.db.query('SELECT count(*)::int n FROM progression_awards WHERE character_id=$1',[a.id])).rows[0]!.n,1);

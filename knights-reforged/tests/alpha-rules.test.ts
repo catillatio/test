@@ -1,11 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { alpha,itemById,advanceLevel,levelRequirement,selectEquipment,activeArmy,propertyQuote,propertyPrice,maintenanceBill,resolveAlphaCombat,areRivals } from '../src/alpha-rules.js';
+import { alpha,MAX_LEVEL,itemById,advanceLevel,levelRequirement,selectEquipment,activeArmy,propertyQuote,propertyPrice,maintenanceBill,resolveAlphaCombat,areRivals } from '../src/alpha-rules.js';
 
 test('alpha progression carries excess XP and awards each crossed level once',() => {
-  assert.deepEqual(advanceLevel(1,11,20),{level:3,progress:1,points:2,gained:2});
+  assert.deepEqual(advanceLevel(1,11,20),{level:3,progress:1,points:2,gained:2,xpAwarded:20});
   assert.equal(levelRequirement(10),200);
   assert.throws(() => advanceLevel(1,12,1));
+});
+test('legacy progression reaches 101 exactly and only credits XP and points through the cap',()=>{
+  assert.equal(MAX_LEVEL,101);
+  const progress=levelRequirement(100)-20;
+  for(const award of [20,100]){
+    assert.deepEqual(advanceLevel(100,progress,award),{level:101,progress:0,points:1,gained:1,xpAwarded:20});
+  }
+  const throughCap=levelRequirement(98)+levelRequirement(99)+levelRequirement(100)-5;
+  assert.deepEqual(advanceLevel(98,5,1000000),{level:101,progress:0,points:3,gained:3,xpAwarded:throughCap});
+  assert.deepEqual(advanceLevel(101,0,100),{level:101,progress:0,points:0,gained:0,xpAwarded:0});
+  assert.deepEqual(advanceLevel(109,17,100),{level:109,progress:17,points:0,gained:0,xpAwarded:0});
 });
 test('army equipment uses quantities, category caps and different attack/defense preferences',() => {
   const inventory = ['ash-spear','iron-sword','padded-coat','ember-word','hearth-ward'].map(id => ({...itemById.get(id)!,inventoryId:id,quantity:id==='ash-spear'?20:1}));

@@ -1,4 +1,4 @@
-import {alpha,levelRequirement} from './alpha-rules.js';
+import {advanceLevel,levelRequirement} from './alpha-rules.js';
 import {compatibility,safeCount,type ProgressionPolicy} from './compatibility-rules.js';
 import type {Sql} from './db.js';
 import {realmPolicy} from './realm-policy.js';
@@ -32,7 +32,5 @@ export async function readProgressionEpoch(sql:Sql,characterId:string,policy?:Pr
  requirementForEpoch(row.boundaryLevel,row);return row;
 }
 export function advanceProgression(level:number,progress:number,award:number,epoch?:ProgressionEpoch){
- safeCount(progress,0,requirementForEpoch(level,epoch)-1);safeCount(award,0,1000000);let remaining=progress+award;const before=level;
- while(remaining>=requirementForEpoch(level,epoch)){remaining-=requirementForEpoch(level,epoch);level++;}
- return {level,progress:remaining,points:(level-before)*alpha.progression.pointsPerLevel,gained:level-before};
+ return advanceLevel(level,progress,award,current=>requirementForEpoch(current,epoch));
 }

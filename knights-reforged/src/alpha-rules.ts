@@ -45,11 +45,25 @@ export function levelRequirement(level: number): number {
   if (!safe(level,1,42949673)) throw new RangeError('Invalid level.');
   return level < alpha.progression.thresholds.length ? alpha.progression.thresholds[level]! - alpha.progression.thresholds[level-1]! : alpha.progression.laterBase + (level-alpha.progression.thresholds.length)*alpha.progression.laterStep;
 }
-export function advanceLevel(level: number, progress: number, award: number) {
-  if (!safe(progress) || !safe(award,0,1000000) || progress >= levelRequirement(level)) throw new RangeError('Invalid progression.');
-  let remaining = progress + award; const before = level;
-  while (remaining >= levelRequirement(level)) { remaining -= levelRequirement(level); level++; }
-  return { level, progress: remaining, points: (level-before)*alpha.progression.pointsPerLevel, gained: level-before };
+export const MAX_LEVEL = 101;
+
+export function advanceLevel(level: number, progress: number, award: number, requirement = levelRequirement) {
+  if (!safe(level,1) || !safe(progress) || !safe(award,0,1000000)) throw new RangeError('Invalid progression.');
+  // Existing characters keep their attained level and historical progress.
+  if (level >= MAX_LEVEL) return { level, progress, points: 0, gained: 0, xpAwarded: 0 };
+  let needed = requirement(level);
+  if (progress >= needed) throw new RangeError('Invalid progression.');
+  let remaining = progress + award;
+  const before = level;
+  while (remaining >= needed) {
+    remaining -= needed;
+    level++;
+    if (level === MAX_LEVEL) break;
+    needed = requirement(level);
+  }
+  const discarded = level === MAX_LEVEL ? remaining : 0;
+  const gained = level - before;
+  return { level, progress: remaining - discarded, points: gained * alpha.progression.pointsPerLevel, gained, xpAwarded: award - discarded };
 }
 export interface OwnedItem extends ItemDefinition {resaleSteps?:number[];maxSell?:number; inventoryId: string; quantity: number;effectiveUpkeep?:number;maintenanceExempt?:boolean; }
 export interface SelectedItem { presentationId?:string; itemId: string; name: string; category: Category; quantity: number; attack: number; defense: number; }

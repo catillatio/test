@@ -14,6 +14,9 @@ function browser(fetch,{land=false,incomeNext=''}={}){
   const timers=Object.fromEntries(['health','mana','spirit'].map(name=>[name,node({dataset:{next:name==='mana'?'2026-10-17T12:00:05.000Z':''}})]));
   const meters=Object.fromEntries(['health','mana','spirit'].map(name=>[name,node()]));
   const quantityMenu=node({textContent:'Quantity controls',dataset:{level:'1'}}),paymentTimer=node(),xp=node(),level=node(),hourly=node(),quest=node({dataset:{questRun:'border-patrol'},disabled:false}),attack=node({dataset:{attackReady:'true'},disabled:true}),status=node();
+  const capLabel=node(),progressLevel=node(),xpDetail=node(),xpSummary=node({setAttribute(name,value){this[name]=value;}});
+  const progressElements=[xp,node(),node()];
+  for(const element of progressElements)element.remove=()=>{element.removed=true;};
   root.querySelector=selector=>{
     for(const name of ['health','mana','spirit']){
       if(selector==='[data-resource-value="'+name+'"]')return values[name];
@@ -26,9 +29,13 @@ function browser(fetch,{land=false,incomeNext=''}={}){
     return null;
   };
   root.querySelectorAll=selector=>selector==='[data-recovery]'?Object.values(timers):[];
-  const document={hidden:false,querySelector:selector=>selector==='[data-realm-state]'?root:selector==='[data-land-screen]'&&land?{}:selector==='[data-xp-meter]'?xp:null,
+  const document={hidden:false,querySelector:selector=>selector==='[data-realm-state]'?root:selector==='[data-land-screen]'&&land?{}:selector==='[data-xp-meter]'?xp:selector==='[data-xp-summary]'?xpSummary:null,
     querySelectorAll:selector=>{
       if(selector==='[data-wallet-gold]')return [wallet];if(selector==='[data-level]')return [level,quantityMenu];
+      if(selector==='[data-next-level-label]')return [capLabel];
+      if(selector==='[data-progression-level]')return [progressLevel];
+      if(selector==='[data-xp-panel-detail]')return [xpDetail];
+      if(selector==='[data-xp-meter], [data-next-level-meter], [data-next-unlock]')return progressElements;
       if(selector==='[data-payment-gold]')return [hourly];
       if(selector==='[data-quest-run]')return [quest];if(selector==='button[data-attack-ready]')return [attack];
       if(selector==='[data-connection-status]')return [status];
@@ -38,7 +45,7 @@ function browser(fetch,{land=false,incomeNext=''}={}){
   runInNewContext(source,{document,window:{addEventListener:(name,fn)=>windowListeners.set(name,fn)},CustomEvent:class{constructor(type,options={}){this.type=type;this.detail=options.detail;}},performance:{now:()=>elapsed},AbortController,
     fetch:async(url,options)=>{requests.push({url,options});return fetch();},
     setTimeout:()=>1,clearTimeout:()=>{},setInterval:(callback,delay)=>intervals.push({callback,delay})});
-  return {quantityMenu,wallet,values,timers,meters,xp,level,hourly,paymentTimer,quest,attack,status,requests,document,listeners,windowListeners,
+  return {quantityMenu,wallet,values,timers,meters,xp,level,capLabel,progressLevel,xpDetail,xpSummary,progressElements,hourly,paymentTimer,quest,attack,status,requests,document,listeners,windowListeners,
     tick(ms){elapsed+=ms;intervals.find(t=>t.delay===1000).callback();},
     poll(){intervals.find(t=>t.delay===60000).callback();},
     apply(state){listeners.get('realm-state')({detail:state});}};
@@ -59,6 +66,16 @@ test('stale or malformed state cannot rewind the resource header or quest eligib
   const page=browser(async()=>response(state()));page.apply(state());page.apply(state({stateVersion:4,gold:0,mana:0}));page.apply(state({stateVersion:undefined,gold:0}));
   assert.equal(page.wallet.textContent,'72');assert.equal(page.values.mana.textContent,'11');assert.equal(page.quest.disabled,false);assert.equal(page.quantityMenu.textContent,'Quantity controls','Level refresh must not replace a legacy marketplace control.');assert.equal(page.level.textContent,'2');
   page.apply(state({stateVersion:7,mana:0,spirit:0,quests:[{id:'border-patrol',ready:false}]}));assert.equal(page.quest.disabled,true);assert.equal(page.attack.disabled,true);
+});
+test('refreshing to the level cap preserves earned XP and removes next-level meters and unlocks',()=>{
+  const page=browser(async()=>response(state()));
+  page.apply(state({level:100,levelXp:4248,levelRequirement:4250}));
+  assert.equal(page.xp.value,4248);assert.equal(page.xp.max,4250);
+  page.apply(state({stateVersion:7,level:101,levelXp:0,levelRequirement:0,xp:185000,xpToNext:0}));
+  assert.equal(page.capLabel.textContent,'MAX LEVEL');assert.equal(page.progressLevel.textContent,'101');
+  assert.equal(page.xpDetail.textContent,'185,000 earned XP.');
+  assert.equal(page.xpSummary['aria-label'],'Experience and skills');
+  assert.ok(page.progressElements.every(element=>element.removed));
 });
 test('offline fetch errors preserve state and reconnect uses a bounded retry',async()=>{
   let online=false;const page=browser(async()=>{if(!online)throw new Error('offline');return response(state());});page.poll();await flush();

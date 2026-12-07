@@ -5,9 +5,13 @@ import {realmPolicy} from './realm-policy.js';
 import {propertyName} from './property-presentation.js';
 import {type Database,type Sql,transaction} from './db.js';
 import {experienceRules,type AchievementMetric} from './experience-rules.js';
-import {alpha} from './alpha-rules.js';
+import {alpha,MAX_LEVEL} from './alpha-rules.js';
 import {GameError} from './errors.js';
 import {guideSteps} from './guide.js';
+
+// The registered achievement definition is historical; use current wording in the UI.
+export const displayedExperienceRules={...experienceRules,achievements:experienceRules.achievements.map(definition=>
+ definition.id==='content-summit'?{...definition,description:`Reach level ${definition.threshold}, the original content summit. The maximum character level is ${MAX_LEVEL}.`}:definition)};
 
 export async function experienceMetrics(sql:Sql,id:string){
  const row=(await sql.query(`SELECT c.attained_level AS level,
@@ -69,7 +73,7 @@ export async function experienceView(db:Database,id:string){
   return {rewardSummary:{newlyPaid:goldAwards??[],enabled:await achievementGoldEnabled(sql),paid:rewardReceipts.reduce((n,r)=>n+Number(r.amount),0)},rulesetId:experienceRules.id,region:preferences?.quest_region??'all',
    tutorial:{status:preferences?.tutorial_status??'not_started',completed:guideSteps.filter(step=>done.has(step.id)).length,position,replaying:guide?.replaying??false,completedAt:guide?.completed_at?new Date(guide.completed_at).toISOString():null,
     steps:guideSteps.map(step=>({...step,done:done.has(step.id)}))},
-   achievements:[...experienceRules.achievements,...((await realmPolicy(sql)).expanded?expansionAchievement.achievements:[])].map(definition=>{const award=awards.find(row=>row.achievement_id===definition.id);return {...definition,rewardGold:achievementGold(definition.rank),rewardPaid:rewardReceipts.some(r=>r.achievement_id===definition.id),progress:Math.min(definition.threshold,Math.max(0,Number(metrics[definition.metric]))),earnedAt:award?new Date(award.earned_at).toISOString():null,evidence:award?.evidence??null};})};
+   achievements:[...displayedExperienceRules.achievements,...((await realmPolicy(sql)).expanded?expansionAchievement.achievements:[])].map(definition=>{const award=awards.find(row=>row.achievement_id===definition.id);return {...definition,rewardGold:achievementGold(definition.rank),rewardPaid:rewardReceipts.some(r=>r.achievement_id===definition.id),progress:Math.min(definition.threshold,Math.max(0,Number(metrics[definition.metric]))),earnedAt:award?new Date(award.earned_at).toISOString():null,evidence:award?.evidence??null};})};
  });
 }
 export async function tutorialAction(sql:Sql,id:string,action:string,now:Date){

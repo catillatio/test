@@ -28,8 +28,8 @@ export function defenseFarm(level:number,hours:number,alts:number,healing:boolea
    // powers are held constant as a favorable-outcome collusion stress model.
    const result=resolveAlphaCombat({attack:100,health:a.health,maxHealth:100,gold:a.wallet},{defense:100,health:defenderHealth,maxHealth:100,gold:defenderWallet},0,0);
    if(result.outcome!=='defender_win')throw new Error('Invalid research outcome.');
-   const reward=proposedDefense(a.wallet,defenderLevel,level,++a.wins);a.wallet=reward.attackerAfter;defenderWallet+=reward.amount;xp+=reward.xp;
-   const advanced=advanceLevel(defenderLevel,progress,reward.xp);defenderLevel=advanced.level;progress=advanced.progress;
+   const reward=proposedDefense(a.wallet,defenderLevel,level,++a.wins);a.wallet=reward.attackerAfter;defenderWallet+=reward.amount;
+   const advanced=advanceLevel(defenderLevel,progress,reward.xp);defenderLevel=advanced.level;progress=advanced.progress;xp+=advanced.xpAwarded;
    // Existing defensive XP never refills resources, including on level-up.
    a.health=result.attackerHealthAfter;defenderHealth=result.defenderHealthAfter;a.spirit--;battles++;
   }

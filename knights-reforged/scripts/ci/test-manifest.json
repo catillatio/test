@@ -281,6 +281,11 @@
       "weight": 1
     },
     {
+      "file": "tests/level-cap-integration.test.ts",
+      "lane": "database",
+      "weight": 1
+    },
+    {
       "file": "tests/level100-beta-art.test.ts",
       "lane": "unit",
       "weight": 1
