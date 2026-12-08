@@ -361,6 +361,35 @@
       inset 0 0 0 3px #0008,
       0 -4px 15px #000a;
   }
+  /* iOS WebKit can misplace a viewport-fixed dock during toolbar changes and
+     momentum scrolling (bugs 312149 and 315992). The last grid row stays in
+     view as the content row scrolls natively. */
+  @supports (-webkit-touch-callout: none) and (height: 100dvh) {
+    .signed-in {
+      overflow: hidden;
+    }
+    .signed-in .app-shell {
+      display: grid;
+      grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+      height: 100dvh;
+      min-height: 0;
+    }
+    .signed-in .page-column {
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior-y: contain;
+      scroll-padding-block: 20px;
+    }
+    .signed-in .main-content {
+      padding-bottom: 20px;
+    }
+    .signed-in .primary-nav {
+      position: relative;
+      inset: auto;
+      margin: 0;
+      padding-inline: max(3px, env(safe-area-inset-left)) max(3px, env(safe-area-inset-right));
+    }
+  }
   .primary-nav::before {
     content: "◆";
     position: absolute;
