@@ -278,7 +278,7 @@ check('Upgraded pages bypass cached pre-expansion income clients',()=>{
     assert.ok(!html.includes('/assets/phase41.css'));assert.ok(!html.includes('/assets/realm-theme.css'));
     assert.ok(html.includes('/assets/sound.js?v=phase491-attack-recovery1'));
     if(example.data.state)assert.ok(html.includes('/assets/realm.js?v='+alpha.id+'-complete-rebuild-1'));
-    if(example.data.state)assert.ok(html.includes('/assets/community.js?v='+alpha.id+'-attack-recovery1'));
+    if(example.data.state)assert.ok(html.includes('/assets/community.js?v='+alpha.id+'-attack-recovery2'));
     if(example.data.screen==='land')assert.ok(html.includes('/assets/land.js?v=complete-rebuild-1-'+alpha.id+'-phase48-land-polish1'));
   }
 });

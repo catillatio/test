@@ -72,6 +72,12 @@ test('touches share the pending attack and a committed response lost in transit 
     const recording=!!process.env.KR_ATTACK_VIDEO_DIR;
     const committed=deferred();
     const posts:string[]=[];
+    const receiptGets:string[]=[],reportGets:boolean[]=[];
+    p.on('request',request=>{
+      const path=new URL(request.url()).pathname;
+      if(path.startsWith('/api/v1/attack-receipts/'))receiptGets.push(path);
+      if(path.startsWith('/game/battles/'))reportGets.push(request.isNavigationRequest());
+    });
     let battleId:string|undefined;
     const before=await snapshot(r,a,rival);
     await p.route(attackPath,async route=>{
@@ -92,7 +98,9 @@ test('touches share the pending attack and a committed response lost in transit 
       await route.abort();
       committed.resolve();
     });
-    const button=p.locator(rivalButton('Amber Rival'));
+    const button=p.locator(rivalButton('Amber Rival')),other=p.locator(rivalButton('Bronze Rival'));
+    const background=(control:Locator)=>control.evaluate(node=>getComputedStyle(node).backgroundImage);
+    const idle=[await background(button),await background(other)];
     await caption(p,'Mobile emulation · delayed attack POST');
     await button.tap();
     const row=button.locator('xpath=ancestor::article');
@@ -100,9 +108,15 @@ test('touches share the pending attack and a committed response lost in transit 
     await feedback.filter({hasText:'Attack submitted'}).waitFor();
     const bounds=await feedback.filter({hasText:'Attack submitted'}).boundingBox();
     assert.ok(bounds&&bounds.y>=0&&bounds.y+bounds.height<=844);
-    await caption(p,'Repeated taps · one pending attack');
+    for(const [index,control] of [button,other].entries()){
+      assert.equal(await control.getAttribute('aria-disabled'),'true');
+      assert.equal(await control.getAttribute('disabled'),null);
+      assert.notEqual(await background(control),idle[index]);
+      assert.equal(await control.evaluate(node=>getComputedStyle(node).cursor),'not-allowed');
+    }
+    await caption(p,'Both attack controls visibly unavailable · one pending attack');
     await tapDespitePending(button);
-    await tapDespitePending(p.locator(rivalButton('Bronze Rival')));
+    await tapDespitePending(other);
     assert.equal(posts.length,1);
     assert.deepEqual(await snapshot(r,a,rival),before);
     if(recording)await delay(900);
@@ -120,8 +134,11 @@ test('touches share the pending attack and a committed response lost in transit 
     assert.equal(state.actor.xp,before.actor.xp+result.attackerXp);
     assert.equal(state.actor.balance,before.actor.balance+result.loot);
     if(recording)await delay(1700);
+    const receiptCount=receiptGets.length,reportCount=reportGets.length;
     await p.getByRole('button',{name:'Attack Again',exact:true}).tap();
     await p.waitForURL(url=>url.pathname.startsWith('/game/battles/')&&!url.pathname.endsWith(battleId!));
+    assert.equal(receiptGets.length,receiptCount);
+    assert.deepEqual(reportGets.slice(reportCount),[true],'ordinary success opens the report directly');
     assert.equal(posts.length,2);
     assert.notEqual(posts[0],posts[1]);
     assert.equal((await snapshot(r,a,rival)).battles.length,2);
@@ -245,4 +262,155 @@ test('a browser disconnect before commit leaves the in-flight receipt unknown un
     assert.equal(after.actor.spirit,before.actor.spirit-1);
     await p.context().close();
   }finally{connectionLost.resolve();await b?.close();await r.close();}
+});
+
+test('a failed final report navigation returns to a saved battle without submitting it again', {skip,timeout:60000},async()=>{
+  const r=await fixture();
+  let b:Browser|undefined;
+  try{
+    const a=await r.player('Oak Knight'),rival=await r.player('Copper Rival');
+    await r.app.listen({host:'127.0.0.1',port:3000});
+    b=await browser();
+    const p=await phone(b,a,true);
+    const recording=!!process.env.KR_ATTACK_VIDEO_DIR;
+    const lifecycle=await p.context().newCDPSession(p);
+    const navigationFailed=deferred();
+    await lifecycle.send('Page.enable');
+    lifecycle.on('Page.frameNavigated',({frame})=>{
+      if(frame.unreachableUrl?.startsWith(origin+'/game/battles/'))navigationFailed.resolve();
+    });
+    const before=await snapshot(r,a,rival);
+    const posts:string[]=[];
+    let probes=0,navigations=0,denyProbe=false,allowNavigation=false;
+    await p.route(attackPath,async route=>{
+      posts.push(new URLSearchParams(route.request().postData()!).get('commandId')!);
+      const response=await route.fetch();
+      assert.equal(response.status(),200);
+      await route.abort();
+    });
+    await p.route('**/game/battles/*',async route=>{
+      if(route.request().isNavigationRequest()){
+        navigations++;
+        if(!allowNavigation){await route.abort();return;}
+        await route.continue();
+        return;
+      }
+      probes++;
+      if(denyProbe){await route.abort();return;}
+      const response=await route.fetch();
+      assert.equal(response.status(),200);
+      assert.match(await response.text(),/id="battle-outcome"/);
+      await route.fulfill({response});
+    });
+    await caption(p,'Simulated lost response, then failed report navigation');
+    await p.locator(rivalButton('Copper Rival')).tap();
+    await navigationFailed.promise;
+    const saved=await receipt(r,a,posts[0]!);
+    assert.ok(saved?.result?.battleId);
+    assert.equal(probes,1);
+    assert.ok(navigations>=1);
+    console.log('Reproduced a browser error document after a successful report probe');
+    if(recording)await delay(1300);
+
+    await p.goBack({waitUntil:'commit'});
+    await p.getByText('Battle recorded. Open its saved report.',{exact:true}).waitFor();
+    await caption(p,'Back in the game · the saved battle is ready to reopen');
+    assert.equal(p.url(),origin+'/game/battle');
+    assert.equal(probes,1,'returning to the game does not start a report probe');
+    // Chromium can retry its own error page before the player goes Back.
+    const navigationsOnReturn=navigations;
+    assert.equal(await p.getByRole('button',{name:'Retry this attack'}).count(),0);
+    if(recording)await delay(1300);
+
+    denyProbe=true;
+    const link=p.getByRole('link',{name:'Open battle report'});
+    await link.tap();
+    await p.getByText('Battle recorded. Its report is still unavailable.',{exact:false}).waitFor();
+    await caption(p,'Report still unavailable · the game page stays open');
+    assert.equal(p.url(),origin+'/game/battle');
+    assert.equal(navigations,navigationsOnReturn);
+    if(recording)await delay(1300);
+
+    denyProbe=false;
+    allowNavigation=true;
+    await link.tap();
+    await p.waitForURL(origin+'/game/battles/'+saved.result.battleId);
+    await p.locator('#battle-outcome').waitFor();
+    await p.waitForFunction(id=>sessionStorage.getItem('kingdom-attack:'+id)===null,a.id);
+    assert.equal(probes,3);
+    assert.equal(navigations,navigationsOnReturn+1);
+    assert.equal(posts.length,1);
+    const after=await snapshot(r,a,rival);
+    assert.equal(after.battles.length,1);
+    assert.equal(after.actor.spirit,before.actor.spirit-1);
+    const battle=after.battles[0]!;
+    assert.equal(battle.id,saved.result.battleId);
+    assert.equal(after.actor.xp,before.actor.xp+battle.result.attackerXp);
+    assert.equal(after.actor.balance,before.actor.balance+battle.result.loot);
+    await caption(p,'Same report · one attack, one set of rewards');
+    if(recording)await delay(1700);
+    const video=p.video();
+    await p.context().close();
+    if(video)console.log('Mobile report recovery recording '+await video.path());
+  }finally{await b?.close();await r.close();}
+});
+
+test('unknown receipts back off to 30 seconds and reconnect without polling overlap or another POST', {skip,timeout:60000},async()=>{
+  const r=await fixture();
+  let b:Browser|undefined;
+  const reconnectStarted=deferred(),reconnectReply=deferred();
+  try{
+    const a=await r.player('Hawthorn Knight'),rival=await r.player('Iron Rival');
+    await r.app.listen({host:'127.0.0.1',port:3000});
+    b=await browser();
+    const p=await phone(b,a);
+    await p.clock.install({time:new Date('2036-04-01T00:00:00Z')});
+    await p.clock.pauseAt(new Date('2036-04-01T00:00:10Z'));
+    let holdCheck=false;
+    const posts:string[]=[],checks:string[]=[];
+    await p.route(attackPath,async route=>{
+      posts.push(new URLSearchParams(route.request().postData()!).get('commandId')!);
+      await route.abort();
+    });
+    await p.route('**/api/v1/attack-receipts/*',async route=>{
+      checks.push(new URL(route.request().url()).pathname.split('/').at(-1)!);
+      if(holdCheck){reconnectStarted.resolve();await reconnectReply.promise;}
+      await route.continue();
+    });
+    const nextReceipt=()=>p.waitForResponse(response=>response.url().includes('/api/v1/attack-receipts/'));
+    const retry=p.locator('.attack-feedback button:enabled');
+    const first=nextReceipt();
+    await p.locator(rivalButton('Iron Rival')).evaluate((button:HTMLButtonElement)=>button.click());
+    assert.deepEqual(await (await first).json(),{status:'unknown'});
+    await retry.waitFor();
+    assert.equal(checks.length,1);
+
+    const gaps=[2500,5000,10000,20000,30000,30000];
+    for(const [index,gap] of gaps.entries()){
+      await p.clock.runFor(gap-1);
+      assert.equal(checks.length,index+1,'no receipt request before '+gap+' ms');
+      const next=nextReceipt();
+      await p.clock.runFor(1);
+      assert.deepEqual(await (await next).json(),{status:'unknown'});
+      await retry.waitFor();
+      assert.equal(checks.length,index+2);
+    }
+    holdCheck=true;
+    const next=nextReceipt();
+    await p.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await reconnectStarted.promise;
+    await p.evaluate(()=>{
+      window.dispatchEvent(new Event('online'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    assert.equal(checks.length,gaps.length+2);
+    reconnectReply.resolve();
+    assert.deepEqual(await (await next).json(),{status:'unknown'});
+    await retry.waitFor();
+    assert.equal(posts.length,1);
+    assert.ok(checks.every(id=>id===posts[0]));
+    assert.equal(await receipt(r,a,posts[0]!),undefined);
+    assert.equal((await snapshot(r,a,rival)).battles.length,0);
+    await p.context().close();
+  }finally{reconnectReply.resolve();await b?.close();await r.close();}
 });

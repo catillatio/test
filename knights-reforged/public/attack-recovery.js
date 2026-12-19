@@ -1,5 +1,6 @@
 const resources=document.querySelector('[data-realm-state]');
 const attackPath='/game/battle/attack';
+const firstReceiptRetryMs=2500, maxReceiptRetryMs=30000;
 const forms=[...document.querySelectorAll('form[method="post"][action="'+attackPath+'"]')];
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -7,7 +8,8 @@ if(resources?.dataset.characterId) installRecovery(resources.dataset.characterId
 
 function installRecovery(characterId){
   const key='kingdom-attack:'+characterId;
-  let attack=null,requestInProgress=false,checkingReport=false,timer,opening=null;
+  let attack=null,requestInProgress=false,checkingReport=false,timer;
+  let receiptRetryMs=firstReceiptRetryMs;
   const feedback=document.createElement('div');
   feedback.className='compact-help attack-feedback';
   feedback.hidden=true;
@@ -62,41 +64,49 @@ function installRecovery(characterId){
     if(battleId)report.href='/game/battles/'+battleId;
     feedback.hidden=!message;
   }
-  async function openReport(value,verifyDelivery=true){
+  async function openReport(value,{verifyDelivery=true,manual=false}={}){
+    if(attack?.commandId!==value.commandId||checkingReport)return;
     const url='/game/battles/'+value.battleId;
     if(location.pathname===url&&document.getElementById('battle-outcome')){
       save(null);
       show('');
       return;
     }
-    show('Battle recorded.',value,{battleId:value.battleId});
-    if(document.hidden||!navigator.onLine||opening===value.battleId||location.pathname===url)return;
-    opening=value.battleId;
+    const link={battleId:value.battleId};
+    const savedMessage='Battle recorded. Open its saved report.';
+    show(value.reportAttempted||manual?savedMessage:'Battle recorded.',value,link);
+    // A failed document navigation can leave a browser-owned error page.
+    // On return, keep the saved link on screen until the player requests it.
+    if((value.reportAttempted&&!manual)||document.hidden||!navigator.onLine)return;
     clearTimeout(timer);
     if(verifyDelivery){
-      // After an interruption, keep the current screen until the complete
-      // report can be delivered. A failed GET can safely be repeated.
-      show('Battle recorded. Loading its report…',value,{battleId:value.battleId});
+      show('Battle recorded. Loading its report…',value,link);
       checkingReport=true;
       try{await request(url,{},'text/html');}
       catch{
-        opening=null;
         if(attack?.commandId===value.commandId&&!document.hidden){
-          show('Battle recorded. Reconnecting to its report…',value,{battleId:value.battleId});
-          timer=setTimeout(()=>void openReport(value),2500);
+          if(manual)show('Battle recorded. Its report is still unavailable. Try opening it again.',value,link);
+          else{
+            show('Battle recorded. Reconnecting to its report…',value,link);
+            timer=setTimeout(()=>void openReport(value),2500);
+          }
         }
         return;
       }finally{checkingReport=false;}
     }
-    if(attack?.commandId===value.commandId&&!document.hidden)location.assign(url);
-    else opening=null;
+    if(attack?.commandId!==value.commandId||document.hidden)return;
+    try{
+      save({...value,reportAttempted:true});
+      if(location.pathname===url)location.reload();
+      else location.assign(url);
+    }catch{show(savedMessage,value,link);}
   }
   function resolved(value,result,verifyDelivery=true){
     if(uuid.test(result?.battleId)){
       refreshId(value.commandId);
       const committed={...value,battleId:result.battleId};
       save(committed);
-      void openReport(committed,verifyDelivery);
+      void openReport(committed,{verifyDelivery});
       return true;
     }
     if(result?.status==='rejected'&&typeof result.error?.message==='string'){
@@ -118,12 +128,15 @@ function installRecovery(characterId){
       await reply.arrayBuffer();
     }finally{clearTimeout(timeout);}
   }
-  function scheduleCheck(delay){
+  function scheduleCheck(){
     clearTimeout(timer);
-    if(attack&&!attack.battleId&&!document.hidden)timer=setTimeout(check,delay);
+    if(!attack||attack.battleId||document.hidden)return;
+    timer=setTimeout(check,receiptRetryMs);
+    receiptRetryMs=Math.min(receiptRetryMs*2,maxReceiptRetryMs);
   }
   async function check(){
     if(!attack||attack.battleId||requestInProgress||document.hidden)return;
+    clearTimeout(timer);
     const value=attack;
     requestInProgress=true;
     retry.disabled=true;
@@ -138,13 +151,14 @@ function installRecovery(characterId){
       ? 'Attack outcome unknown. Sign in again to continue checking.'
       : 'Attack outcome unknown. Checking for your result. You can retry this same attack.';
     show(message,value,{canRetry:true});
-    scheduleCheck(2500);
+    scheduleCheck();
   }
   async function submit(value,verifyDelivery=false){
     const csrf=document.body.dataset.attackCsrf;
     const body=new URLSearchParams({commandId:value.commandId,targetCharacterId:value.targetCharacterId,csrf});
     if(value.bountyId)body.set('bountyId',value.bountyId);
     clearTimeout(timer);
+    receiptRetryMs=firstReceiptRetryMs;
     requestInProgress=true;
     show('Attack submitted. Resolving battle…',value);
     try{
@@ -164,9 +178,10 @@ function installRecovery(characterId){
   function resume(){
     const saved=read();
     if(!saved){
-      if(attack){refreshId(attack.commandId);attack=null;show('');}
+      if(attack){clearTimeout(timer);refreshId(attack.commandId);attack=null;show('');}
       return;
     }
+    if(attack?.commandId!==saved.commandId)receiptRetryMs=firstReceiptRetryMs;
     attack=saved;
     if(saved.battleId)void openReport(saved);
     else if(!requestInProgress){
@@ -187,9 +202,16 @@ function installRecovery(characterId){
     void submit(value);
   });
   retry.addEventListener('click',()=>{if(attack&&!attack.battleId&&!requestInProgress)void submit(attack,true);});
-  const resumeAfterInterruption=()=>{if(!checkingReport)opening=null;resume();};
-  window.addEventListener('online',resumeAfterInterruption);
-  window.addEventListener('pageshow',event=>{if(event.persisted)resumeAfterInterruption();});
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)resume();});
+  report.addEventListener('click',event=>{
+    if(event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||!attack?.battleId)return;
+    event.preventDefault();
+    void openReport(attack,{manual:true});
+  });
+  window.addEventListener('online',resume);
+  window.addEventListener('pageshow',event=>{if(event.persisted)resume();});
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden)clearTimeout(timer);
+    else resume();
+  });
   resume();
 }

@@ -1,4 +1,4 @@
-import './attack-recovery.js?v=1';
+import './attack-recovery.js?v=2';
 
 // Presentation only. Every submitted command is still validated and committed
 // on the server. Reusing a submitted form ID returns the same saved transaction.
