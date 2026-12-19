@@ -184,6 +184,20 @@ test('controller setup that consumes its own allowance cannot stage a recovery r
  assert.deepEqual(result.trace,['store_close']);
 });
 
+test('a late verified worker receipt uses a fresh grant covering the controller export',()=>{
+ const result=run('controller_late_receipt');
+ assert.equal(result.status,0);assert.equal(result.stderr,'');
+ assert.equal(result.stdout,ready+complete);
+ assert.deepEqual(result.trace,[...completed,'report','download','manifest','store_close']);
+});
+
+test('a fresh GET grant that expires before the controller export deadline cannot download or publish evidence',()=>{
+ const result=run('controller_export_short_grant');
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'BACKUP_RESTORE_VERIFICATION: FAIL\n'+generic);
+ assert.deepEqual(result.trace,[...completed,'report','store_close']);
+});
+
 test('a late controller ciphertext transfer cannot publish a recovery manifest',()=>{
  const result=run('controller_export_elapsed');
  assert.equal(result.status,1);

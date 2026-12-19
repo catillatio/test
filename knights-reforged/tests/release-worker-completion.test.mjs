@@ -101,10 +101,10 @@ test('pending worker retains a 20-minute default when a recovery deadline is abs
  rejected(await result);assert.equal(h.calls.length,240);assert.deepEqual(h.statuses,['WAITING','DEADLINE']);
 });
 
-test('an explicit recovery deadline can exceed 20 minutes but cannot exceed the 41:30 ceiling',async t=>{
+test('an explicit recovery deadline can exceed 20 minutes but cannot exceed the recovery evidence ceiling',async t=>{
  const h=harness(t,()=>response(deployment({status:'QUEUED',instances:[]})));const result=capture(h.wait({deadline:epoch+3600000}));await flush();
  for(let i=0;i<recoveryObservationMs/5000;i++){t.mock.timers.tick(5000);await flush();}
- rejected(await result);assert.equal(h.calls.length,498);assert.deepEqual(h.statuses,['WAITING','DEADLINE']);
+ rejected(await result);assert.equal(h.calls.length,recoveryObservationMs/5000);assert.deepEqual(h.statuses,['WAITING','DEADLINE']);
 });
 
 test('a shorter deadline stops before another status read',async t=>{

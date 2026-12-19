@@ -142,6 +142,7 @@ async function main(){
     const grant=await store.grant(backupKey,'GET');
     signal.throwIfAborted();
     assert.ok(Date.now()<deadline,'Controller ciphertext export deadline reached.');
+    checkGrantExpiry(grant,deadline);
     await getFile(grant,out+'/realm.dump.age',{sha256:report.backup.encryptedSha256,bytes:report.backup.encryptedBytes},{signal});
     signal.throwIfAborted();
     assert.ok(Date.now()<deadline,'Controller evidence handoff deadline reached.');

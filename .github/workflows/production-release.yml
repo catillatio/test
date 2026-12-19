@@ -189,8 +189,8 @@ jobs:
     # No Railway, bucket or signing secrets exist in the unapproved safety job.
     environment: production
     runs-on: ubuntu-24.04
-    # The step ceilings total 136 minutes. Reserve nine for transitions and runner cleanup.
-    timeout-minutes: 145
+    # The step ceilings total 142 minutes. Reserve nine for transitions and runner cleanup.
+    timeout-minutes: 151
     permissions:
       contents: read
       actions: read
@@ -272,9 +272,9 @@ jobs:
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ inputs.image_install_registry_credentials && secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN || '' }}
       - name: Run private backup and isolated restored-copy job; independently export encrypted recovery
         id: prepare
-        # 3 minutes to issue the request, 41:30 through receipt, and 12 for
+        # 3 minutes to issue the request, 47:30 through receipt, and 12 for
         # export and manifest handoff. The remaining 3:30 is step headroom.
-        timeout-minutes: 60
+        timeout-minutes: 66
         env:
           KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
