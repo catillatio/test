@@ -34,7 +34,8 @@
 .kingdoms-ui.realm-remaster .button:hover:not(:disabled) { filter: brightness(1.1); border-color: #d1b478; }
 .kingdoms-ui.realm-remaster .button:active:not(:disabled) { transform: translateY(1px); filter: brightness(.98); box-shadow: inset 0 2px 4px #1c160ba6,inset 0 -1px #d3b67726; }
 .kingdoms-ui.realm-remaster .button:focus-visible { outline: 2px solid #f0d49a; outline-offset: 3px; }
-.kingdoms-ui.realm-remaster .button:disabled { opacity: 1; filter: none; color: #aaa69b; background: #302e2a; border-color: #5c584f; box-shadow: inset 0 1px #c3c0b00d; text-shadow: none; cursor: not-allowed; }
+.kingdoms-ui.realm-remaster .button:disabled,
+.kingdoms-ui.realm-remaster form[data-attack-pending] > .button { opacity: 1; filter: none; transform: none; color: #aaa69b; background: #302e2a; border-color: #5c584f; box-shadow: inset 0 1px #c3c0b00d; text-shadow: none; cursor: not-allowed; }
 .kingdoms-ui.realm-remaster form[aria-busy=true] .button { cursor: progress; border-style: dashed; color: #e8d5ad; }
 .kingdoms-ui.realm-remaster :is(.quantity-step,.quantity-presets button,.bulk-mode-tabs button) { color: #e0d9c8; border-color: var(--ui-steel-edge); background: var(--ui-steel); box-shadow: var(--ui-steel-relief); border-radius: var(--ui-radius); }
 .kingdoms-ui.realm-remaster :is(.quantity-presets button[aria-pressed=true],.bulk-mode-tabs button[aria-selected=true]) { color: #fff0cc; border-color: var(--ui-bronze-edge); background: var(--ui-bronze); box-shadow: var(--ui-relief); }

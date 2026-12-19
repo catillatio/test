@@ -38,7 +38,7 @@ async function play(cue,{reward=false,preview=false}={}){
 function unlock(){interacted=true;try{sessionStorage.setItem('kingdom-audio-interaction','1');}catch{}}
 document.addEventListener('pointerdown',unlock,{capture:true,passive:true});document.addEventListener('keydown',unlock,{capture:true});
 const pendingKey='kingdom-sound-action:'+identity;
-document.addEventListener('submit',event=>{const form=event.target;if(!(form instanceof HTMLFormElement))return;const id=form.querySelector('[name="commandId"]')?.value;if(id)try{sessionStorage.setItem(pendingKey,JSON.stringify({id,at:Date.now()}));}catch{}},true);
+document.addEventListener('submit',event=>{const form=event.target;if(!(form instanceof HTMLFormElement)||form.hasAttribute('data-attack-pending'))return;const id=form.querySelector('[name="commandId"]')?.value;if(id)try{sessionStorage.setItem(pendingKey,JSON.stringify({id,at:Date.now()}));}catch{}},true);
 document.addEventListener('kingdom-action-result',event=>{
  const {id,cue}=event.detail||{};if(sounds.has(cue)&&remember(id))void play(cue,{reward:true});
 });

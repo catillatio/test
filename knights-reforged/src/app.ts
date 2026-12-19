@@ -30,7 +30,7 @@ import {requestOriginAllowed,urlOrigin} from './request-origin.js';
 import { type Database } from './db.js';
 import { authenticate, registerAccount, createSession, findSession, type Session } from './auth.js';
 import { getState, getBattle, recentBattles, listOpponents, type CharacterState } from './game.js';
-import { executeCommand, type CommandKind } from './commands.js';
+import { executeCommand,readAttackRejection, type CommandKind } from './commands.js';
 import {realmPolicy} from './realm-policy.js';
 import {contentCatalog,approvedExpansionArt,preparedExpansionArt,expansionArtUse,questRarities} from './expansion-content.js';
 import {displayedExperienceRules as experienceRules,experienceView,regionFilter,rememberRegion} from './experience.js';
@@ -368,18 +368,44 @@ export async function createApp(options: { db: Database; config: Config; logger?
     return render(request, reply, 'report', { state,combatTarget,battle: {...battle.result,id:battle.id,createdAt:battle.result.createdAt??new Date(battle.created_at).toISOString(),attackerId:battle.attacker_id,defenderId:battle.defender_id,winnerId:battle.outcome==='attacker_win'?battle.attacker_id:battle.defender_id}, title: 'Battle report' });
   });
 
+  app.get('/api/v1/attack-receipts/:id',{preHandler:requireAccount},async request=>{
+    const id=uuid.safeParse((request.params as {id:string}).id);
+    if(!id.success)throw new GameError('INVALID_COMMAND_ID','Invalid attack reference.',400);
+    const {rows}=await db.query(
+      "SELECT kind,result FROM command_receipts WHERE account_id=$1 AND command_id=$2",
+      [request.realmSession!.account_id!,id.data.toLowerCase()]);
+    const receipt=rows[0];
+    const battleId=receipt?.result?.battleId;
+    if(receipt?.kind==='attack'&&uuid.safeParse(battleId).success)return {status:'committed',battleId};
+    const rejection=readAttackRejection(receipt?.kind);
+    if(rejection){
+      const {code,message}=rejection;
+      return {status:'rejected',error:{code,message}};
+    }
+    return {status:'unknown'};
+  });
+
   for (const route of commandRoutes) {
     for (const url of [route.html, route.api]) {
       app.post(url, { preHandler: requireAccount, config: { rateLimit: { max: config.nodeEnv === 'test' ? 10000 : 90, timeWindow: '1 minute',hook:'preHandler',keyGenerator:(request:FastifyRequest)=>request.realmSession?.account_id??request.ip } } }, async (request, reply) => {
         const body = asBody(request);
         const input = route.kind === 'quest' || route.kind === 'quest_buy' ? { ...body, questId: (request.params as {id:string}).id } : body;
+        const recoverableAttack=url==='/game/battle/attack'&&wantsJson(request)&&request.headers['x-kr-attack-recovery']==='1';
         let result;
-        try{result = await executeCommand(db, request.realmSession!.account_id!, request.headers['idempotency-key'] ?? body.commandId, route.kind, input,{developmentBotsEnabled:config.developmentBotsEnabled,developmentBotRecruitmentEnabled:config.developmentBotRecruitmentEnabled,developmentBotBountiesEnabled:config.developmentBotBountiesEnabled});}catch(error){
+        try{result = await executeCommand(db, request.realmSession!.account_id!, request.headers['idempotency-key'] ?? body.commandId, route.kind, input,{developmentBotsEnabled:config.developmentBotsEnabled,developmentBotRecruitmentEnabled:config.developmentBotRecruitmentEnabled,developmentBotBountiesEnabled:config.developmentBotBountiesEnabled,recordAttackRejection:recoverableAttack});}catch(error){
           if(!wantsJson(request)&&error instanceof GameError&&error.code==='SOCIAL_MUTED')return reply.redirect(route.kind==='comment'&&uuid.safeParse(body.profileId).success?'/game/players/'+body.profileId+'?tab=comments':'/game/home?feed=broadcasts',303);
           if(route.kind==='quest'&&!wantsJson(request)&&error instanceof GameError&&error.code==='MISSING_EQUIPMENT'){ownerTelemetry?.reject(request,error.code);return reply.redirect('/game/quests/'+(request.params as {id:string}).id+'/requirements',303);}
           throw error;
         }
         if(route.kind==='quest_buy'&&!wantsJson(request))return reply.redirect('/game/quests/'+result.data!.questId+'/requirements?command='+result.commandId,303);
+        if(recoverableAttack){
+          if(result.rejection){
+            const {code,message,status}=result.rejection;
+            ownerTelemetry?.reject(request,code);
+            return reply.code(status).send({commandId:result.commandId,status:'rejected',error:{code,message}});
+          }
+          return {commandId:result.commandId,battleId:result.battleId};
+        }
         if (wantsJson(request)) return { ...result, state: await getState(db, request.realmSession!.account_id!,config) };
         if(route.kind==='tutorial')return reply.redirect((input.action==='skip'?'/game/home':'/game/tutorial')+'?command='+result.commandId,303);
         // Ordinary and bulk purchases return to their actual catalog item. The

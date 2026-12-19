@@ -8,7 +8,7 @@ import {armyPolicy} from './compatibility-rules.js';
 import {resolveBattle} from './combat.js';
 import { createHash,randomInt,randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { type Database,transaction } from './db.js';
+import { type Database,type Sql,transaction } from './db.js';
 import {restoreHealth} from './healing.js';
 import {callingName} from './calling-presentation.js';
 import {validateTradeQuote} from './trade.js';
@@ -69,26 +69,83 @@ const intents={
   bounty_cancel:z.object({bountyId:uuid}),
 };
 export type CommandKind=keyof typeof intents;
-export interface CommandResult { commandId:string;kind:CommandKind;message:string;battleId?:string;inventoryEntryId?:string;holdingId?:string;data?:Record<string,unknown>; }
+interface AttackRejection {code:string;message:string;status:number;}
+const attackRejectionMessages:Record<string,string>={
+  NEEDS_RECOVERY:'Recover Health before attacking again.',
+  INSUFFICIENT_SPIRIT:'Wait for Stamina to recover before attacking.',
+  OPPONENT_DEFEATED:'This opponent must recover Health before another attack.',
+  OPPONENT_UNAVAILABLE:'This opponent is no longer available for battle.',
+  ATTACK_COOLDOWN:'Wait for your attack cooldown before trying again.',
+  RIVAL_LEVEL_RANGE:'Choose a rival closer to your level.',
+  BOUNTY_HUNT_UNAVAILABLE:'This bounty is no longer available to hunt.',
+};
+export function readAttackRejection(kind:unknown):AttackRejection|undefined{
+  if(typeof kind!=='string')return;
+  const match=/^attack-rejected:([A-Z0-9_]+):(4[0-9]{2})$/.exec(kind);
+  if(!match)return;
+  const code=match[1]!;
+  return {code,status:Number(match[2]),message:attackRejectionMessages[code]??
+    'The realm refused this attack. Check your eligibility and choose your next action.'};
+}
+export interface CommandResult { rejection?:AttackRejection;commandId:string;kind:CommandKind;message:string;battleId?:string;inventoryEntryId?:string;holdingId?:string;data?:Record<string,unknown>; }
 const fingerprint=(kind:string,intent:unknown)=>createHash('sha256').update(JSON.stringify({kind,intent})).digest('hex');
 
-export async function executeCommand(db:Database,accountId:string,commandId:unknown,kind:CommandKind,raw:unknown,runtime:{developmentBotsEnabled?:boolean;developmentBotBountiesEnabled?:boolean;developmentBotRecruitmentEnabled?:boolean}={}):Promise<CommandResult> {
+export async function executeCommand(db:Database,accountId:string,commandId:unknown,kind:CommandKind,raw:unknown,runtime:{developmentBotsEnabled?:boolean;developmentBotBountiesEnabled?:boolean;developmentBotRecruitmentEnabled?:boolean;recordAttackRejection?:boolean}={}):Promise<CommandResult> {
   const command=uuid.safeParse(commandId);if (!command.success) throw new GameError('INVALID_COMMAND_ID','Reload for a fresh action ID.');
   const parsed=intents[kind].safeParse(raw);
   if (!parsed.success) throw new GameError('INVALID_INTENT',parsed.error.issues[0]?.message??'Invalid action.');
   const intent=parsed.data as Record<string,unknown>,hash=fingerprint(kind,intent),key=command.data;
+  const recordRejection=kind==='attack'&&runtime.recordAttackRejection;
   return transaction(db,async sql=>{
     await assertAccountNotErased(sql,accountId);
     const inserted=await sql.query('INSERT INTO command_receipts(account_id,command_id,kind,intent_hash) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING command_id',[accountId,key,kind,hash]);
     if (!inserted.rows.length) {
-      const old=(await sql.query('SELECT intent_hash,result FROM command_receipts WHERE account_id=$1 AND command_id=$2',[accountId,key])).rows[0]!;
+      const old=(await sql.query('SELECT intent_hash,kind,result FROM command_receipts WHERE account_id=$1 AND command_id=$2',[accountId,key])).rows[0]!;
       // Pre-alpha buy receipts omitted quantity. Accept only the identical
       // one-copy intent, never a changed item or a larger replayed purchase.
       const legacy=kind==='buy'&&intent.quantity===1?fingerprint(kind,{itemId:intent.itemId}):hash;
       if (old.intent_hash!==hash&&old.intent_hash!==legacy) throw new GameError('COMMAND_CONFLICT','This action ID belongs to a different intent.',409);
+      const rejection=kind==='attack'?readAttackRejection(old.kind):undefined;
+      if(rejection)return {commandId:key,kind,message:rejection.message,rejection};
       if (!old.result) throw new GameError('COMMAND_PENDING','The action is still processing.',409);
       return old.result as CommandResult;
     }
+    let result;
+    if(recordRejection){
+      // Keep the receipt's unique key while rolling back rejected gameplay.
+      // A delayed submission or a concurrent retry sees the same decision.
+      await sql.query('SAVEPOINT attack_attempt');
+      try{result=await apply(sql);}
+      catch(error){
+        if(!(error instanceof GameError))throw error;
+        const rejectedKind='attack-rejected:'+error.code+':'+error.status;
+        const rejection=readAttackRejection(rejectedKind);
+        if(!rejection)throw error;
+        await sql.query('ROLLBACK TO SAVEPOINT attack_attempt');
+        // A null result keeps this receipt out of the successful activity
+        // view. The tagged kind contains only a bounded code and HTTP status.
+        await sql.query('UPDATE command_receipts SET kind=$3 WHERE account_id=$1 AND command_id=$2',
+          [accountId,key,rejectedKind]);
+        return {commandId:key,kind,message:rejection.message,rejection};
+      }
+    }else result=await apply(sql);
+    await sql.query('UPDATE command_receipts SET result=$3 WHERE account_id=$1 AND command_id=$2',[accountId,key,result]);
+    return result;
+  }).then(result=>{
+    if(result.rejection&&!recordRejection){
+      const {code,message,status}=result.rejection;
+      throw new GameError(code,message,status);
+    }
+    return result;
+  }).catch(async error=>{
+    if(error instanceof ContentPolicyError){
+      const actor=(await db.query('SELECT id FROM characters WHERE account_id=$1',[accountId])).rows[0];
+      await recordContentRejection(db,actor?.id??null,error,key);
+    }
+    throw error;
+  });
+
+  async function apply(sql:Sql):Promise<CommandResult>{
     if(kind==='recruit')throw new GameError('GOLD_RECRUITMENT_REMOVED','Invite allies through Recruit or a player profile. Existing army members are preserved.',410);
     const actorId=(await sql.query('SELECT c.id FROM characters c JOIN accounts a ON a.id=c.account_id WHERE c.account_id=$1 AND NOT a.login_disabled AND NOT EXISTS(SELECT 1 FROM development_bots b WHERE b.character_id=c.id)',[accountId])).rows[0]?.id as string|undefined;
     if (!actorId) throw new GameError('CHARACTER_NOT_FOUND','Your character was not found.',404);
@@ -267,13 +324,6 @@ export async function executeCommand(db:Database,accountId:string,commandId:unkn
       await sql.query("UPDATE battles SET result=result||jsonb_build_object('playerExperience',jsonb_build_object($2::text,$3::jsonb)||CASE WHEN $4::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object($4::text,$5::jsonb) END) WHERE id=$1",[result.battleId,actorId,JSON.stringify(result.data),target&&!targetIsBot?target.id:null,JSON.stringify(defenderExperience)]);
     }
     await sql.query('UPDATE characters SET state_version=state_version+1 WHERE id=$1',[actorId]);
-    await sql.query('UPDATE command_receipts SET result=$3 WHERE account_id=$1 AND command_id=$2',[accountId,key,result]);
     return result;
-  }).catch(async error=>{
-    if(error instanceof ContentPolicyError){
-      const actor=(await db.query('SELECT id FROM characters WHERE account_id=$1',[accountId])).rows[0];
-      await recordContentRejection(db,actor?.id??null,error,key);
-    }
-    throw error;
-  });
+  }
 }
