@@ -46,6 +46,7 @@ function startWorkerBudget(request){
  const check=()=>{if(Date.now()>=phaseEndsAt)expire();abort.signal.throwIfAborted();};
  return {
   signal:abort.signal,check,
+  remainingMs:()=>Math.max(0,phaseEndsAt-Date.now()),
   phase(ms,{start=Date.now(),reserveMs=0}={}){
    check();
    clearTimeout(phaseTimer);
@@ -76,6 +77,42 @@ function startWorkerBudget(request){
    // the single-use container alive beyond its bounded shutdown period.
    armExit(Math.min(exitAt,Date.now()+releaseBudget.verifyCleanupMs));
    exitTimer.unref();
+  }
+ };
+}
+
+const recoveryPhases=new Set([
+ 'read-only-source-status','read-only-backup','plaintext-archive-validation','backup-encryption','ciphertext-digest',
+ 'encrypted-export','conditional-write-enforcement','encrypted-download','encrypted-readback-verification',
+ 'isolated-restore','copy-migrations-and-preservation','reconciliation','recovery-cleanup',
+ 'verified-recovery-report','post-deployment-report'
+]);
+function recoveryPhaseTiming(request,budget){
+ const issuedAt=Date.parse(request.createdAt);
+ return async function timePhase(phase,operation){
+  assert.ok(recoveryPhases.has(phase));
+  const started=process.hrtime.bigint(),checkDeadline=phase!=='recovery-cleanup';
+  const emit=(event,bytes)=>{
+   try{
+    console.log('PRIVATE_VERIFICATION_PHASE: '+JSON.stringify({
+     phase,event,elapsed_ms:Number((process.hrtime.bigint()-started)/1000000n),
+     request_elapsed_ms:Math.max(0,Date.now()-issuedAt),remaining_ms:budget.remainingMs(),
+     deadline_reached:budget.signal.aborted,
+     ...(Number.isSafeInteger(bytes)&&bytes>=0?{ciphertext_bytes:bytes}:{})
+    }));
+   }catch{/* Timing output cannot interrupt recovery or cleanup. */}
+  };
+  emit('start');
+  try{
+   // A failure or deadline still has to run the existing cleanup.
+   if(checkDeadline)budget.check();
+   const result=await operation();
+   if(checkDeadline)budget.check();
+   emit('complete',phase==='ciphertext-digest'?result.bytes:undefined);
+   return result;
+  }catch(error){
+   emit('failure');
+   throw error;
   }
  };
 }
@@ -236,12 +273,11 @@ async function confirmRestoreStopped(lock,copy){
  }
 }
 async function verifyRealm(request,source,restore,budget){
- const signal=budget.signal;
+ const signal=budget.signal,timePhase=recoveryPhaseTiming(request,budget);
  const tool=(executable,args,options)=>execute(executable,args,{...options,signal});
  gate='candidate-fingerprint';assert.equal(await candidateDigest(),request.candidateDigest,'The private job is not the checked candidate.');
  gate='read-only-source-status';
- budget.check();
- const sourceStatus=await readStatus(source.url);
+ const sourceStatus=await timePhase(gate,()=>readStatus(source.url));
  assert.ok(!sourceStatus.erasureRecorded||process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1','Erasure restore guard must remain enabled.');
  assert.ok(!sourceStatus.worldRecorded||process.env.KINGDOM_GRAVEYARD_VERIFY_KEY,'Independent population verification key must remain configured.');
  const sourceClusterDigest=createHash('sha256').update(sourceStatus.clusterId).digest('hex');
@@ -249,7 +285,9 @@ async function verifyRealm(request,source,restore,budget){
   protocol,passed:true,workerDeploymentId:process.env.RAILWAY_DEPLOYMENT_ID,sourceClusterDigest,accounts:sourceStatus.accounts,bots:sourceStatus.bots,population:sourceStatus.population};
  if(request.mode==='verify'){
   Object.assign(report,{schemaHead:sourceStatus.schemaHead,active_bots:sourceStatus.active_bots,initialized:sourceStatus.initialized});
-  gate='post-deployment-report';budget.check();checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});return;
+  gate='post-deployment-report';
+  await timePhase(gate,async()=>{checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});});
+  return;
  }
  // All administrative operations below target the independent verification
  // cluster. The original PostgreSQL receives read-only queries and pg_dump.
@@ -271,57 +309,81 @@ async function verifyRealm(request,source,restore,budget){
   const available=await statfs(folder),sourceBytes=BigInt(sourceStatus.sourceBytes);
   assert.ok(BigInt(available.bavail)*BigInt(available.bsize)>sourceBytes*5n+134217728n,'Insufficient temporary verification space.');
   const dump=join(folder,'realm.dump'),encrypted=join(folder,'realm.dump.age'),downloaded=join(folder,'downloaded.dump.age'),restored=join(folder,'restored.dump'),identity=join(folder,'restore.agekey');
-  gate='read-only-backup';await tool('pg_dump',['--format=custom','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+dump],{env:pgEnvironment(source,true)});
-  await tool('pg_restore',['--list',dump]);const plain=await fileDigest(dump,{signal});assert.ok(plain.bytes>100000);
-  gate='backup-encryption';await tool('age-keygen',['-o',identity]);const ephemeral=(await tool('age-keygen',['-y',identity])).trim();
-  await tool('age',['--encrypt','--recipient',request.backupRecipient,'--recipient',ephemeral,'--output',encrypted,dump]);
-  gate='encrypted-export';const cipher=await fileDigest(encrypted,{signal});await putFile(request.urls.backupPut,encrypted,{signal});
+  gate='read-only-backup';
+  await timePhase(gate,()=>tool('pg_dump',['--format=custom','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+dump],{
+   env:pgEnvironment(source,true),timeout:releaseBudget.backupDumpMs
+  }));
+  const plain=await timePhase('plaintext-archive-validation',async()=>{
+   await tool('pg_restore',['--list',dump]);
+   const archive=await fileDigest(dump,{signal});
+   assert.ok(archive.bytes>100000);
+   return archive;
+  });
+  gate='backup-encryption';
+  await timePhase(gate,async()=>{
+   await tool('age-keygen',['-o',identity]);
+   const ephemeral=(await tool('age-keygen',['-y',identity])).trim();
+   await tool('age',['--encrypt','--recipient',request.backupRecipient,'--recipient',ephemeral,'--output',encrypted,dump]);
+  });
+  gate='encrypted-export';
+  const cipher=await timePhase('ciphertext-digest',()=>fileDigest(encrypted,{signal}));
+  await timePhase(gate,()=>putFile(request.urls.backupPut,encrypted,{signal}));
   // Exercise the provider's actual precondition enforcement. Re-sending the
   // identical ciphertext cannot damage recovery if a provider ignores it,
   // but any response other than Precondition Failed stops this release.
-  gate='conditional-write-enforcement';await putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal});
-  gate='encrypted-export-round-trip';await getFile(request.urls.backupGet,downloaded,cipher,{signal});
-  await tool('age',['--decrypt','--identity',identity,'--output',restored,downloaded]);
-  assert.deepEqual(await fileDigest(restored,{signal}),plain,'The exported encrypted recovery object cannot restore the original archive.');
-  await tool('pg_restore',['--list',restored]);
+  gate='conditional-write-enforcement';
+  await timePhase(gate,()=>putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal}));
+  gate='encrypted-export-round-trip';
+  await timePhase('encrypted-download',()=>getFile(request.urls.backupGet,downloaded,cipher,{signal}));
+  await timePhase('encrypted-readback-verification',async()=>{
+   await tool('age',['--decrypt','--identity',identity,'--output',restored,downloaded]);
+   assert.deepEqual(await fileDigest(restored,{signal}),plain,'The exported encrypted recovery object cannot restore the original archive.');
+   await tool('pg_restore',['--list',restored]);
+  });
   budget.phase(releaseBudget.restoreMs);
-  gate='isolated-restore';await tool('createdb',['--maintenance-db='+restore.name,'--',request.copy],{env:pgEnvironment(restore)});
-  budget.check();
-  const restoreCopyUrl=new URL(restore.url);restoreCopyUrl.pathname='/'+request.copy;
-  const restoreCopyDb=createDatabase(restoreCopyUrl.href);
-  try{await prepareRecoveryFunctionPrivileges(restoreCopyDb);}finally{await restoreCopyDb.end();}
-  unfinishedCopy=request.copy;
-  await tool('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore),timeout:releaseBudget.restoreMs});
-  unfinishedCopy=undefined;
+  gate='isolated-restore';
+  await timePhase(gate,async()=>{
+   await tool('createdb',['--maintenance-db='+restore.name,'--',request.copy],{env:pgEnvironment(restore)});
+   budget.check();
+   const restoreCopyUrl=new URL(restore.url);restoreCopyUrl.pathname='/'+request.copy;
+   const restoreCopyDb=createDatabase(restoreCopyUrl.href);
+   try{await prepareRecoveryFunctionPrivileges(restoreCopyDb);}finally{await restoreCopyDb.end();}
+   unfinishedCopy=request.copy;
+   await tool('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore),timeout:releaseBudget.restoreMs});
+   unfinishedCopy=undefined;
+  });
   gate='copy-migrations-and-preservation';
   const checkerTimeout=budget.phase(releaseBudget.checkerMaxMs,{reserveMs:releaseBudget.reconciliationMs});
-  const result=await tool(process.execPath,['deployment/check-upgrade.mjs'],{env:{...process.env,KINGDOM_RESTORE_TEST_DATABASE:request.copy},progress:true,timeout:checkerTimeout});
-  report.restoredCopy=JSON.parse(result);
+  await timePhase(gate,async()=>{
+   const result=await tool(process.execPath,['deployment/check-upgrade.mjs'],{env:{...process.env,KINGDOM_RESTORE_TEST_DATABASE:request.copy},progress:true,timeout:checkerTimeout});
+   report.restoredCopy=JSON.parse(result);
+  });
   budget.phase(releaseBudget.reconciliationMs);
-  if(process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1'||sourceStatus.erasureRecorded){
-   gate='copy-erasure-reconciliation';const copyUrl=new URL(restore.url);copyUrl.pathname='/'+request.copy;const copyDb=createDatabase(copyUrl.href);
-   try{assert.ok(process.env.KINGDOM_ERASURE_JOURNAL_URL,'Independent erasure journal reader required.');await assertErasureFence(copyDb,{required:true,publicKey:process.env.KINGDOM_ERASURE_VERIFY_KEY,journalUrl:process.env.KINGDOM_ERASURE_JOURNAL_URL,journalToken:process.env.KINGDOM_ERASURE_JOURNAL_READ_TOKEN,journalScope:process.env.KINGDOM_ERASURE_SCOPE_DIGEST});}
-   finally{await copyDb.end();}
-  }
-  gate='copy-world-population-reconciliation';const worldCopyUrl=new URL(restore.url);worldCopyUrl.pathname='/'+request.copy;const worldCopyDb=createDatabase(worldCopyUrl.href);
-  try{await assertGraveyardFence(worldCopyDb,{publicKey:process.env.KINGDOM_GRAVEYARD_VERIFY_KEY});}finally{await worldCopyDb.end();}
-  report.backup={sha256:plain.sha256,bytes:plain.bytes,encryptedSha256:cipher.sha256,encryptedBytes:cipher.bytes,recipient:request.backupRecipient,conditionalWriteVerified:true,exportRoundTripVerified:true};
-  // Capture the optional copy identity while the verification lock is held,
-  // so independently retained evidence supports replay.
-  if(process.env.KINGDOM_COPY_REGISTRATION_ENABLED&&process.env.KINGDOM_COPY_REGISTRATION_ENABLED!=='0'){
-   try{report.verifiedCopyIdentity=await captureCopyIdentity(lock,request,report,process.env);registrationReady=true;}
-   catch{console.error('COPY_REGISTRATION: FAIL');}
-  }
+  await timePhase('reconciliation',async()=>{
+   if(process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1'||sourceStatus.erasureRecorded){
+    gate='copy-erasure-reconciliation';const copyUrl=new URL(restore.url);copyUrl.pathname='/'+request.copy;const copyDb=createDatabase(copyUrl.href);
+    try{assert.ok(process.env.KINGDOM_ERASURE_JOURNAL_URL,'Independent erasure journal reader required.');await assertErasureFence(copyDb,{required:true,publicKey:process.env.KINGDOM_ERASURE_VERIFY_KEY,journalUrl:process.env.KINGDOM_ERASURE_JOURNAL_URL,journalToken:process.env.KINGDOM_ERASURE_JOURNAL_READ_TOKEN,journalScope:process.env.KINGDOM_ERASURE_SCOPE_DIGEST});}
+    finally{await copyDb.end();}
+   }
+   gate='copy-world-population-reconciliation';const worldCopyUrl=new URL(restore.url);worldCopyUrl.pathname='/'+request.copy;const worldCopyDb=createDatabase(worldCopyUrl.href);
+   try{await assertGraveyardFence(worldCopyDb,{publicKey:process.env.KINGDOM_GRAVEYARD_VERIFY_KEY});}finally{await worldCopyDb.end();}
+   report.backup={sha256:plain.sha256,bytes:plain.bytes,encryptedSha256:cipher.sha256,encryptedBytes:cipher.bytes,recipient:request.backupRecipient,conditionalWriteVerified:true,exportRoundTripVerified:true};
+   // Capture the optional copy identity while the verification lock is held,
+   // so independently retained evidence supports replay.
+   if(process.env.KINGDOM_COPY_REGISTRATION_ENABLED&&process.env.KINGDOM_COPY_REGISTRATION_ENABLED!=='0'){
+    try{report.verifiedCopyIdentity=await captureCopyIdentity(lock,request,report,process.env);registrationReady=true;}
+    catch{console.error('COPY_REGISTRATION: FAIL');}
+   }
+  });
  }finally{
   // Only job-owned temporary files are removed. Keep the verification lock
   // until worker cleanup and any failed-restore session check have finished.
   budget.cleanup();
-  try{await cleanupRecovery(scratch,lock,folder,unfinishedCopy);}
+  try{await timePhase('recovery-cleanup',()=>cleanupRecovery(scratch,lock,folder,unfinishedCopy));}
   catch(error){gate='recovery-cleanup';throw error;}
  }
  gate='verified-recovery-report';budget.report();
- checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});
- budget.check();
+ await timePhase(gate,async()=>{checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});});
  if(registrationReady){
   try{
    await registerVerifiedCopy({request,report,backupKey:'kingdom-releases/'+request.sha+'/'+request.jobId+'/realm.dump.age'},process.env);

@@ -15,17 +15,29 @@ import {checkJobReport,releaseBudget,requestLifetimeMs} from '../../deployment/r
 const mode=process.env.FIXTURE_MODE;
 const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backend_unreadable'].includes(mode);
 const request=JSON.parse(Buffer.from(process.env.KINGDOM_RELEASE_JOB_REQUEST,'base64url'));
+const slowStages={prepareMs:releaseBudget.preparationMs-5000,restoreMs:releaseBudget.restoreMs-5000};
 const checkerTiming={
  checker_borrowed_time:{prepareMs:600000,restoreMs:527000,checkerMs:768000},
- checker_shared_limit:{prepareMs:715000,restoreMs:895000,checkerMs:609999},
- checker_shared_expiry:{prepareMs:715000,restoreMs:895000,checkerMs:610000}
+ checker_shared_limit:{...slowStages,checkerMs:609999},
+ checker_shared_expiry:{...slowStages,checkerMs:610000}
+}[mode];
+const preparationTiming={
+ preparation_with_headroom:{beforeUploadMs:668000,uploadMs:70000,conditionalMs:65000,downloadMs:120000},
+ preparation_export_deadline:{beforeUploadMs:releaseBudget.preparationMs-1000,uploadMs:1000}
 }[mode];
 let clock=Date.parse(request.createdAt);
-if(checkerTiming)Date.now=()=>clock;
+if(checkerTiming||preparationTiming)Date.now=()=>clock;
 const secret='SYNTHETIC_UNSAFE_EXCEPTION_DETAIL_MUST_NOT_BE_LOGGED';
 const record=label=>appendFileSync(process.env.FIXTURE_TRACE,label+'\n');
 const fail=()=>{const error=new Error(secret);error.gate=secret;error.category=secret;throw error;};
 const block=()=>{appendFileSync(process.env.FIXTURE_FORBIDDEN,'blocked\n');return fail();};
+if(mode==='phase_log_failure'){
+ const log=console.log;
+ console.log=(line,...args)=>{
+  if(line.startsWith('PRIVATE_VERIFICATION_PHASE: ')&&line.includes('"phase":"recovery-cleanup"'))return fail();
+  log(line,...args);
+ };
+}
 for(const [module,names]of[[http,['request','get']],[https,['request','get']],[net,['connect','createConnection']],
  [tls,['connect']],[dns,['lookup','resolve']],[dns.promises,['lookup','resolve']],[dgram,['createSocket']],
  [child,['spawn','exec','execFile','fork','spawnSync','execSync','execFileSync']],[workers,['Worker']]])for(const name of names)module[name]=block;
@@ -122,7 +134,11 @@ const fixture={
   if(mode==='cleanup_stalls')return new Promise(()=>{});
  },
  async fileDigest(path){
-  if(path===temporary+'/realm.dump.age'){record('cipher-digest');return cipher;}
+  if(path===temporary+'/realm.dump.age'){
+   record('cipher-digest');
+   if(preparationTiming)clock+=preparationTiming.beforeUploadMs;
+   return cipher;
+  }
   if(path===temporary+'/realm.dump'){record('plain-digest');return plain;}
   if(path===temporary+'/restored.dump'){record('restored-digest');return plain;}
   return block();
@@ -130,9 +146,20 @@ const fixture={
  async putFile(url,path,options){
   assert.equal(url,request.urls.backupPut);assert.equal(path,temporary+'/realm.dump.age');
   assert.ok(options.signal instanceof AbortSignal);
-  if(options.verifyExisting)record('conditional-upload');else record('encrypted-upload');
+  if(options.verifyExisting){
+   record('conditional-upload');
+   if(preparationTiming)clock+=preparationTiming.conditionalMs;
+  }else{
+   record('encrypted-upload');
+   if(preparationTiming)clock+=preparationTiming.uploadMs;
+   if(mode==='encrypted_upload_failure')return fail();
+  }
  },
- async getFile(url,path,expected){record('encrypted-download');assert.equal(url,request.urls.backupGet);assert.equal(path,temporary+'/downloaded.dump.age');assert.deepEqual(expected,cipher);},
+ async getFile(url,path,expected){
+  record('encrypted-download');assert.equal(url,request.urls.backupGet);
+  assert.equal(path,temporary+'/downloaded.dump.age');assert.deepEqual(expected,cipher);
+  if(preparationTiming)clock+=preparationTiming.downloadMs;
+ },
  async captureCopyIdentity(client,q,report){
   record('registration-identity');assert.deepEqual(q,request);assert.equal(report.restoredCopy.passed,true);
   if(mode==='registration_identity_failure')return fail();
@@ -175,7 +202,9 @@ const fixture={
   assert.equal(options.env.KINGDOM_COPY_REGISTRATION_DATABASE_URL,undefined,'Registrar credentials must not enter backup/migration subprocesses');
   assert.equal(options.timeout,undefined,'The worker owns and diagnoses the termination timer');
   assert.equal(options.detached,process.platform==='linux');
-  expectedToolTimer=upgrade?phaseWatchdogMs:(restoring?releaseBudget.restoreMs:600000);
+  if(upgrade)expectedToolTimer=phaseWatchdogMs;
+  else if(restoring)expectedToolTimer=releaseBudget.restoreMs;
+  else expectedToolTimer=executable==='pg_dump'?releaseBudget.backupDumpMs:600000;
   const task=new EventEmitter();task.stdout=new PassThrough();task.stderr=new PassThrough();task.stdin=new PassThrough();
   task.kill=signal=>{
    if(restoring&&stalledRestore){

@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {checkRequest,copyName,protocol,recoveryObservationMs,releaseBudget,reportDeadline,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {checkGrantExpiry,checkRequest,copyName,protocol,recoveryObservationMs,releaseBudget,reportDeadline,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {getFile,getReport,putReport} from '../deployment/release/transfer.mjs';
 
 const epoch=Date.parse('2050-01-01T00:00:00Z'),origin='https://recovery.fixture.invalid',object=origin+'/object';
@@ -26,14 +26,42 @@ function request(mode='prepare',lifetime=requestLifetimeMs(mode),url=grant()){
 }
 
 test('recovery stage limits fit before the two-minute reserve and the signed grant expires later',()=>{
- assert.equal(recoveryObservationMs,2490000);
- assert.equal(requestLifetimeMs('prepare'),2610000);
+ assert.equal(releaseBudget.preparationMs,1080000);
+ assert.equal(releaseBudget.backupDumpMs,720000);
+ assert.equal(recoveryObservationMs,2850000);
+ assert.equal(requestLifetimeMs('prepare'),2970000);
  assert.equal(requestLifetimeMs('verify'),1200000);
- assert.equal(3600000-releaseBudget.controllerSetupMs-recoveryObservationMs-releaseBudget.controllerExportMs,210000);
  assert.equal(releaseBudget.grantSeconds,3600);
  assert.equal(reportDeadline(request()),epoch+recoveryObservationMs);
  assert.equal(checkRequest(request(),{now:epoch}).mode,'prepare');
  assert.equal(checkRequest(request('verify'),{now:epoch}).mode,'verify');
+});
+
+test('a latest-issued request fits its worker grants and controller export needs a fresh grant',()=>{
+ const issued=epoch+releaseBudget.controllerSetupMs,expiresAt=issued+requestLifetimeMs('prepare');
+ const oldGrant=grant(epoch),url=new URL(oldGrant);
+ const lateRequest={...request('prepare',requestLifetimeMs('prepare'),oldGrant),createdAt:iso(issued),expiresAt:iso(expiresAt)};
+ assert.equal(releaseBudget.grantSeconds*1000-(expiresAt-epoch),450000);
+ assert.doesNotThrow(()=>checkRequest(lateRequest,{now:issued}));
+ assert.throws(()=>checkGrantExpiry(oldGrant,expiresAt+450001),/cover the request lifetime/);
+ const exportStart=reportDeadline(lateRequest),exportEnd=exportStart+releaseBudget.controllerExportMs;
+ assert.throws(()=>checkGrantExpiry(url,exportEnd),/cover the request lifetime/);
+ assert.doesNotThrow(()=>checkGrantExpiry(grant(exportStart),exportEnd));
+ assert.throws(()=>checkGrantExpiry(grant(exportStart,releaseBudget.controllerExportMs/1000-1),exportEnd),/cover the request lifetime/);
+});
+
+test('protected GitHub step and job caps retain explicit headroom around the recovery clock',async()=>{
+ const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
+ const release=workflow.slice(workflow.indexOf('\n  release:\n'));
+ const job=/^    timeout-minutes: (\d+)$/m.exec(release);
+ const steps=release.split(/(?=^      - )/m).slice(1);
+ const stepMinutes=steps.map(step=>Number(/^        timeout-minutes: (\d+)$/m.exec(step)?.[1]));
+ assert.ok(job&&stepMinutes.every(Number.isSafeInteger),'Every step must have an explicit timeout');
+ const prepare=steps.findIndex(step=>/^        id: prepare$/m.test(step));
+ assert.ok(prepare>=0);
+ const criticalPathMs=releaseBudget.controllerSetupMs+recoveryObservationMs+releaseBudget.controllerExportMs;
+ assert.equal(stepMinutes[prepare]*60000-criticalPathMs,210000);
+ assert.equal(Number(job[1])-stepMinutes.reduce((sum,minutes)=>sum+minutes,0),9);
 });
 
 test('request expiry rejects oversized requests, the acceptance boundary, and earlier-expiring grants',()=>{

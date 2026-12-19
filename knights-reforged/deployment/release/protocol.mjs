@@ -7,7 +7,8 @@ export const digest=/^[a-f0-9]{64}$/;
 export const sha=/^[a-f0-9]{40}$/;
 export const protocol='kingdom-release-job-v2';
 export const releaseBudget=Object.freeze({
- preparationMs:720000,restoreMs:900000,checkerMs:600000,reconciliationMs:60000,
+ // Queue/startup, source archive, encryption, and the complete verified export.
+ preparationMs:1080000,backupDumpMs:720000,restoreMs:900000,checkerMs:600000,reconciliationMs:60000,
  // The checker can borrow unused preparation or restore time within the shared deadline.
  checkerMaxMs:900000,
  cleanupMs:120000,reportMs:60000,receiptMs:30000,headroomMs:120000,

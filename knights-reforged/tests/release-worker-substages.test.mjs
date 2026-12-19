@@ -11,7 +11,7 @@ import {copyName,protocol,releaseBudget,requestLifetimeMs} from '../deployment/r
 const folder=mkdtempSync(join(tmpdir(),'worker-substages-'));after(()=>rmSync(folder,{recursive:true,force:true}));
 const worker=new URL('../deployment/release/worker.mjs',import.meta.url),preload=fileURLToPath(new URL('./fixtures/release-worker.mjs',import.meta.url));
 const ids=Array.from({length:5},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
-const grant=now=>{const url=new URL('https://recovery.fixture.invalid/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':'3600','X-Amz-Date':new Date(now).toISOString().replace(/[-:]|[.]\d{3}/g,''),'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);return url.href;};
+const grant=now=>{const url=new URL('https://recovery.fixture.invalid/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':String(releaseBudget.grantSeconds),'X-Amz-Date':new Date(now).toISOString().replace(/[-:]|[.]\d{3}/g,''),'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);return url.href;};
 const env={PATH:process.env.PATH,NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1',KINGDOM_RELEASE_WORKER:'1',
  RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[3],RAILWAY_DEPLOYMENT_ID:ids[4],
  APP_ORIGIN:'https://realm.fixture.invalid',KINGDOM_BACKUP_ORIGIN:'https://recovery.fixture.invalid',
@@ -28,6 +28,12 @@ function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0}={}){
  assert.equal(result.error,undefined,'The offline worker subprocess must finish.');
  assert.equal(existsSync(forbidden),false,'Real network, DNS, child processes and unexpected external operations are blocked.');
  assert.doesNotMatch(result.stdout+result.stderr,/SYNTHETIC_UNSAFE_EXCEPTION_DETAIL_MUST_NOT_BE_LOGGED|synthetic-credential-must-not-leak|fixture\.invalid|railway\.internal|postgres:/,'Raw tool/provider output and credentials stay private');
+ const timings=[],phasePrefix='PRIVATE_VERIFICATION_PHASE: ';
+ const stdout=result.stdout.split('\n').filter(line=>{
+  if(!line.startsWith(phasePrefix))return true;
+  timings.push(JSON.parse(line.slice(phasePrefix.length)));
+  return false;
+ }).join('\n');
  const diagnostics=[],progress=[],tables=[],termination=[];
  const stderr=result.stderr.split('\n').filter(line=>{
   if(line.startsWith('PRIVATE_VERIFICATION_TOOL: ')){diagnostics.push(JSON.parse(line.slice('PRIVATE_VERIFICATION_TOOL: '.length)));return false;}
@@ -36,7 +42,7 @@ function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0}={}){
   if(line.startsWith('PRIVATE_RESTORE_TERMINATION: ')){termination.push(line.slice('PRIVATE_RESTORE_TERMINATION: '.length));return false;}
   return true;
  }).join('\n');
- return {...result,stderr,rawStderr:result.stderr,diagnostics,progress,tables,termination,trace:readFileSync(trace,'utf8').trim().split('\n').filter(Boolean)};
+ return {...result,stdout,stderr,rawStderr:result.stderr,diagnostics,progress,tables,termination,timings,trace:readFileSync(trace,'utf8').trim().split('\n').filter(Boolean)};
 }
 const source=['source-pool','source-connect','source-read-only','source-status','source-privacy-schema','source-erasure-status','source-world-population','source-rollback','source-release','source-close'];
 const prerequisites=['restore-pool','restore-connect','temporary-directory','cluster-query','advisory-lock','copy-check','storage-check'];
@@ -64,9 +70,50 @@ for(const [mode,substage,last,tail]of[
 const verifiedTrace=[...source,...prerequisites,'backup','archive-list','plain-digest','ephemeral-key','ephemeral-recipient','encrypt','cipher-digest',
  'encrypted-upload','conditional-upload','encrypted-download','decrypt','restored-digest','archive-list','create-copy','copy-pool','restore-privilege-inspect','restore-privilege-defaults','restore-privilege-verify','copy-close','restore-copy','copy-migration-check','copy-pool','world-population-fence','copy-close'];
 const successTrace=[...verifiedTrace,...cleanup,'report-upload'];
-for(const mode of ['success','one_byte_above_limit'])test('successful preparation retains the complete backup and restoration gates: '+mode,()=>{
+for(const mode of ['success','one_byte_above_limit','phase_log_failure'])test('successful preparation retains the complete backup and restoration gates: '+mode,()=>{
  const result=run(mode);assert.equal(result.status,0);assert.equal(result.stderr,'');
  assert.equal(result.stdout,'Private release verification completed. No source database was changed.\n');assert.deepEqual(result.trace,successTrace);
+});
+
+test('the measured late-start export can finish verified readback within the enlarged preparation window',()=>{
+ const result=run('preparation_with_headroom');
+ assert.equal(result.status,0);assert.equal(result.stderr,'');
+ assert.deepEqual(result.trace,successTrace);
+ const phases=['read-only-source-status','read-only-backup','plaintext-archive-validation','backup-encryption','ciphertext-digest',
+  'encrypted-export','conditional-write-enforcement','encrypted-download','encrypted-readback-verification',
+  'isolated-restore','copy-migrations-and-preservation','reconciliation','recovery-cleanup','verified-recovery-report'];
+ assert.deepEqual(result.timings.map(({phase,event})=>[phase,event]),phases.flatMap(phase=>[[phase,'start'],[phase,'complete']]));
+ for(const entry of result.timings){
+  const fields=['phase','event','elapsed_ms','request_elapsed_ms','remaining_ms','deadline_reached'];
+  if(entry.phase==='ciphertext-digest'&&entry.event==='complete'){
+   fields.push('ciphertext_bytes');
+   assert.equal(entry.ciphertext_bytes,200500);
+  }
+  assert.deepEqual(Object.keys(entry).sort(),fields.sort());
+  for(const key of ['elapsed_ms','request_elapsed_ms','remaining_ms'])assert.ok(Number.isSafeInteger(entry[key])&&entry[key]>=0);
+  assert.equal(entry.deadline_reached,false);
+ }
+ const upload=result.timings.find(event=>event.phase==='encrypted-export'&&event.event==='start');
+ assert.equal(upload.request_elapsed_ms,668000);
+ assert.equal(upload.remaining_ms,releaseBudget.preparationMs-668000);
+ const readback=result.timings.find(event=>event.phase==='encrypted-readback-verification'&&event.event==='complete');
+ assert.equal(readback.request_elapsed_ms,923000);
+ assert.equal(readback.remaining_ms,releaseBudget.preparationMs-923000);
+});
+
+for(const [mode,expired] of [['preparation_export_deadline',true],['encrypted_upload_failure',false]])test('an unsuccessful first upload identifies the phase without leaking provider data: '+mode,()=>{
+ const result=run(mode);
+ assert.equal(result.status,1);assert.equal(result.stdout,'');
+ assert.equal(result.stderr,'Private release verification failed at encrypted-export'+suffix);
+ assert.deepEqual(result.trace,[...successTrace.slice(0,successTrace.indexOf('conditional-upload')),...cleanup]);
+ assert.equal(result.timings.find(event=>event.phase==='encrypted-export'&&event.event==='failure').deadline_reached,expired);
+ if(expired){
+  const failure=result.timings.find(event=>event.phase==='encrypted-export'&&event.event==='failure');
+  assert.equal(failure.request_elapsed_ms,releaseBudget.preparationMs);
+  assert.equal(failure.remaining_ms,0);
+ }
+ assert.equal(result.timings.at(-1).phase,'recovery-cleanup');
+ assert.equal(result.timings.at(-1).event,'complete');
 });
 
 test('the checker can borrow early-stage time and still finish cleanup before reporting',()=>{
