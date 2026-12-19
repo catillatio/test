@@ -34,6 +34,11 @@
       "weight": 1
     },
     {
+      "file": "tests/attack-receipt.test.ts",
+      "lane": "database",
+      "weight": 1
+    },
+    {
       "file": "tests/audio-assets.test.mjs",
       "lane": "unit",
       "weight": 1
@@ -386,6 +391,11 @@
     {
       "file": "tests/owner-runtime.test.ts",
       "lane": "unit",
+      "weight": 1
+    },
+    {
+      "file": "tests/mobile-attack-browser.test.ts",
+      "lane": "browser",
       "weight": 1
     },
     {
