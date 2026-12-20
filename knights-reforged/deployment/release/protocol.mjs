@@ -7,13 +7,15 @@ export const digest=/^[a-f0-9]{64}$/;
 export const sha=/^[a-f0-9]{40}$/;
 export const protocol='kingdom-release-job-v2';
 export const releaseBudget=Object.freeze({
- // Queue/startup, source archive, encryption, and the complete verified export.
- preparationMs:1080000,backupDumpMs:720000,restoreMs:900000,checkerMs:600000,reconciliationMs:60000,
+ // Allow six minutes for archive validation, encryption and verified export
+ // after startup and the dump have used their share of preparation.
+ preparationMs:1080000,backupExportReserveMs:360000,restoreMs:900000,checkerMs:600000,reconciliationMs:60000,
  // The checker can borrow unused preparation or restore time within the shared deadline.
  checkerMaxMs:900000,
  cleanupMs:120000,reportMs:60000,receiptMs:30000,headroomMs:120000,
  verifyMs:1200000,verifyCleanupMs:30000,controllerSetupMs:180000,controllerExportMs:720000,grantSeconds:3600
 });
+export const backupDumpWindowMs=releaseBudget.preparationMs-releaseBudget.backupExportReserveMs;
 export const recoveryObservationMs=releaseBudget.preparationMs+releaseBudget.restoreMs+releaseBudget.checkerMs+
  releaseBudget.reconciliationMs+releaseBudget.cleanupMs+releaseBudget.reportMs+releaseBudget.receiptMs;
 export function requestLifetimeMs(mode){

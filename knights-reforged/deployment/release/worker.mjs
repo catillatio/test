@@ -16,7 +16,7 @@ import {setTimeout,clearTimeout} from 'node:timers';
 import {createDatabase} from '../../dist/db.js';
 import {validateDeploymentEnvironment} from '../environment.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {protocol,checkRequest,checkWorkerEnvironment,checkJobReport,releaseBudget,reportDeadline} from './protocol.mjs';
+import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJobReport,releaseBudget,reportDeadline} from './protocol.mjs';
 import {fileDigest,putFile,getFile,putReport} from './transfer.mjs';
 import {captureCopyIdentity,registerVerifiedCopy} from './retention/observation.mjs';
 let gate='configuration';
@@ -243,7 +243,7 @@ async function main(){
  const {source,restore}=checkWorkerEnvironment(process.env,request);
  const budget=startWorkerBudget(request);
  try{
-  if(request.mode==='prepare')budget.phase(releaseBudget.preparationMs,{start:Date.parse(request.createdAt)});
+  if(request.mode==='prepare')budget.phase(backupDumpWindowMs,{start:Date.parse(request.createdAt)});
   budget.check();
   await verifyRealm(request,source,restore,budget);
   budget.check();
@@ -310,9 +310,14 @@ async function verifyRealm(request,source,restore,budget){
   assert.ok(BigInt(available.bavail)*BigInt(available.bsize)>sourceBytes*5n+134217728n,'Insufficient temporary verification space.');
   const dump=join(folder,'realm.dump'),encrypted=join(folder,'realm.dump.age'),downloaded=join(folder,'downloaded.dump.age'),restored=join(folder,'restored.dump'),identity=join(folder,'restore.agekey');
   gate='read-only-backup';
-  await timePhase(gate,()=>tool('pg_dump',['--format=custom','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+dump],{
-   env:pgEnvironment(source,true),timeout:releaseBudget.backupDumpMs
-  }));
+  await timePhase(gate,()=>{
+   const timeout=Math.min(backupDumpWindowMs,budget.remainingMs());
+   assert.ok(timeout>0,'No dump time remains before the verified export reserve.');
+   return tool('pg_dump',['--format=custom','--compress=zstd:level=3','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+dump],{
+    env:pgEnvironment(source,true),timeout
+   });
+  });
+  budget.phase(releaseBudget.preparationMs,{start:Date.parse(request.createdAt)});
   const plain=await timePhase('plaintext-archive-validation',async()=>{
    await tool('pg_restore',['--list',dump]);
    const archive=await fileDigest(dump,{signal});

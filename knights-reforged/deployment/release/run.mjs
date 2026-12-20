@@ -7,7 +7,7 @@ import {join,dirname} from 'node:path';
 import {spawn} from 'node:child_process';
 import {releaseInputs} from './guard.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {checkRequest,checkJobReport,checkGrantExpiry,copyName,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
+import {backupDumpWindowMs,checkRequest,checkJobReport,checkGrantExpiry,copyName,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
 import {getFile,getReport,fileDigest} from './transfer.mjs';
 import {recoveryStore} from './store.mjs';
 import {signProof} from './proof.mjs';
@@ -119,7 +119,7 @@ async function main(){
    }
    await cp(join(base,'deployment/release/Dockerfile'),join(bundle,'Dockerfile'),{errorOnExist:true,force:false});
    await during('BACKUP_RESTORE_VERIFICATION',()=>{
-    const latestStart=jobMode==='prepare'?createdAt+releaseBudget.preparationMs:deadline-releaseBudget.receiptMs-releaseBudget.verifyCleanupMs;
+    const latestStart=jobMode==='prepare'?createdAt+backupDumpWindowMs:deadline-releaseBudget.receiptMs-releaseBudget.verifyCleanupMs;
     assert.ok(Date.now()<latestStart,'Private verification startup deadline reached.');
    });
    deploymentId=await deploy(settings.workerServiceId,bundle);

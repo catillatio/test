@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {checkGrantExpiry,checkRequest,copyName,protocol,recoveryObservationMs,releaseBudget,reportDeadline,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,checkGrantExpiry,checkRequest,copyName,protocol,recoveryObservationMs,releaseBudget,reportDeadline,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {getFile,getReport,putReport} from '../deployment/release/transfer.mjs';
 
 const epoch=Date.parse('2050-01-01T00:00:00Z'),origin='https://recovery.fixture.invalid',object=origin+'/object';
@@ -27,7 +27,8 @@ function request(mode='prepare',lifetime=requestLifetimeMs(mode),url=grant()){
 
 test('recovery stage limits fit before the two-minute reserve and the signed grant expires later',()=>{
  assert.equal(releaseBudget.preparationMs,1080000);
- assert.equal(releaseBudget.backupDumpMs,720000);
+ assert.equal(backupDumpWindowMs,720000);
+ assert.equal(releaseBudget.preparationMs-backupDumpWindowMs,360000);
  assert.equal(recoveryObservationMs,2850000);
  assert.equal(requestLifetimeMs('prepare'),2970000);
  assert.equal(requestLifetimeMs('verify'),1200000);
