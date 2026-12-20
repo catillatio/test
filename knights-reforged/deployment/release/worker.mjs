@@ -45,7 +45,7 @@ function startWorkerBudget(request){
  const workTimer=setTimeout(expire,Math.max(0,workEndsAt-Date.now()));
  const check=()=>{if(Date.now()>=phaseEndsAt)expire();abort.signal.throwIfAborted();};
  return {
-  signal:abort.signal,check,
+  signal:abort.signal,check,workEndsAt,
   remainingMs:()=>Math.max(0,phaseEndsAt-Date.now()),
   phase(ms,{start=Date.now(),reserveMs=0}={}){
    check();
@@ -317,7 +317,8 @@ async function verifyRealm(request,source,restore,budget){
     env:pgEnvironment(source,true),timeout
    });
   });
-  budget.phase(releaseBudget.preparationMs,{start:Date.parse(request.createdAt)});
+  const issuedAt=Date.parse(request.createdAt);
+  budget.phase(releaseBudget.preparationMs,{start:issuedAt});
   const plain=await timePhase('plaintext-archive-validation',async()=>{
    await tool('pg_restore',['--list',dump]);
    const archive=await fileDigest(dump,{signal});
@@ -345,8 +346,16 @@ async function verifyRealm(request,source,restore,budget){
    assert.deepEqual(await fileDigest(restored,{signal}),plain,'The exported encrypted recovery object cannot restore the original archive.');
    await tool('pg_restore',['--list',restored]);
   });
-  budget.phase(releaseBudget.restoreMs);
   gate='isolated-restore';
+  const restoreStart=Date.now();
+  const checkerReserveMs=releaseBudget.checkerMaxMs+releaseBudget.reconciliationMs;
+  // Lend spare preparation time only after reserving the full checker window.
+  // With no spare time, retain the nominal restore and checker allocations.
+  const borrowedMs=Math.max(0,Math.min(
+   issuedAt+releaseBudget.preparationMs-restoreStart,
+   budget.workEndsAt-restoreStart-releaseBudget.restoreMs-checkerReserveMs
+  ));
+  budget.phase(releaseBudget.restoreMs+borrowedMs,{start:restoreStart,reserveMs:releaseBudget.checkerMs+releaseBudget.reconciliationMs});
   await timePhase(gate,async()=>{
    await tool('createdb',['--maintenance-db='+restore.name,'--',request.copy],{env:pgEnvironment(restore)});
    budget.check();
@@ -354,7 +363,9 @@ async function verifyRealm(request,source,restore,budget){
    const restoreCopyDb=createDatabase(restoreCopyUrl.href);
    try{await prepareRecoveryFunctionPrivileges(restoreCopyDb);}finally{await restoreCopyDb.end();}
    unfinishedCopy=request.copy;
-   await tool('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore),timeout:releaseBudget.restoreMs});
+   const timeout=budget.remainingMs();
+   assert.ok(timeout>0,'No time remains for the atomic restore.');
+   await tool('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore),timeout});
    unfinishedCopy=undefined;
   });
   gate='copy-migrations-and-preservation';

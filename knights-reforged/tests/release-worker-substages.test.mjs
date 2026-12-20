@@ -17,9 +17,9 @@ const env={PATH:process.env.PATH,NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1'
  APP_ORIGIN:'https://realm.fixture.invalid',KINGDOM_BACKUP_ORIGIN:'https://recovery.fixture.invalid',
  DATABASE_URL:'postgres://fixture:fixture@game-db.railway.internal/railway',KINGDOM_RESTORE_DATABASE_URL:'postgres://fixture:fixture@verify-db.railway.internal/railway'};
 let number=0;
-function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0}={}){
+function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0,lifetimeMs=requestLifetimeMs(jobMode)}={}){
  const jobId='gh_123_1_'+'a'.repeat(32),created=Date.now()-requestAgeMs;
- const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+requestLifetimeMs(jobMode)).toISOString(),
+ const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+lifetimeMs).toISOString(),
   projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[3],sourceHost:'game-db.railway.internal',sourceDatabase:'railway',restoreHost:'verify-db.railway.internal',
   origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created),backupGet:grant(created),reportPut:grant(created)}};
  const trace=join(folder,'trace-'+number++),forbidden=trace+'-forbidden';writeFileSync(trace,'');
@@ -126,6 +126,7 @@ test('the checker can borrow early-stage time and still finish cleanup before re
 test('slow preparation and restore clamp the checker deadline and leave time for reconciliation',()=>{
  const result=run('checker_shared_limit');
  assert.equal(result.status,0);assert.equal(result.stderr,'');
+ assert.equal(result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start').remaining_ms,releaseBudget.restoreMs);
  assert.equal(result.diagnostics[0].timeout_ms,610000);
  assert.deepEqual(result.trace,successTrace);
 });
@@ -198,6 +199,34 @@ test('only a dump that finishes before the cutoff can use the remaining preparat
  assert.equal(validation.remaining_ms,releaseBudget.backupExportReserveMs+1);
 });
 
+test('observed early preparation lends restore time and leaves the full checker window',()=>{
+ const result=run('restore_borrowed_time');
+ assert.equal(result.status,0,result.stderr);
+ assert.deepEqual(result.trace,successTrace);
+ const restore=result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start');
+ assert.equal(restore.request_elapsed_ms,445696);
+ assert.equal(restore.remaining_ms,1234304);
+ assert.equal(result.diagnostics[0].timeout_ms,releaseBudget.checkerMaxMs);
+});
+
+test('a restore reaching its shared deadline fails closed before the checker or report',()=>{
+ const result=run('restore_shared_expiry',{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'Private release verification failed at isolated-restore'+suffix);
+ const failure=result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='failure');
+ assert.equal(failure.request_elapsed_ms,1680000);
+ assert.equal(failure.remaining_ms,0);
+ assert.deepEqual(result.trace,[...verifiedTrace.slice(0,verifiedTrace.indexOf('restore-copy')+1),...cleanup]);
+});
+
+test('a shorter request retains the nominal restore and leaves time for required verification',()=>{
+ const result=run('restore_short_request',{lifetimeMs:requestLifetimeMs('prepare')-360000});
+ assert.equal(result.status,0,result.stderr);
+ assert.deepEqual(result.trace,successTrace);
+ assert.equal(result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start').remaining_ms,releaseBudget.restoreMs);
+ assert.equal(result.diagnostics[0].timeout_ms,874305);
+});
+
 for(const [mode,receipt]of[
  ['restore_stalls','CONFIRMED'],['restore_backend_lingers','UNCONFIRMED'],['restore_backend_unreadable','UNCONFIRMED']
 ])test('a failed atomic restore reports exact-copy termination evidence and cannot proceed: '+mode,()=>{
@@ -208,7 +237,7 @@ for(const [mode,receipt]of[
  assert.ok(result.trace.indexOf('kill-SIGTERM')<result.trace.indexOf('kill-SIGKILL'));
  assert.ok(!result.trace.includes('copy-migration-check')&&!result.trace.includes('report-upload'));
  assert.equal(result.diagnostics.at(-1).category,'TIMEOUT');
- assert.equal(result.diagnostics.at(-1).timeout_ms,releaseBudget.restoreMs);
+ assert.equal(result.diagnostics.at(-1).timeout_ms,1233897);
  assert.equal(result.diagnostics.at(-1).signal,'SIGKILL');
 });
 
