@@ -16,11 +16,15 @@ const mode=process.env.FIXTURE_MODE;
 const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backend_unreadable'].includes(mode);
 const request=JSON.parse(Buffer.from(process.env.KINGDOM_RELEASE_JOB_REQUEST,'base64url'));
 const slowStages={prepareMs:releaseBudget.preparationMs-5000,restoreMs:releaseBudget.restoreMs-5000};
-const checkerTiming={
+const observedPreparation={prepareMs:445696,restoreSetupMs:407};
+const recoveryTiming={
  checker_borrowed_time:{prepareMs:600000,restoreMs:527000,checkerMs:768000},
  checker_shared_limit:{...slowStages,checkerMs:609999},
- checker_shared_expiry:{...slowStages,checkerMs:610000}
-}[mode];
+ checker_shared_expiry:{...slowStages,checkerMs:610000},
+ restore_borrowed_time:{...observedPreparation,restoreMs:1234303,checkerMs:899999},
+ restore_shared_expiry:{...observedPreparation,restoreMs:1234304},
+ restore_short_request:{...observedPreparation,restoreMs:899999}
+}[mode]??(stalledRestore?observedPreparation:undefined);
 const preparationTiming={
  preparation_with_headroom:{beforeUploadMs:668000,uploadMs:70000,conditionalMs:65000,downloadMs:120000},
  preparation_export_deadline:{beforeUploadMs:releaseBudget.preparationMs-1000,uploadMs:1000}
@@ -32,7 +36,8 @@ const dumpTiming={
 }[mode];
 const issuedAt=Date.parse(request.createdAt);
 let clock=issuedAt+(dumpTiming?.startMs??0);
-if(checkerTiming||preparationTiming||dumpTiming)Date.now=()=>clock;
+const fixedClock=recoveryTiming||preparationTiming||dumpTiming;
+if(fixedClock)Date.now=()=>clock;
 const secret='SYNTHETIC_UNSAFE_EXCEPTION_DETAIL_MUST_NOT_BE_LOGGED';
 const record=label=>appendFileSync(process.env.FIXTURE_TRACE,label+'\n');
 const fail=()=>{const error=new Error(secret);error.gate=secret;error.category=secret;throw error;};
@@ -100,7 +105,7 @@ const fixture={
  setTimeout(callback,ms){
   const isToolTimer=expectedToolTimer!==undefined;
   if(isToolTimer){
-   if(currentTool==='backup'&&!dumpTiming)assert.ok(ms>0&&ms<=expectedToolTimer,'The dump is bounded by its remaining window');
+   if(currentTool==='backup'&&!dumpTiming||currentTool==='restore-copy'&&!fixedClock)assert.ok(ms>0&&ms<=expectedToolTimer,'The tool is bounded by its remaining window');
    else assert.equal(ms,expectedToolTimer,'The subprocess must observe its configured deadline');
    expectedToolTimer=undefined;
   }
@@ -213,7 +218,7 @@ const fixture={
   assert.equal(options.timeout,undefined,'The worker owns and diagnoses the termination timer');
   assert.equal(options.detached,process.platform==='linux');
   if(upgrade)expectedToolTimer=phaseWatchdogMs;
-  else if(restoring)expectedToolTimer=releaseBudget.restoreMs;
+  else if(restoring)expectedToolTimer=phaseWatchdogMs-(recoveryTiming?.restoreSetupMs??0);
   else expectedToolTimer=executable==='pg_dump'?backupDumpWindowMs-(dumpTiming?.startMs??0):600000;
   const task=new EventEmitter();task.stdout=new PassThrough();task.stderr=new PassThrough();task.stdin=new PassThrough();
   task.kill=signal=>{
@@ -264,10 +269,11 @@ const fixture={
    }
    if(upgrade&&mode==='migration_output_at_limit')output=output.padEnd(1000000,' ');
    if(upgrade&&['migration_output_limit_zero','migration_output_limit_signal'].includes(mode))output='x'.repeat(1000001);
-   if(checkerTiming){
-    if(executable==='pg_restore'&&args[0]==='--list'&&args[1]===temporary+'/restored.dump')clock+=checkerTiming.prepareMs;
-    if(restoring)clock+=checkerTiming.restoreMs;
-    if(upgrade)clock+=checkerTiming.checkerMs;
+   if(recoveryTiming){
+    if(executable==='pg_restore'&&args[0]==='--list'&&args[1]===temporary+'/restored.dump')clock+=recoveryTiming.prepareMs;
+    if(executable==='createdb')clock+=recoveryTiming.restoreSetupMs??0;
+    if(restoring)clock+=recoveryTiming.restoreMs-(recoveryTiming.restoreSetupMs??0);
+    if(upgrade)clock+=recoveryTiming.checkerMs??0;
    }
    if(currentTool==='backup'&&dumpTiming?.finishAtMs!==undefined)clock=issuedAt+dumpTiming.finishAtMs;
    task.stdout.end(failed?secret:output);task.stderr.end(secret);task.emit('close',failed?1:0,null);
