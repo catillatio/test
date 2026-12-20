@@ -51,7 +51,8 @@ for(const [mode,category,trace,stdout]of[
  ['report_identity','DEPLOYMENT_IDENTITY',[...completed,'report','store_close'],ready],
  ['download_failure','BACKUP_RESTORE_VERIFICATION',[...completed,'report','download','store_close'],ready],
  ['manifest_failure','BACKUP_RESTORE_VERIFICATION',[...completed,'report','download','manifest','store_close'],ready],
- ['bundle_failure','RELEASE_SAFETY',['stage','bundle','cleanup','store_close'],'']
+ ['bundle_failure','RELEASE_SAFETY',['stage','bundle','cleanup','store_close'],''],
+ ['controller_dump_window_elapsed','BACKUP_RESTORE_VERIFICATION',['stage','bundle','cleanup','store_close'],'']
 ])test('controller stops and reports only the fixed failure category: '+mode,()=>{
  const result=run(mode);assert.equal(result.status,1);assert.equal(result.stderr,category+': FAIL\n'+generic);assert.equal(result.stdout,stdout);assert.deepEqual(result.trace,trace);
 });

@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {spawn,spawnSync} from 'node:child_process';
-import {copyName,protocol,releaseBudget,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,copyName,protocol,releaseBudget,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 
 const folder=mkdtempSync(join(tmpdir(),'worker-substages-'));after(()=>rmSync(folder,{recursive:true,force:true}));
 const worker=new URL('../deployment/release/worker.mjs',import.meta.url),preload=fileURLToPath(new URL('./fixtures/release-worker.mjs',import.meta.url));
@@ -172,9 +172,30 @@ for(const [mode,gate,trace,overrides]of[
  assert.equal(result.stderr,'Private release verification failed at '+gate+suffix);assert.deepEqual(result.trace,trace);
 });
 
-test('a startup beyond the preparation deadline opens no database or report connection',()=>{
- const result=run('success',{requestAgeMs:releaseBudget.preparationMs+1000});
+test('a startup at the dump cutoff opens no database or report connection',()=>{
+ const result=run('success',{requestAgeMs:backupDumpWindowMs});
  assert.equal(result.status,1);assert.deepEqual(result.trace,[]);assert.equal(result.stdout,'');
+});
+
+test('startup time reduces the dump allowance and a stalled dump cannot reach export',()=>{
+ const result=run('backup_stalls');
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'Private release verification failed at read-only-backup'+suffix);
+ assert.deepEqual(result.trace,[...source,...prerequisites,'backup','timeout-armed','timeout-fired',...cleanup]);
+ assert.equal(result.diagnostics.at(-1).category,'TIMEOUT');
+ assert.equal(result.diagnostics.at(-1).timeout_ms,backupDumpWindowMs-43019);
+});
+
+test('only a dump that finishes before the cutoff can use the remaining preparation budget',()=>{
+ const late=run('backup_at_cutoff');
+ assert.equal(late.status,1);
+ assert.deepEqual(late.trace,[...source,...prerequisites,'backup',...cleanup]);
+ assert.equal(late.timings.find(event=>event.phase==='read-only-backup'&&event.event==='failure').deadline_reached,true);
+ const timely=run('backup_before_cutoff');
+ assert.equal(timely.status,0);
+ assert.deepEqual(timely.trace,successTrace);
+ const validation=timely.timings.find(event=>event.phase==='plaintext-archive-validation'&&event.event==='start');
+ assert.equal(validation.remaining_ms,releaseBudget.backupExportReserveMs+1);
 });
 
 for(const [mode,receipt]of[

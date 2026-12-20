@@ -10,7 +10,7 @@ import http from 'node:http';import https from 'node:https';
 import net from 'node:net';import tls from 'node:tls';
 import dns from 'node:dns';import dgram from 'node:dgram';
 import child from 'node:child_process';import workers from 'node:worker_threads';
-import {checkJobReport,releaseBudget,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,checkJobReport,releaseBudget,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 
 const mode=process.env.FIXTURE_MODE;
 const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backend_unreadable'].includes(mode);
@@ -25,8 +25,14 @@ const preparationTiming={
  preparation_with_headroom:{beforeUploadMs:668000,uploadMs:70000,conditionalMs:65000,downloadMs:120000},
  preparation_export_deadline:{beforeUploadMs:releaseBudget.preparationMs-1000,uploadMs:1000}
 }[mode];
-let clock=Date.parse(request.createdAt);
-if(checkerTiming||preparationTiming)Date.now=()=>clock;
+const dumpTiming={
+ backup_stalls:{startMs:43019},
+ backup_at_cutoff:{startMs:43019,finishAtMs:backupDumpWindowMs},
+ backup_before_cutoff:{startMs:43019,finishAtMs:backupDumpWindowMs-1}
+}[mode];
+const issuedAt=Date.parse(request.createdAt);
+let clock=issuedAt+(dumpTiming?.startMs??0);
+if(checkerTiming||preparationTiming||dumpTiming)Date.now=()=>clock;
 const secret='SYNTHETIC_UNSAFE_EXCEPTION_DETAIL_MUST_NOT_BE_LOGGED';
 const record=label=>appendFileSync(process.env.FIXTURE_TRACE,label+'\n');
 const fail=()=>{const error=new Error(secret);error.gate=secret;error.category=secret;throw error;};
@@ -93,10 +99,14 @@ const progressLines=phases.flatMap((phase,i)=>['start','complete'].map((event,j)
 const fixture={
  setTimeout(callback,ms){
   const isToolTimer=expectedToolTimer!==undefined;
-  if(isToolTimer){assert.equal(ms,expectedToolTimer,'The subprocess must observe its configured deadline');expectedToolTimer=undefined;}
+  if(isToolTimer){
+   if(currentTool==='backup'&&!dumpTiming)assert.ok(ms>0&&ms<=expectedToolTimer,'The dump is bounded by its remaining window');
+   else assert.equal(ms,expectedToolTimer,'The subprocess must observe its configured deadline');
+   expectedToolTimer=undefined;
+  }
   else phaseWatchdogMs=ms;
   assert.ok(ms>=0&&ms<=requestLifetimeMs(request.mode),'Every watchdog is bounded by the request lifetime');
-  const short=isToolTimer&&(mode==='migration_timeout'&&currentTool==='copy-migration-check'||stalledRestore&&currentTool==='restore-copy');
+  const short=isToolTimer&&(mode==='migration_timeout'&&currentTool==='copy-migration-check'||stalledRestore&&currentTool==='restore-copy'||mode==='backup_stalls'&&currentTool==='backup');
   if(short)record('timeout-armed');
   // Accelerate the finalization and hard cleanup watchdogs for a stalled
   // journal reader, leaving every callback and absolute check in place.
@@ -177,12 +187,12 @@ const fixture={
  spawn(executable,args,options){
   const upgrade=executable===process.execPath&&args[0]==='deployment/check-upgrade.mjs';
   const restoring=executable==='pg_restore'&&args[0]!=='--list';
-  currentTool=upgrade?'copy-migration-check':restoring?'restore-copy':'other';
+  currentTool=upgrade?'copy-migration-check':restoring?'restore-copy':executable==='pg_dump'?'backup':'other';
   let output='',failed=false;
   if(executable==='pg_dump'){
    record('backup');failed=mode==='backup_failure';assert.equal(options.env.PGOPTIONS,'-c default_transaction_read_only=on -c statement_timeout=600000');
    assert.equal(options.env.PGHOST,request.sourceHost);assert.equal(options.env.PGDATABASE,request.sourceDatabase);
-   assert.deepEqual(args,['--format=custom','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+temporary+'/realm.dump']);
+   assert.deepEqual(args,['--format=custom','--compress=zstd:level=3','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+temporary+'/realm.dump']);
   }else if(executable==='pg_restore'&&args[0]==='--list'){
    assert.equal(args.length,2);assert.ok([temporary+'/realm.dump',temporary+'/restored.dump'].includes(args[1]));record('archive-list');
   }else if(executable==='age-keygen'){
@@ -204,7 +214,7 @@ const fixture={
   assert.equal(options.detached,process.platform==='linux');
   if(upgrade)expectedToolTimer=phaseWatchdogMs;
   else if(restoring)expectedToolTimer=releaseBudget.restoreMs;
-  else expectedToolTimer=executable==='pg_dump'?releaseBudget.backupDumpMs:600000;
+  else expectedToolTimer=executable==='pg_dump'?backupDumpWindowMs-(dumpTiming?.startMs??0):600000;
   const task=new EventEmitter();task.stdout=new PassThrough();task.stderr=new PassThrough();task.stdin=new PassThrough();
   task.kill=signal=>{
    if(restoring&&stalledRestore){
@@ -217,7 +227,7 @@ const fixture={
    task.emit('close',upgrade&&mode==='migration_output_limit_zero'?0:null,upgrade&&mode==='migration_output_limit_zero'?null:signal);return true;
   };
   queueMicrotask(()=>{
-   if(upgrade&&mode==='migration_timeout'||restoring&&stalledRestore)return;
+   if(upgrade&&mode==='migration_timeout'||restoring&&stalledRestore||currentTool==='backup'&&mode==='backup_stalls')return;
    if(upgrade&&mode==='migration_spawn_event_error'){task.emit('error',new Error(secret));task.stderr.end(secret);task.emit('close',-2,null);return;}
    if(upgrade&&['migration_signal','migration_unknown_signal'].includes(mode)){
     task.stdout.end(output);task.stderr.end(secret);task.emit('close',null,mode==='migration_signal'?'SIGKILL':secret);return;
@@ -259,6 +269,7 @@ const fixture={
     if(restoring)clock+=checkerTiming.restoreMs;
     if(upgrade)clock+=checkerTiming.checkerMs;
    }
+   if(currentTool==='backup'&&dumpTiming?.finishAtMs!==undefined)clock=issuedAt+dumpTiming.finishAtMs;
    task.stdout.end(failed?secret:output);task.stderr.end(secret);task.emit('close',failed?1:0,null);
   });
   return task;

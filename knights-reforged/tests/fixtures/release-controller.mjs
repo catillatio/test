@@ -6,7 +6,7 @@ import {appendFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {checkGrantExpiry,copyName,protocol,releaseBudget,reportDeadline,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,checkGrantExpiry,copyName,protocol,releaseBudget,reportDeadline,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 import {getReport as readReport} from '../../deployment/release/transfer.mjs';
 import {signProof as signReleaseProof,verifyProof} from '../../deployment/release/proof.mjs';
 import {approval as imageApproval} from './release-image.mjs';
@@ -87,7 +87,10 @@ const fixture={
   const value=JSON.parse(text);if(mode.startsWith('image_')&&String(path).endsWith('/post-deploy.json')){if(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN&&text.includes(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN))return block();if(value.passed!==true||value.deploymentId!=='88888888-8888-4888-8888-888888888888')return block();return;}
   if(value.request.urls||value.report.urls)return block();},
  mkdir:async()=>{},mkdtemp:async()=>{record('bundle');return '/fixture/worker-source';},
- cp:async()=>{if(mode==='bundle_failure')throw new Error(secret);},rm:async()=>record('cleanup'),
+ cp:async()=>{
+  if(mode==='bundle_failure')throw new Error(secret);
+  if(mode==='controller_dump_window_elapsed')Date.now=()=>Date.parse(request.createdAt)+backupDumpWindowMs;
+ },rm:async()=>record('cleanup'),
  fileDigest:async()=>{record('digest');return {sha256:(mode==='retained_corrupt'?'0':'4').repeat(64),bytes:200500};},
  getReport:async(url,options)=>{
   if(!workerCompleted||options?.deadline!==reportDeadline(request))return block();
