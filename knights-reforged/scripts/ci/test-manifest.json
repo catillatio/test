@@ -150,6 +150,11 @@
       "weight": 3
     },
     {
+      "file": "tests/password-recovery.test.ts",
+      "lane": "database",
+      "weight": 3
+    },
+    {
       "file": "tests/crowns-refinement-browser.test.ts",
       "lane": "browser",
       "weight": 9
