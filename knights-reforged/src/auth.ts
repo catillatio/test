@@ -11,10 +11,11 @@ import { rules } from './rules.js';
 import { alpha } from './alpha-rules.js';
 import {normalizeDisplayName,checkNewContent,ContentPolicyError,recordContentRejection} from './content-policy.js';
 
+export const accountPassword = z.string().min(12, 'Use at least 12 characters.').max(128);
 export const registration = z.object({
   username: z.string().trim().toLowerCase().regex(/^[a-z0-9_]{3,24}$/, 'Use 3–24 lowercase letters, numbers, or underscores.').refine(value=>!value.startsWith('erased_'),'That account prefix is reserved.'),
   name: z.string().max(512).transform((value,context)=>{try{return normalizeDisplayName(value);}catch(error){context.addIssue({code:'custom',message:(error as Error).message});return z.NEVER;}}),
-  password: z.string().min(12, 'Use at least 12 characters.').max(128),
+  password: accountPassword,
 });
 const passwordOptions = { algorithm: Algorithm.Argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 };
 export const hashPassword=(password:string)=>hash(password,passwordOptions);
@@ -66,14 +67,24 @@ export async function authenticate(db: Database, username: unknown, password: un
   const valid = await verify(account?.password_hash ?? await dummyHash, password).catch(() => false);
   if (!account || !valid || account.login_disabled) throw new GameError('INVALID_CREDENTIALS', 'Account name or password is incorrect.', 401);
   await assertAccountNotErased(db,account.id);
-  return { accountId: account.id as string, username: account.username as string };
+  return { accountId: account.id as string, username: account.username as string, verifiedPasswordHash: account.password_hash as string };
 }
 
-export async function createSession(db: Database, accountId: string | null, oldHash?: string) {
+export async function lockCurrentCredential(sql: Sql, accountId: string, verifiedPasswordHash: string) {
+  const account = (await sql.query('SELECT login_disabled,password_hash FROM accounts WHERE id=$1 FOR UPDATE', [accountId])).rows[0];
+  if (!account || account.login_disabled || account.password_hash !== verifiedPasswordHash) {
+    throw new GameError('INVALID_CREDENTIALS', 'Account name or password is incorrect.', 401);
+  }
+}
+
+type VerifiedLogin = Awaited<ReturnType<typeof authenticate>>;
+export async function createSession(db: Database, account: VerifiedLogin | string | null, oldHash?: string) {
+  const accountId = typeof account === 'object' && account ? account.accountId : account;
   const token = randomBytes(32).toString('hex');
   const csrf = randomBytes(32).toString('hex');
   const session: Session = { token_hash: tokenHash(token), csrf_token: csrf, account_id: accountId };
   await transaction(db, async client => {
+    if (account && typeof account === 'object') await lockCurrentCredential(client, account.accountId, account.verifiedPasswordHash);
     if(accountId)await assertAccountNotErased(client,accountId);
     if (oldHash) await client.query('DELETE FROM sessions WHERE token_hash=$1', [oldHash]);
     await client.query("INSERT INTO sessions(token_hash,account_id,csrf_token,expires_at) VALUES($1,$2,$3,now()+($4::integer * interval '1 day'))",
@@ -87,7 +98,7 @@ export async function findSession(sql: Sql, token: string | undefined): Promise<
   const erased=await privacySchema(sql);
   const row = (await sql.query<Session>(`SELECT s.token_hash,s.account_id,s.csrf_token,a.username FROM sessions s
     LEFT JOIN accounts a ON a.id=s.account_id
-    WHERE s.token_hash=$1 AND s.expires_at>now()
+    WHERE s.token_hash=$1 AND s.expires_at>now() AND s.csrf_token NOT LIKE 'password-recovery:%'
       AND (s.account_id IS NULL OR (NOT a.login_disabled AND s.last_seen_at>now()-interval '7 days' ${erased?'AND NOT EXISTS(SELECT 1 FROM account_erasures e WHERE e.account_id=a.id)':''}))`, [tokenHash(token)])).rows[0];
   if (!row) return null;
   await sql.query("UPDATE sessions SET last_seen_at=now() WHERE token_hash=$1 AND last_seen_at<now()-interval '5 minutes'", [row.token_hash]);

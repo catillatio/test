@@ -29,6 +29,7 @@ import { type Config, projectRoot } from './config.js';
 import {requestOriginAllowed,urlOrigin} from './request-origin.js';
 import { type Database } from './db.js';
 import { authenticate, registerAccount, createSession, findSession, type Session } from './auth.js';
+import { passwordRecoveryPath, redeemPasswordRecovery } from './password-recovery.js';
 import { getState, getBattle, recentBattles, listOpponents, type CharacterState } from './game.js';
 import { executeCommand,readAttackRejection, type CommandKind } from './commands.js';
 import {realmPolicy} from './realm-policy.js';
@@ -75,7 +76,18 @@ const wantsJson = (request: FastifyRequest) => request.url.startsWith('/api/') |
 export async function createApp(options: { db: Database; config: Config; logger?: boolean; legacyTheme?: true }) {
   const { db, config } = options;
   const useLegacyTheme = legacyThemePreview(options.legacyTheme,config);
-  const app = Fastify({ logger: options.logger ? { level: 'info', redact: ['req.headers.cookie', 'req.headers.authorization', 'req.body.password'] } : false,
+  const app = Fastify({ logger: options.logger ? {
+    level:'info',
+    redact:['req.headers.cookie','req.headers.authorization','req.body.password','req.body.passwordConfirmation','req.body.token'],
+    serializers:{req(request: FastifyRequest) {
+      if (request.originalUrl?.split('?')[0] === passwordRecoveryPath || request.url?.split('?')[0] === passwordRecoveryPath) {
+        return {method:request.method,url:passwordRecoveryPath};
+      }
+      const version = request.headers?.['accept-version'];
+      return {method:request.method,url:request.url,version:typeof version === 'string' ? version : undefined,host:request.host,
+        remoteAddress:request.ip,remotePort:request.socket?.remotePort};
+    }},
+  } : false,
     bodyLimit: 16384, trustProxy: false });
   const ownerTelemetry=registerOwnerRuntime(app,config);
   await app.register(cookie);
@@ -218,7 +230,7 @@ export async function createApp(options: { db: Database; config: Config; logger?
     const account=await authenticate(db,body.username,body.password);
     if(request.realmSession?.account_id&&request.realmSession.account_id!==account.accountId)
       throw new GameError('INVALID_CREDENTIALS','Confirm the account currently signed in.',401);
-    const receipt=await requestAccountDeletion(db,account.accountId);
+    const receipt=await requestAccountDeletion(db,account.accountId,account.verifiedPasswordHash);
     return policyPage(request,reply,'deletion',true,receipt.id);
   });
   for(const action of ['block','unblock','report'] as const)app.post('/game/safety/'+action,{preHandler:requireAccount},async(request,reply)=>{
@@ -228,8 +240,14 @@ export async function createApp(options: { db: Database; config: Config; logger?
     return reply.redirect('/game/settings',303);
   });
   for (const mode of ['login', 'register'] as const) {
-    app.get('/' + mode, async (request, reply) => request.realmSession?.account_id ? reply.redirect(safeReturn((request.query as {returnTo?:string}).returnTo)) :
-      render(request, reply, 'auth', { authMode: mode, title: mode === 'login' ? 'Enter the realm' : 'Raise your banner' }));
+    app.get('/' + mode, async (request, reply) => {
+      const query = request.query as {returnTo?:string; passwordReset?:string};
+      if (request.realmSession?.account_id) return reply.redirect(safeReturn(query.returnTo));
+      return render(request, reply, 'auth', {
+        authMode: mode, title: mode === 'login' ? 'Enter the realm' : 'Raise your banner',
+        ...(mode === 'login' && query.passwordReset === '1' ? {notice:'Password updated. Sign in with your new password.'} : {}),
+      });
+    });
   }
   app.post('/register', authLimit, async (request, reply) => {
     await authenticationAttempt(db,'registration',asBody(request).username);
@@ -245,9 +263,25 @@ export async function createApp(options: { db: Database; config: Config; logger?
   app.post('/login', authLimit, async (request, reply) => {
     const body = asBody(request);
     const account = await authenticate(db, body.username, body.password);
-    const fresh = await createSession(db, account.accountId, request.realmSession?.token_hash);
+    const fresh = await createSession(db, account, request.realmSession?.token_hash);
     setSessionCookie(reply, fresh.token, true);
     return reply.redirect(safeReturn(body.returnTo), 303);
+  });
+  app.get(passwordRecoveryPath, async (request, reply) => {
+    reply.header('Referrer-Policy','no-referrer').header('X-Robots-Tag','noindex, nofollow');
+    // Keep the fragment on this page until local JavaScript reads and removes it.
+    return reply.viewAsync('password-reset.ejs',{csrf:request.realmSession?.csrf_token ?? ''});
+  });
+  app.post(passwordRecoveryPath, {
+    config:{rateLimit:{max:10,timeWindow:'1 minute'}},
+    bodyLimit:4096,
+  }, async (request, reply) => {
+    const accountId = await redeemPasswordRecovery(db, asBody(request));
+    request.log.info({event:'owner_password_recovery_redeemed'}, 'Password recovery completed');
+    if (!request.realmSession?.account_id || request.realmSession.account_id === accountId) {
+      reply.clearCookie('kr_session', {path:'/',httpOnly:true,secure:config.secureCookies,sameSite:'lax'});
+    }
+    return reply.code(204).send();
   });
   app.post('/logout', async (request, reply) => {
     if (request.realmSession) await db.query('DELETE FROM sessions WHERE token_hash=$1', [request.realmSession.token_hash]);
@@ -512,6 +546,11 @@ export async function createApp(options: { db: Database; config: Config; logger?
     const status = known ? error.status : (reportedStatus && reportedStatus < 500 ? reportedStatus : 500);
     const message = known ? error.message : status === 429 ? 'Too many actions. Wait a moment and try again.' :
       status < 500 ? 'The request could not be read. Reload the page and try again.' : 'The realm could not complete that request. Please try again.';
+    if (request.routeOptions.url === passwordRecoveryPath) {
+      const code = known ? error.code : status === 429 ? 'AUTHENTICATION_THROTTLED' : 'REQUEST_FAILED';
+      request.log.warn({event:'owner_password_recovery_failed',code,status}, 'Password recovery request failed');
+      return reply.header('Referrer-Policy','no-referrer').code(status).send({error:{code,message}});
+    }
     if (status >= 500) app.log.error({ err: error }, 'Request failed');
     if (wantsJson(request)) return reply.code(status).send({ error: { code: known ? error.code : 'REQUEST_FAILED', message } });
     try {
