@@ -312,6 +312,8 @@ test('a failed final report navigation returns to a saved battle without submitt
     console.log('Reproduced a browser error document after a successful report probe');
     if(recording)await delay(1300);
 
+    // The CDP commit can arrive before Chromium finishes switching to the error document.
+    await p.waitForURL('chrome-error://chromewebdata/',{waitUntil:'load'});
     await p.goBack({waitUntil:'commit'});
     await p.getByText('Battle recorded. Open its saved report.',{exact:true}).waitFor();
     await caption(p,'Back in the game · the saved battle is ready to reopen');

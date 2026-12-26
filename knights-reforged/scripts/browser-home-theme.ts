@@ -93,12 +93,27 @@ try {
     if (r.status() >= 400 && new URL(r.url()).pathname.startsWith("/assets/"))
       errors.push("Missing local asset: " + new URL(r.url()).pathname);
   });
+  async function waitForRender() {
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      for (const img of document.images) {
+        img.loading = "eager";
+        await img.decode();
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+    // Visible events are acknowledged asynchronously. Off-screen events can
+    // remain unread, so retain the settlement wait when the page has events.
+    if (await page.locator("[data-notification-event]").count())
+      await page.waitForLoadState("networkidle");
+  }
   async function visit(
     origin: string,
     path: string,
     actor: Player | null = fixture.owner,
     expectedStatus = 200,
-    settle = true,
   ) {
     await context.clearCookies();
     if (actor)
@@ -116,14 +131,7 @@ try {
       expectedStatus,
       path,
     );
-    await page.waitForLoadState(settle ? "networkidle" : "load");
-    await page.evaluate(async () => {
-      await document.fonts.ready;
-      for (const img of document.querySelectorAll<HTMLImageElement>("img")) {
-        img.loading = "eager";
-        await img.decode();
-      }
-    });
+    await waitForRender();
   }
   async function checkGlowAlignment(width: number, scene: string) {
     // Compare the halo and rendered-text centers after positioning/transforms.
@@ -689,14 +697,12 @@ try {
     origin: string,
     entry: CoverageCase,
     width: number,
-    settle = false,
   ) {
     await visit(
       origin,
       entry.path,
       entry.actor,
       entry.mode ? 200 : (entry.status ?? 200),
-      settle,
     );
     if (entry.mode === "bounty-preview") {
       await page.locator('input[name="amount"]').fill("1000");
@@ -730,17 +736,7 @@ try {
       ]);
       assert.equal(response?.status(), entry.status, entry.name);
     }
-    await page.waitForLoadState("load");
-    await page.evaluate(async () => {
-      await document.fonts.ready;
-      for (const img of document.querySelectorAll<HTMLImageElement>("img")) {
-        img.loading = "eager";
-        await img.decode();
-      }
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      );
-    });
+    if (entry.mode) await waitForRender();
     const quoteInput = page.locator(
       'form[data-bounty-quote] input[name="amount"]',
     );
@@ -751,12 +747,6 @@ try {
         )?.textContent;
         return !!status && !status.startsWith("Requesting");
       });
-    // Both themes share one real database. Automatic visible-notification
-    // acknowledgments must finish before comparing their live badge semantics.
-    // Otherwise one side can be sampled before the 350 ms read and the next
-    // side after it. Keep the complete semantic assertion, including counters.
-    if (await page.locator("[data-notification-event]").count())
-      await page.waitForLoadState("networkidle");
     if (entry.selector)
       assert.ok(
         await page.locator(entry.selector).count(),
@@ -766,15 +756,9 @@ try {
   for (const path of paths) await visit(origins[0]!.origin, path);
   for (const entry of extraCases.filter((entry) => !entry.mode))
     await coverageVisit(origins[0]!.origin, entry, 390);
-  // Region selection is an existing persisted UI preference. Keep the original
-  // default-route scene at All Regions; the secondary case covers Nearby.
-  await visit(
-    origins[0]!.origin,
-    "/game/quests?area=all",
-    fixture.owner,
-    200,
-    false,
-  );
+  // Both origins share the persisted preference. Reset it once after the
+  // Nearby warm-up; only the later secondary cases set a region again.
+  await visit(origins[0]!.origin, "/game/quests?area=all");
 
   await visit(origins[1]!.origin, "/game/home");
   await page.evaluate(async () => {
@@ -802,13 +786,6 @@ try {
   const saved = await profileBusinessSnapshot(fixture.db);
   for (const width of widths) {
     await page.setViewportSize({ width, height: width >= 700 ? 1000 : 844 });
-    await visit(
-      origins[0]!.origin,
-      "/game/quests?area=all",
-      fixture.owner,
-      200,
-      false,
-    );
     for (const path of paths) {
       let before: Awaited<ReturnType<typeof semantics>> | undefined;
       for (const { themed, origin } of origins) {
@@ -1520,7 +1497,6 @@ try {
   ]);
   const mousePage = await mouseContext.newPage();
   await mousePage.goto(themedOrigin + "/game/profile");
-  await mousePage.waitForLoadState("networkidle");
   const mousePreview = mousePage.locator("[data-equipment-preview]").first();
   await mousePreview.locator("summary").hover();
   await mousePage.waitForFunction(() =>
@@ -1555,9 +1531,7 @@ try {
   assert.equal(await mousePreview.getAttribute("open"), null);
   await mouseContext.close();
   await visit(themedOrigin, "/game/armory");
-  // The enhanced trade fetches state, commits, then assigns its receipt URL.
-  // networkidle alone can refer to the old document and return before that
-  // navigation starts; visiting broadcasts then races the completed purchase.
+  // The enhanced trade fetches state and commits before navigating to its receipt.
   await Promise.all([
     page.waitForURL(
       (url) => url.pathname === "/game/armory" && url.searchParams.has("command"),
@@ -1568,7 +1542,6 @@ try {
       .getByRole("button", { name: /^Buy / })
       .click(),
   ]);
-  await page.waitForLoadState("networkidle");
   assert.equal(await page.locator(".notice-error").count(), 0);
   await visit(themedOrigin, "/game/home?feed=broadcasts");
   const message = page.locator('form[action="/game/social/broadcast"]');
@@ -1577,8 +1550,10 @@ try {
     .locator("textarea")
     .fill("Synthetic preview: the realm stands ready.");
   await message.locator('input[name="communityPolicy"]').check();
-  await message.getByRole("button").click();
-  await page.waitForLoadState("networkidle");
+  await Promise.all([
+    page.waitForNavigation(),
+    message.getByRole("button").click(),
+  ]);
   assert.equal(await page.locator(".notice-error").count(), 0);
   assert.match(
     await page.locator(".activity-feed").innerText(),
@@ -1588,8 +1563,10 @@ try {
   await visit(themedOrigin, "/game/home");
   const resume = page.locator(".tutorial-resume button");
   assert.equal(await resume.count(), 1);
-  await resume.click();
-  await page.waitForLoadState("networkidle");
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === "/game/tutorial"),
+    resume.click(),
+  ]);
   assert.match(page.url(), /\/game\/tutorial/);
   assert.equal(await page.locator(".iron-brass").count(), 1);
   await visit(themedOrigin, "/game/armory");

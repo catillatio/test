@@ -65,7 +65,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     services:
       postgres:
-        image: postgres:18-bookworm
+        # An empty image skips the service for the database-free unit lane.
+        image: ${{ matrix.lane != 'unit' && 'postgres:18-bookworm' || '' }}
         env:
           POSTGRES_USER: knights
           POSTGRES_PASSWORD: disposable-ci-only
@@ -78,7 +79,7 @@ jobs:
       run:
         working-directory: knights-reforged
     env:
-      TEST_DATABASE_URL: postgres://knights:disposable-ci-only@127.0.0.1:5432/kingdom_come_ci_test
+      TEST_DATABASE_URL: ${{ matrix.lane != 'unit' && 'postgres://knights:disposable-ci-only@127.0.0.1:5432/kingdom_come_ci_test' || '' }}
       BROWSER_EXECUTABLE: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

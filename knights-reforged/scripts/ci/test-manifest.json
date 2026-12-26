@@ -4,7 +4,7 @@
     {
       "file": "scripts/browser-phase47-test.ts",
       "lane": "browser",
-      "weight": 2,
+      "weight": 26,
       "script": true
     },
     {
@@ -77,7 +77,7 @@
     {
       "file": "tests/classic-profile-browser.test.mjs",
       "lane": "browser",
-      "weight": 2
+      "weight": 12
     },
     {
       "file": "tests/classic-profile.test.ts",
@@ -112,7 +112,7 @@
     {
       "file": "tests/complete-rebuild-browser.test.ts",
       "lane": "browser",
-      "weight": 60
+      "weight": 27
     },
     {
       "file": "tests/complete-rebuild-finance.test.ts",
@@ -127,7 +127,7 @@
     {
       "file": "tests/coordinated-art-browser.test.mjs",
       "lane": "browser",
-      "weight": 3
+      "weight": 57
     },
     {
       "file": "tests/coordinated-artwork.test.ts",
@@ -157,12 +157,12 @@
     {
       "file": "tests/crowns-refinement-browser.test.ts",
       "lane": "browser",
-      "weight": 60
+      "weight": 9
     },
     {
       "file": "tests/dark-medieval-home-browser.test.mjs",
       "lane": "browser",
-      "weight": 90
+      "weight": 108
     },
     {
       "file": "tests/deployment.test.mjs",
@@ -177,12 +177,12 @@
     {
       "file": "tests/equipment-cleanup-browser.test.mjs",
       "lane": "browser",
-      "weight": 2
+      "weight": 10
     },
     {
       "file": "tests/equipment-presentation-browser.test.mjs",
       "lane": "browser",
-      "weight": 2
+      "weight": 23
     },
     {
       "file": "tests/equipment-presentation.test.ts",
@@ -208,7 +208,7 @@
     {
       "file": "tests/finishing-pass-browser.test.ts",
       "lane": "browser",
-      "weight": 10
+      "weight": 16
     },
     {
       "file": "tests/focused-followup-assets.test.ts",
@@ -218,17 +218,17 @@
     {
       "file": "tests/focused-followup-browser.test.ts",
       "lane": "browser",
-      "weight": 10
+      "weight": 11
     },
     {
       "file": "tests/focused-notifications-browser.test.ts",
       "lane": "browser",
-      "weight": 5
+      "weight": 19
     },
     {
       "file": "tests/focused-npc-bounties.test.ts",
       "lane": "browser",
-      "weight": 10
+      "weight": 12
     },
     {
       "file": "tests/graveyard-simulation.test.ts",
@@ -238,7 +238,7 @@
     {
       "file": "tests/historical-bounties-browser.test.mjs",
       "lane": "browser",
-      "weight": 30
+      "weight": 13
     },
     {
       "file": "tests/historical-bounties.test.ts",
@@ -248,7 +248,7 @@
     {
       "file": "tests/historical-priority-browser.test.mjs",
       "lane": "browser",
-      "weight": 30
+      "weight": 25
     },
     {
       "file": "tests/historical-priority.test.ts",
@@ -258,12 +258,12 @@
     {
       "file": "tests/home-theme-browser.test.mjs",
       "lane": "browser",
-      "weight": 300
+      "weight": 271
     },
     {
       "file": "tests/home-theme-desktop-browser.test.mjs",
       "lane": "browser",
-      "weight": 220
+      "weight": 186
     },
     {
       "file": "tests/home-theme.test.ts",
@@ -283,7 +283,7 @@
     {
       "file": "tests/ios-bottom-nav-browser.test.ts",
       "lane": "browser",
-      "weight": 12
+      "weight": 5
     },
     {
       "file": "tests/land-client.test.mjs",
@@ -308,7 +308,7 @@
     {
       "file": "tests/level100-beta-browser.test.mjs",
       "lane": "browser",
-      "weight": 1
+      "weight": 16
     },
     {
       "file": "tests/level100-e1.test.ts",
@@ -401,7 +401,7 @@
     {
       "file": "tests/mobile-attack-browser.test.ts",
       "lane": "browser",
-      "weight": 1
+      "weight": 21
     },
     {
       "file": "tests/phase35-migration.test.ts",
@@ -501,12 +501,12 @@
     {
       "file": "tests/phase48-market-client.test.mjs",
       "lane": "browser",
-      "weight": 1
+      "weight": 2
     },
     {
       "file": "tests/phase48-preferences-client.test.mjs",
       "lane": "browser",
-      "weight": 1
+      "weight": 4
     },
     {
       "file": "tests/phase48-preservation.test.ts",
@@ -600,7 +600,7 @@
     {
       "file": "tests/phase51a-browser.test.mjs",
       "lane": "browser",
-      "weight": 1
+      "weight": 18
     },
     {
       "file": "tests/phase51a-interface.test.ts",
@@ -615,7 +615,7 @@
     {
       "file": "tests/phase51b-browser.test.mjs",
       "lane": "browser",
-      "weight": 1
+      "weight": 37
     },
     {
       "file": "tests/phase51c-attention.test.ts",
@@ -625,7 +625,7 @@
     {
       "file": "tests/phase51c-browser.test.mjs",
       "lane": "browser",
-      "weight": 2
+      "weight": 15
     },
     {
       "file": "tests/phase51c-interface.test.ts",
@@ -646,7 +646,7 @@
     {
       "file": "tests/phase51d-browser.test.mjs",
       "lane": "browser",
-      "weight": 2
+      "weight": 11
     },
     {
       "file": "tests/phase51d-policy.test.ts",
@@ -676,7 +676,7 @@
     {
       "file": "tests/phase6-browser.test.mjs",
       "lane": "browser",
-      "weight": 2
+      "weight": 37
     },
     {
       "file": "tests/phase6-combat.test.ts",
@@ -739,12 +739,12 @@
     {
       "file": "tests/play-readiness-browser.test.mjs",
       "lane": "browser",
-      "weight": 100
+      "weight": 62
     },
     {
       "file": "tests/premium-classic-browser.test.mjs",
       "lane": "browser",
-      "weight": 90
+      "weight": 42
     },
     {
       "file": "tests/private-alpha.test.ts",
@@ -799,7 +799,7 @@
     {
       "file": "tests/regional-art-browser.test.mjs",
       "lane": "browser",
-      "weight": 1
+      "weight": 13
     },
     {
       "file": "tests/regional-artwork.test.ts",
@@ -1008,7 +1008,7 @@
     {
       "file": "tests/rivals-shared-browser.test.mjs",
       "lane": "browser",
-      "weight": 45
+      "weight": 18
     },
     {
       "file": "tests/rules.test.ts",
@@ -1043,7 +1043,7 @@
     {
       "file": "tests/home-theme-semantics-browser.test.ts",
       "lane": "browser",
-      "weight": 10
+      "weight": 2
     },
     {
       "file": "tests/public-branding.test.mjs",
