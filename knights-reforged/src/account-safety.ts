@@ -1,4 +1,5 @@
 import {assertAccountNotErased} from './privacy/gate.js';
+import {lockCurrentCredential} from './auth.js';
 import {randomUUID} from 'node:crypto';
 import {type Database,transaction,type Sql} from './db.js';
 import {GameError} from './errors.js';
@@ -7,10 +8,11 @@ import {lockCharacters} from './game.js';
 import {communityPolicyVersion} from './community-policy.js';
 export {communityPolicyVersion} from './community-policy.js';
 // A request is deliberately not represented as completed deletion or deactivation.
-export async function requestAccountDeletion(db:Database,accountId:string){
+export async function requestAccountDeletion(db:Database,accountId:string,verifiedPasswordHash?:string){
  return transaction(db,async sql=>{
+  if(verifiedPasswordHash!==undefined)await lockCurrentCredential(sql,accountId,verifiedPasswordHash);
   await assertAccountNotErased(sql,accountId);
-  if(!(await sql.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE',[accountId])).rowCount)
+  if(verifiedPasswordHash===undefined&&!(await sql.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE',[accountId])).rowCount)
    throw new GameError('SIGN_IN_REQUIRED','Sign in to request deletion.',401);
   const existing=(await sql.query("SELECT id,requested_at,status FROM account_deletion_requests WHERE account_id=$1 AND status='pending'",[accountId])).rows[0];
   if(existing)return existing;
