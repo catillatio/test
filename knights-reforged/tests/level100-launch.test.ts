@@ -4,7 +4,7 @@ import {notificationSummary} from '../src/notifications.js';
 import test from 'node:test';import assert from 'node:assert/strict';import {randomUUID,createHash} from 'node:crypto';import {mkdir,writeFile} from 'node:fs/promises';
 import {realm,testDatabaseUrl} from './helpers.js';import {transaction,type Database} from '../src/db.js';import {provisionBots} from '../src/development.js';
 import {expansionBots,expansionBotIds,botArmy,partitionBotSchedule,expansionBotEconomy} from '../src/expansion-bot-rules.js';import {definitionDigest,expandedContent} from '../src/expansion-content.js';
-import {inspectPopulation,provisionExpansionBots,populationEvidence,validateExpansionPopulationDefinition} from '../src/expansion-population.js';import {economyCandidates,economyCommand,planEconomy,runBotEconomy} from '../src/bot-economy.js';import {duelCandidates,duelCommand,attemptBotDuel} from '../src/bot-combat.js';
+import {inspectPopulation,provisionExpansionBots,populationEvidence,validateExpansionPopulationDefinition} from '../src/expansion-population.js';import {economyCandidates,economyCommand,livingEconomy,planEconomy,runBotEconomy} from '../src/bot-economy.js';import {duelCandidates,duelCommand,attemptBotDuel} from '../src/bot-combat.js';
 import {syntheticCutover} from './level100-e2b-fixture.js';import {publicProfile} from '../src/profiles.js';import {inspectExpansion,activateExpansion} from '../src/expansion-activation.js';import {settleDueBotIncome} from '../src/bot-income.js';
 import {migrate,reconcileLevelMilestones} from '../src/migrate.js';
 import {listOpponents} from '../src/game.js';import {areRivals} from '../src/alpha-rules.js';
@@ -84,6 +84,12 @@ test('populated 450-to-900 append: rollback, exact approval, concurrency, restar
   assert.ok(purchasesOnlyBought>0,'purchases-only performs real wallet-funded economic work');
   assert.equal(Number((await r.db.query("SELECT count(*)::int n FROM battles WHERE attacker_id=ANY($1::uuid[])",[expansionBots.entries.map(e=>e.characterId)])).rows[0]!.n),beforePurchasesOnly,'economic work never initiates new-cohort combat');
   const monitorBefore=await snapshot(r.db),monitor=await inspectExpansionEconomy(r.db);assert.equal(monitor.mode,'purchases-only');assert.equal(monitor.bands.reduce((n,b)=>n+b.bots,0),450);assert.ok(monitor.decisions.every(d=>d.funding_mismatches===0));assert.deepEqual(await snapshot(r.db),monitorBefore,'aggregate monitoring must be strictly read-only');
+  // Use the first fresh window with expansion work within one scheduling cycle.
+  const firstPauseWindow=Math.floor(+now/livingEconomy.intervalMs)+1;
+  const pauseWindow=Array.from({length:expansionBotEconomy.slotsPerDecision},(_,offset)=>firstPauseWindow+offset)
+    .find(window=>economyCandidates(allIds,window).some(id=>expansionBotIds.has(id)));
+  assert.ok(pauseWindow!==undefined,'pause test requires a scheduled expansion bot');
+  now=new Date(pauseWindow*livingEconomy.intervalMs+1000);
   const latePause={...await inspectAutonomy(r.db),policiesReviewed:true,mode:'paused' as const};let intercepted=false;const raceDb:Database={query:r.db.query.bind(r.db),end:async()=>{},connect:async()=>{if(!intercepted){intercepted=true;await setExpansionAutonomy(r.db,latePause,definitionDigest(latePause));}return r.db.connect();}};
   const receiptCount=async()=>Number((await r.db.query("SELECT count(*)::int AS n FROM command_receipts WHERE kind='bot_economy' AND result->>'policy'='living-expansion-economy-1'")).rows[0]!.n);const countBefore=await receiptCount();await runBotEconomy(raceDb,true);assert.ok(intercepted);assert.equal(await receiptCount(),countBefore,'pause between population read and transaction prevents new-cohort work');
   const settlementsBefore=Number((await r.db.query('SELECT count(*)::int n FROM land_income_settlements')).rows[0]!.n);now=new Date(+now+3600000);await settleDueBotIncome(r.db,true);await settleDueBotIncome(r.db,true);assert.ok(Number((await r.db.query('SELECT count(*)::int n FROM land_income_settlements')).rows[0]!.n)>settlementsBefore,'pausing decisions never stops legitimate hourly income/upkeep settlement');assert.equal((await populationEvidence(r.db))!.autonomyMode,'paused');
