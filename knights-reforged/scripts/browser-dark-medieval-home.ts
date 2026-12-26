@@ -52,7 +52,19 @@ try{
    return route.continue();
  });
  const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));page.on('response',res=>{if(res.status()>=400&&new URL(res.url()).pathname.startsWith('/assets/'))errors.push('Missing asset: '+new URL(res.url()).pathname)});
- async function visit(origin:string,path:string,actor:Player|null=r.owner){await context.clearCookies();if(actor)await context.addCookies([{name:'kr_session',value:actor.cookie.split('=')[1]!,url:origin,httpOnly:true,sameSite:'Lax'}]);assert.equal((await page.goto(origin+path))?.status(),200,path);await page.waitForLoadState('networkidle');await page.evaluate(async()=>{await document.fonts.ready;for(const img of document.images){img.loading='eager';await img.decode()}});}
+ async function visit(origin:string,path:string,actor:Player|null=r.owner){
+  await context.clearCookies();
+  if(actor)await context.addCookies([{name:'kr_session',value:actor.cookie.split('=')[1]!,url:origin,httpOnly:true,sameSite:'Lax'}]);
+  assert.equal((await page.goto(origin+path))?.status(),200,path);
+  // The real client can acknowledge visible unread events after load.
+  if(await page.locator('[data-notification-event]').count())await page.waitForLoadState('networkidle');
+  await page.evaluate(async()=>{
+   await document.fonts.ready;
+   for(const img of document.images){img.loading='eager';await img.decode();}
+   // Let painting and the layout-shift observer catch up with decoded images.
+   await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+  });
+ }
  async function semantics(targetPage=page){return targetPage.evaluate(()=>({
  links:[...document.querySelectorAll<HTMLAnchorElement>('a')].filter(a=>!a.classList.contains('realm-brand')).map(a=>a.getAttribute('href')?.replace(/([?&]rotation=)[0-9a-f-]{36}/,'$1<fresh-rotation>')).sort(),
  forms:[...document.forms].map(f=>({action:f.getAttribute('action'),method:f.method,fields:[...f.querySelectorAll<HTMLInputElement|HTMLSelectElement>('input,select,button,textarea')].map(i=>({tag:i.tagName,name:i.name,type:i.type,value:(()=>{if(i.name==='batchId'&&!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(i.value))throw new Error('Read snapshot nonce is malformed');return ['csrf','commandId','batchId'].includes(i.name)?'<volatile>':i.value;})(),disabled:i.disabled})),buttons:[...f.querySelectorAll('button')].map(b=>b.textContent?.trim())})),
@@ -72,14 +84,19 @@ try{
  const contractContext=await browser.newContext({viewport:{width:390,height:844},javaScriptEnabled:false});
  const contractPage=await contractContext.newPage();
  const authoritativeNotifications=new Map<string,{kind:string,id:string}>();
- async function contractVisit(origin:string,path:string){await contractContext.clearCookies();await contractContext.addCookies([{name:'kr_session',value:r.owner.cookie.split('=')[1]!,url:origin,httpOnly:true,sameSite:'Lax'}]);assert.equal((await contractPage.goto(origin+path))?.status(),200);}
- for(const origin of origins)for(const path of sharedPaths)await contractVisit(origin,path);
+ async function contractVisit(origin:string,path:string,actor=r.owner){
+  await contractContext.clearCookies();
+  await contractContext.addCookies([{name:'kr_session',value:actor.cookie.split('=')[1]!,url:origin,httpOnly:true,sameSite:'Lax'}]);
+  assert.equal((await contractPage.goto(origin+path,{waitUntil:'domcontentloaded'}))?.status(),200,path);
+ }
+ // The warm-up settles shared fixture data once. Each origin still renders
+ // every route for the paired DOM comparison below.
+ for(const path of sharedPaths)await contractVisit(origins[0]!,path);
  for(const path of sharedPaths){await contractVisit(origins[0]!,path);const before=await semantics(contractPage);await contractVisit(origins[1]!,path);assert.deepEqual(await semantics(contractPage),before,'Authoritative forms/data/navigation including unread counts: '+path);checks.push({screen:path,authoritativeContracts:'MATCH'});for(const form of before.forms)if(form.action==='/game/notifications/read'){const raw=form.fields.find(f=>f.name==='events')?.value;assert.equal(typeof raw,'string');for(const event of JSON.parse(raw!))authoritativeNotifications.set(event.kind+':'+event.id,event);}}
  for(const actor of [r.owner,r.rival]){
   let original:Awaited<ReturnType<typeof semantics>>|undefined;
   for(const [i,origin] of origins.entries()){
-   await contractContext.clearCookies();await contractContext.addCookies([{name:'kr_session',value:actor.cookie.split('=')[1]!,url:origin,httpOnly:true,sameSite:'Lax'}]);
-   assert.equal((await contractPage.goto(origin+'/game/battles/'+r.victory.battleId))?.status(),200);
+   await contractVisit(origin,'/game/battles/'+r.victory.battleId,actor);
    if(i===0)original=await semantics(contractPage);else assert.deepEqual(await semantics(contractPage),original,'Report forms, resources, navigation and artwork retain exact contracts');
   }
   checks.push({screen:actor.id===r.owner.id?'victory':'defeat',authoritativeContracts:'MATCH'});
@@ -103,6 +120,8 @@ try{
   await page.setViewportSize({width:width!,height:height!});let baseline:Awaited<ReturnType<typeof semantics>>|undefined;
   for(const [i,origin] of origins.entries()){
    await visit(origin,'/game/home');const contract=stableLiveContract(await semantics());if(i===0)baseline=contract;else{const {nav:beforeNav,...beforeStable}=baseline!;const {nav:afterNav,...afterStable}=contract;assert.deepEqual(afterStable,beforeStable,'Live Home values, links, forms and artwork are unchanged');assert.deepEqual(afterNav.map(n=>n[0]),beforeNav.map(n=>n[0]),'Live navigation destinations remain unchanged while normal read acknowledgments update counts');}
+   // Keep the same observation window for the paired CLS and resource evidence.
+   await page.waitForLoadState('networkidle');
    const mode=i?'after':'before';
    performanceChecks.push({width,mode,...await page.evaluate(()=>({cls:(window as any).__visualCls,shifts:(window as any).__visualShifts,domReadyMs:(performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming).domContentLoadedEventEnd,resources:performance.getEntriesByType('resource').map(r=>({path:new URL(r.name).pathname,bytes:(r as PerformanceResourceTiming).decodedBodySize,durationMs:r.duration}))}))});
    await page.screenshot({path:`${out}/screenshots/${width}-home-${mode}.jpg`,quality:94});await page.screenshot({path:`${out}/screenshots/${width}-home-${mode}-full.jpg`,quality:94,fullPage:true});
