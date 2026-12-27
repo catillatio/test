@@ -21,6 +21,7 @@ RUN mkdir -p /bundle/deployment/release/retention /bundle/deployment/privacy \
 
 FROM postgres:18-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends age ca-certificates libatomic1 \
+ && test -x /usr/bin/prlimit \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 WORKDIR /app

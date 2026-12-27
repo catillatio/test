@@ -8,7 +8,7 @@ import {checkPopulationEvidence} from './protocol.mjs';
 // ephemeral restore key. No S3 credentials or owner private key enter the job.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtemp,readFile,writeFile,rm,statfs} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,rm,statfs,unlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawn} from 'node:child_process';
@@ -20,6 +20,19 @@ import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJob
 import {fileDigest,putFile,getFile,putReport} from './transfer.mjs';
 import {captureCopyIdentity,registerVerifiedCopy} from './retention/observation.mjs';
 let gate='configuration';
+
+const scratchReserveBytes=128n*1024n*1024n;
+const identityLimitBytes=4096n;
+// age v1 STREAM adds a 16-byte tag per 64 KiB chunk. Budget an extra
+// chunk and a 64 KiB header allowance. RLIMIT_FSIZE enforces the result
+// even if a later age build needs a different amount of overhead.
+const ciphertextLimit=plainBytes=>plainBytes+((plainBytes+65535n)/65536n+1n)*16n+65536n;
+async function requireScratch(folder,...newFiles){
+ const {bavail,bsize}=await statfs(folder,{bigint:true});
+ assert.ok(bavail>=0n&&bsize>0n,'Invalid temporary filesystem capacity.');
+ const allocation=newFiles.reduce((sum,bytes)=>sum+(bytes+bsize-1n)/bsize*bsize,0n);
+ assert.ok(bavail*bsize>scratchReserveBytes+allocation,'Insufficient temporary verification space.');
+}
 
 function startWorkerBudget(request){
  // Keep separate allowances for cleanup, report publication and receipt.
@@ -120,7 +133,7 @@ function recoveryPhaseTiming(request,budget){
 const toolGates=new Set(['read-only-backup','backup-encryption','encrypted-export-round-trip','isolated-restore','copy-migrations-and-preservation']);
 const knownSignals=new Set(['SIGHUP','SIGINT','SIGQUIT','SIGILL','SIGTRAP','SIGABRT','SIGBUS','SIGFPE','SIGKILL','SIGSEGV','SIGPIPE','SIGTERM','SIGXCPU','SIGXFSZ','SIGSYS']);
 const upgradePhases=['population','snapshot-before','migrate','snapshot-after','preservation-compare','migrate-replay','snapshot-replay','replay-compare'];
-function execute(executable,args,{env=process.env,input,timeout=600000,progress=false,signal:budgetSignal}={}){
+function execute(executable,args,{env=process.env,input,timeout=600000,progress=false,maxFileBytes,signal:budgetSignal}={}){
  return new Promise((resolve,reject)=>{
   budgetSignal?.throwIfAborted();
   env={...env};delete env.KINGDOM_COPY_REGISTRATION_DATABASE_URL;
@@ -140,7 +153,11 @@ function execute(executable,args,{env=process.env,input,timeout=600000,progress=
     exit_code:Number.isInteger(code)&&code>=0&&code<=255?code:null,signal:knownSignals.has(signal)?signal:null});
    output='';reject(new Error('Private verification tool failed.'));
   };
-  try{child=spawn(executable,args,{env,detached:process.platform==='linux',stdio:['pipe','pipe','pipe']});}
+  try{
+   const options={env,detached:process.platform==='linux',stdio:['pipe','pipe','pipe']};
+   child=maxFileBytes===undefined?spawn(executable,args,options):
+    spawn('/usr/bin/prlimit',['--fsize='+maxFileBytes+':'+maxFileBytes,'--',executable,...args],options);
+  }
   catch{finish('SPAWN_FAILURE');return;}
   timer=setTimeout(onAbort,timeout);
   budgetSignal?.addEventListener('abort',onAbort,{once:true});
@@ -306,15 +323,18 @@ async function verifyRealm(request,source,restore,budget){
   gate='independent-verification-copy-absence';
   assert.equal((await lock.query('SELECT count(*)::int AS n FROM pg_database WHERE datname=$1',[request.copy])).rows[0].n,0,'A verification database already exists; never overwrite it.');
   gate='independent-verification-storage-capacity';
-  const available=await statfs(folder),sourceBytes=BigInt(sourceStatus.sourceBytes);
-  assert.ok(BigInt(available.bavail)*BigInt(available.bsize)>sourceBytes*5n+134217728n,'Insufficient temporary verification space.');
+  // Source size chooses a ceiling for this compressed dump, not an estimate
+  // of its size. The kernel refuses writes beyond the ceiling.
+  const dumpLimit=BigInt(sourceStatus.sourceBytes);
+  assert.ok(dumpLimit>100000n&&dumpLimit<=BigInt(Number.MAX_SAFE_INTEGER),'Invalid source size for temporary verification.');
+  await requireScratch(folder,dumpLimit,ciphertextLimit(dumpLimit),identityLimitBytes);
   const dump=join(folder,'realm.dump'),encrypted=join(folder,'realm.dump.age'),downloaded=join(folder,'downloaded.dump.age'),restored=join(folder,'restored.dump'),identity=join(folder,'restore.agekey');
   gate='read-only-backup';
   await timePhase(gate,()=>{
    const timeout=Math.min(backupDumpWindowMs,budget.remainingMs());
    assert.ok(timeout>0,'No dump time remains before the verified export reserve.');
    return tool('pg_dump',['--format=custom','--compress=zstd:level=3','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+dump],{
-    env:pgEnvironment(source,true),timeout
+    env:pgEnvironment(source,true),timeout,maxFileBytes:dumpLimit
    });
   });
   const issuedAt=Date.parse(request.createdAt);
@@ -322,29 +342,45 @@ async function verifyRealm(request,source,restore,budget){
   const plain=await timePhase('plaintext-archive-validation',async()=>{
    await tool('pg_restore',['--list',dump]);
    const archive=await fileDigest(dump,{signal});
-   assert.ok(archive.bytes>100000);
+   assert.ok(Number.isSafeInteger(archive.bytes)&&archive.bytes>100000&&BigInt(archive.bytes)<=dumpLimit);
    return archive;
   });
+  const plainBytes=BigInt(plain.bytes),cipherLimit=ciphertextLimit(plainBytes);
   gate='backup-encryption';
   await timePhase(gate,async()=>{
-   await tool('age-keygen',['-o',identity]);
+   await requireScratch(folder,cipherLimit,identityLimitBytes);
+   await tool('age-keygen',['-o',identity],{maxFileBytes:identityLimitBytes});
    const ephemeral=(await tool('age-keygen',['-y',identity])).trim();
-   await tool('age',['--encrypt','--recipient',request.backupRecipient,'--recipient',ephemeral,'--output',encrypted,dump]);
+   await tool('age',['--encrypt','--recipient',request.backupRecipient,'--recipient',ephemeral,'--output',encrypted,dump],{maxFileBytes:cipherLimit});
+   // The original archive's size and digest are held independently for readback.
+   await unlink(dump);
   });
   gate='encrypted-export';
-  const cipher=await timePhase('ciphertext-digest',()=>fileDigest(encrypted,{signal}));
+  const cipher=await timePhase('ciphertext-digest',async()=>{
+   const archive=await fileDigest(encrypted,{signal});
+   assert.ok(Number.isSafeInteger(archive.bytes)&&archive.bytes>100000&&BigInt(archive.bytes)<=cipherLimit);
+   return archive;
+  });
   await timePhase(gate,()=>putFile(request.urls.backupPut,encrypted,{signal}));
   // Exercise the provider's actual precondition enforcement. Re-sending the
   // identical ciphertext cannot damage recovery if a provider ignores it,
   // but any response other than Precondition Failed stops this release.
   gate='conditional-write-enforcement';
-  await timePhase(gate,()=>putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal}));
+  await timePhase(gate,async()=>{
+   await putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal});
+   await unlink(encrypted);
+  });
   gate='encrypted-export-round-trip';
-  await timePhase('encrypted-download',()=>getFile(request.urls.backupGet,downloaded,cipher,{signal}));
+  await timePhase('encrypted-download',async()=>{
+   await requireScratch(folder,BigInt(cipher.bytes),plainBytes);
+   await getFile(request.urls.backupGet,downloaded,cipher,{signal});
+  });
   await timePhase('encrypted-readback-verification',async()=>{
-   await tool('age',['--decrypt','--identity',identity,'--output',restored,downloaded]);
+   await requireScratch(folder,plainBytes);
+   await tool('age',['--decrypt','--identity',identity,'--output',restored,downloaded],{maxFileBytes:plainBytes});
    assert.deepEqual(await fileDigest(restored,{signal}),plain,'The exported encrypted recovery object cannot restore the original archive.');
    await tool('pg_restore',['--list',restored]);
+   await unlink(downloaded);
   });
   gate='isolated-restore';
   const restoreStart=Date.now();
@@ -357,6 +393,7 @@ async function verifyRealm(request,source,restore,budget){
   ));
   budget.phase(releaseBudget.restoreMs+borrowedMs,{start:restoreStart,reserveMs:releaseBudget.checkerMs+releaseBudget.reconciliationMs});
   await timePhase(gate,async()=>{
+   await requireScratch(folder);
    await tool('createdb',['--maintenance-db='+restore.name,'--',request.copy],{env:pgEnvironment(restore)});
    budget.check();
    const restoreCopyUrl=new URL(restore.url);restoreCopyUrl.pathname='/'+request.copy;
