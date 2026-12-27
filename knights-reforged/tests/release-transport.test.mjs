@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,createHash} from 'node:crypto';
+import {once} from 'node:events';
 import {readFileSync} from 'node:fs';
-import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,stat,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
@@ -94,6 +95,70 @@ test('official S3 signing binds conditional uploads, exact object keys and one-h
 test('all transfer helpers reject plaintext transport before opening any file or network request',async()=>{
  await assert.rejects(putFile('http://example.invalid','missing'));await assert.rejects(putReport('http://example.invalid',{}));await assert.rejects(getFile('http://example.invalid','missing',{}));await assert.rejects(getReport('http://example.invalid'));
 });
+test('initial and early conditional PUT close the original archive descriptor before returning',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'kingdom-upload-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const path=join(root,'ciphertext'),payload=Buffer.alloc(256*1024,37);
+ await writeFile(path,payload);
+ const bodies=[];
+ t.mock.method(globalThis,'fetch',async(url,options)=>{
+  assert.equal(options.method,'PUT');assert.equal(options.redirect,'error');
+  assert.equal(options.headers['if-none-match'],'*');
+  assert.equal(Number(options.headers['content-length']),payload.byteLength);
+  const body=options.body;bodies.push(body);
+  if(bodies.length===1){
+   const chunks=[];
+   for await(const chunk of body)chunks.push(chunk);
+   assert.deepEqual(Buffer.concat(chunks),payload);
+   return new Response(null,{status:200});
+  }
+  await once(body,'open');
+  assert.equal(body.closed,false);
+  assert.equal(body.bytesRead,0);
+  return new Response(null,{status:412});
+ });
+ await putFile('https://storage.example/ciphertext',path);
+ assert.equal(bodies[0].closed,true);
+ await putFile('https://storage.example/ciphertext',path,{verifyExisting:true});
+ assert.equal(bodies[1].closed,true);
+ assert.equal(bodies[1].fd,null);
+});
+
+test('conditional PUT failures and cancellation still close the descriptor',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'kingdom-upload-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const path=join(root,'ciphertext');await writeFile(path,'synthetic ciphertext');
+ let body;
+ const fetch=t.mock.method(globalThis,'fetch',async(url,options)=>{
+  body=options.body;await once(body,'open');
+  return new Response(null,{status:200});
+ });
+ await assert.rejects(putFile('https://storage.example/ciphertext',path,{verifyExisting:true}),/did not enforce conditional writes/);
+ assert.equal(body.closed,true);
+ const abort=new AbortController();
+ fetch.mock.mockImplementation(async(url,options)=>{
+  body=options.body;await once(body,'open');abort.abort();
+  throw abort.signal.reason;
+ });
+ await assert.rejects(putFile('https://storage.example/ciphertext',path,{verifyExisting:true,signal:abort.signal}),{name:'AbortError'});
+ assert.equal(body.closed,true);
+ assert.equal(body.fd,null);
+});
+
+test('a readback exceeding the verified ciphertext size is never written past that limit',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'kingdom-download-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const path=join(root,'readback'),payload=Buffer.alloc(1024,37);
+ t.mock.method(globalThis,'fetch',async()=>new Response(new ReadableStream({start(controller){
+  controller.enqueue(payload);
+  controller.enqueue(new Uint8Array([1]));
+  controller.close();
+ }}),{status:200}));
+ await assert.rejects(getFile('https://storage.example/ciphertext',path,{bytes:payload.length,sha256:createHash('sha256').update(payload).digest('hex')}),/exceeds its verified length/);
+ const file=await stat(path).catch(error=>{if(error.code!=='ENOENT')throw error;});
+ assert.ok(!file||file.size<=payload.length);
+});
+
 test('a successful job report requires the real exported-object round trip, exact deployment and full data preservation',async()=>{
  checkJobReport(report(),request());
  for(const changed of [{passed:false},{sha:'f'.repeat(40)},{bots:449},{accounts:0},{workerDeploymentId:'fake'},{restoreClusterDigest:'1'.repeat(64)},

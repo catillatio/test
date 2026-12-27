@@ -98,7 +98,7 @@ const copy={async query(sql){
  if(sql==='ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC'){record('restore-privilege-defaults');if(mode==='privilege_defaults_failure')return fail();return {rows:[]};}
  return block();
 },async end(){record('copy-close');}};
-let currentTool,expectedToolTimer,phaseWatchdogMs;
+let currentTool,expectedToolTimer,phaseWatchdogMs,storageChecks=0;
 const phases=['population','snapshot-before','migrate','snapshot-after','preservation-compare','migrate-replay','snapshot-replay','replay-compare'];
 const progressLines=phases.flatMap((phase,i)=>['start','complete'].map((event,j)=>'UPGRADE_PROGRESS: '+JSON.stringify({phase,event,elapsed_ms:i*2+j})+'\n'));
 const fixture={
@@ -138,24 +138,57 @@ const fixture={
  async assertGraveyardFence(db,options){record('world-population-fence');assert.equal(db,copy);assert.deepEqual(options,{publicKey:process.env.KINGDOM_GRAVEYARD_VERIFY_KEY});if(mode==='world_copy_failure')return fail();},
  readFile:block,writeFile:block,
  async mkdtemp(){record('temporary-directory');if(mode==='directory_failure')return fail();return temporary;},
- async statfs(path){
-  record('storage-check');assert.equal(path,temporary);if(mode==='space_query_failure')return fail();
-  const required=Number(status.sourceBytes)*5+134217728;
-  return {bavail:mode==='insufficient_space'?required-1:mode==='exact_space_limit'?required:mode==='one_byte_above_limit'?required+1:1000000000,bsize:1};
+ async statfs(path,options){
+  assert.equal(path,temporary);assert.deepEqual(options,{bigint:true});
+  const stage=storageChecks++;
+  const check=['storage-check','encryption-space-check','download-space-check','decryption-space-check','restore-space-check'][stage];
+  if(!check)return block();
+  record(check);
+  if(mode==='space_query_failure')return fail();
+  if(mode==='invalid_block_size')return {bavail:1000000000n,bsize:0n};
+  // Source cap 2,000,000, age cap 2,066,048, key cap 4,096.
+  const planned=[4070144n,269712n,400500n,200000n,0n][stage];
+  const reserve=134217728n;
+  const lateFailure=['','encryption_space_lost','download_space_lost','decryption_space_lost','restore_space_lost'][stage];
+  if(mode===lateFailure)return {bavail:reserve+planned,bsize:1n};
+  if(stage===0){
+   if(['below_rounded_limit','exact_rounded_limit','above_rounded_limit'].includes(mode)){
+    // 2,002,944 + 2,068,480 + 4,096, before reserve.
+    const limit=33763n;
+    const avail=mode==='below_rounded_limit'?limit-1n:mode==='exact_rounded_limit'?limit:limit+1n;
+    return {bavail:avail,bsize:4096n};
+   }
+   if(mode==='insufficient_space')return {bavail:reserve+planned-1n,bsize:1n};
+   if(mode==='exact_space_limit')return {bavail:reserve+planned,bsize:1n};
+  }
+  return {bavail:mode==='one_byte_above_limit'?reserve+planned+1n:1000000000n,bsize:1n};
  },
  async rm(path,options){
   record('temporary-cleanup');assert.equal(path,temporary);assert.deepEqual(options,{recursive:true,force:true});
   if(mode==='cleanup_failure')return fail();
   if(mode==='cleanup_stalls')return new Promise(()=>{});
  },
+ async unlink(path){
+  const event={
+   [temporary+'/realm.dump']:'remove-plaintext',
+   [temporary+'/realm.dump.age']:'remove-ciphertext',
+   [temporary+'/downloaded.dump.age']:'remove-downloaded-ciphertext'
+  }[path];
+  if(!event)return block();
+  record(event);
+  if(mode===event)return fail();
+ },
  async fileDigest(path){
   if(path===temporary+'/realm.dump.age'){
    record('cipher-digest');
    if(preparationTiming)clock+=preparationTiming.beforeUploadMs;
-   return cipher;
+   return mode==='oversized_ciphertext'?{...cipher,bytes:265617}:cipher;
   }
-  if(path===temporary+'/realm.dump'){record('plain-digest');return plain;}
-  if(path===temporary+'/restored.dump'){record('restored-digest');return plain;}
+  if(path===temporary+'/realm.dump'){record('plain-digest');return mode==='oversized_dump'?{...plain,bytes:2000001}:plain;}
+  if(path===temporary+'/restored.dump'){
+   record('restored-digest');
+   return mode==='readback_digest_mismatch'?{...plain,sha256:'f'.repeat(64)}:plain;
+  }
   return block();
  },
  async putFile(url,path,options){
@@ -190,10 +223,22 @@ const fixture={
   if(mode==='lingering_handle')realSetTimeout(()=>{},10000);
  },
  spawn(executable,args,options){
+  let cap;
+  if(executable==='/usr/bin/prlimit'){
+   assert.equal(args[1],'--');
+   [,,executable]=args;
+   cap=args[0];
+   args=args.slice(3);
+   if(mode==='file_limiter_missing'){record('file-limiter-unavailable');throw new Error('ENOENT');}
+  }
   const upgrade=executable===process.execPath&&args[0]==='deployment/check-upgrade.mjs';
   const restoring=executable==='pg_restore'&&args[0]!=='--list';
   currentTool=upgrade?'copy-migration-check':restoring?'restore-copy':executable==='pg_dump'?'backup':'other';
   let output='',failed=false;
+  const expectedCap=executable==='pg_dump'?2000000:
+   executable==='age-keygen'&&args[0]==='-o'?4096:
+   executable==='age'?args[0]==='--encrypt'?265616:200000:undefined;
+  assert.equal(cap,expectedCap===undefined?undefined:'--fsize='+expectedCap+':'+expectedCap);
   if(executable==='pg_dump'){
    record('backup');failed=mode==='backup_failure';assert.equal(options.env.PGOPTIONS,'-c default_transaction_read_only=on -c statement_timeout=600000');
    assert.equal(options.env.PGHOST,request.sourceHost);assert.equal(options.env.PGDATABASE,request.sourceDatabase);
@@ -233,6 +278,9 @@ const fixture={
   };
   queueMicrotask(()=>{
    if(upgrade&&mode==='migration_timeout'||restoring&&stalledRestore||currentTool==='backup'&&mode==='backup_stalls')return;
+   if((mode==='dump_hits_limit'&&currentTool==='backup')||(mode==='decrypt_hits_limit'&&executable==='age'&&args[0]==='--decrypt')){
+    task.stdout.end();task.stderr.end(secret);task.emit('close',null,'SIGXFSZ');return;
+   }
    if(upgrade&&mode==='migration_spawn_event_error'){task.emit('error',new Error(secret));task.stderr.end(secret);task.emit('close',-2,null);return;}
    if(upgrade&&['migration_signal','migration_unknown_signal'].includes(mode)){
     task.stdout.end(output);task.stderr.end(secret);task.emit('close',null,mode==='migration_signal'?'SIGKILL':secret);return;
@@ -285,7 +333,7 @@ globalThis.releaseWorkerFixture=fixture;
 const mocks={
  'node:timers':'export const setTimeout=(...args)=>globalThis.releaseWorkerFixture.setTimeout(...args); export const clearTimeout=(...args)=>globalThis.releaseWorkerFixture.clearTimeout(...args);',
  'node:child_process':'export const spawn=(...args)=>globalThis.releaseWorkerFixture.spawn(...args);',
- 'node:fs/promises':['mkdtemp','readFile','writeFile','rm','statfs'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n'),
+ 'node:fs/promises':['mkdtemp','readFile','writeFile','rm','statfs','unlink'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n'),
  '../../dist/privacy/erasure.js':'export const assertErasureFence=(...args)=>globalThis.releaseWorkerFixture.assertErasureFence(...args);',
  '../../dist/privacy/graveyard.js':'export const assertGraveyardFence=(...args)=>globalThis.releaseWorkerFixture.assertGraveyardFence(...args);',
  '../../dist/db.js':'export const createDatabase=(...args)=>globalThis.releaseWorkerFixture.createDatabase(...args);',

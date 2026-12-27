@@ -60,19 +60,62 @@ for(const [mode,substage,last,tail]of[
  ['existing_copy','copy-absence','copy-check',cleanup],
  ['space_query_failure','storage-capacity','storage-check',cleanup],
  ['insufficient_space','storage-capacity','storage-check',cleanup],
- ['exact_space_limit','storage-capacity','storage-check',cleanup]
+ ['exact_space_limit','storage-capacity','storage-check',cleanup],
+ ['below_rounded_limit','storage-capacity','storage-check',cleanup],
+ ['exact_rounded_limit','storage-capacity','storage-check',cleanup],
+ ['invalid_block_size','storage-capacity','storage-check',cleanup]
 ])test('worker fails closed with a fixed substage and unchanged cleanup: '+mode,()=>{
  const result=run(mode);assert.equal(result.status,1);assert.equal(result.stdout,'');
  assert.equal(result.stderr,'Private release verification failed at independent-verification-'+substage+suffix);
  assert.deepEqual(result.trace,[...source,...prerequisites.slice(0,prerequisites.indexOf(last)+1),...tail]);
 });
 
-const verifiedTrace=[...source,...prerequisites,'backup','archive-list','plain-digest','ephemeral-key','ephemeral-recipient','encrypt','cipher-digest',
- 'encrypted-upload','conditional-upload','encrypted-download','decrypt','restored-digest','archive-list','create-copy','copy-pool','restore-privilege-inspect','restore-privilege-defaults','restore-privilege-verify','copy-close','restore-copy','copy-migration-check','copy-pool','world-population-fence','copy-close'];
+const verifiedTrace=[...source,...prerequisites,'backup','archive-list','plain-digest','encryption-space-check','ephemeral-key','ephemeral-recipient','encrypt','remove-plaintext','cipher-digest',
+ 'encrypted-upload','conditional-upload','remove-ciphertext','download-space-check','encrypted-download','decryption-space-check','decrypt','restored-digest','archive-list','remove-downloaded-ciphertext',
+ 'restore-space-check','create-copy','copy-pool','restore-privilege-inspect','restore-privilege-defaults','restore-privilege-verify','copy-close','restore-copy','copy-migration-check','copy-pool','world-population-fence','copy-close'];
 const successTrace=[...verifiedTrace,...cleanup,'report-upload'];
-for(const mode of ['success','one_byte_above_limit','phase_log_failure'])test('successful preparation retains the complete backup and restoration gates: '+mode,()=>{
+for(const mode of ['success','one_byte_above_limit','above_rounded_limit','phase_log_failure'])test('successful preparation retains the complete backup and restoration gates: '+mode,()=>{
  const result=run(mode);assert.equal(result.status,0);assert.equal(result.stderr,'');
  assert.equal(result.stdout,'Private release verification completed. No source database was changed.\n');assert.deepEqual(result.trace,successTrace);
+});
+
+for(const [mode,last,phase] of [
+ ['remove-plaintext','remove-plaintext','backup-encryption'],
+ ['remove-ciphertext','remove-ciphertext','conditional-write-enforcement'],
+ ['remove-downloaded-ciphertext','remove-downloaded-ciphertext','encrypted-export-round-trip'],
+ ['readback_digest_mismatch','restored-digest','encrypted-export-round-trip']
+])test('release stops before restore when disposable archive handling fails: '+mode,()=>{
+ const result=run(mode);assert.equal(result.status,1);
+ assert.equal(result.stderr,'Private release verification failed at '+phase+suffix);
+ assert.deepEqual(result.trace,[...verifiedTrace.slice(0,verifiedTrace.indexOf(last)+1),...cleanup]);
+ if(last==='remove-downloaded-ciphertext'||last==='restored-digest'){
+  assert.equal(result.timings.at(-3).phase,'encrypted-readback-verification');
+  assert.equal(result.timings.at(-3).event,'failure');
+ }
+});
+
+for(const [mode,last,failedGate] of [
+ ['encryption_space_lost','encryption-space-check','backup-encryption'],
+ ['download_space_lost','download-space-check','encrypted-export-round-trip'],
+ ['decryption_space_lost','decryption-space-check','encrypted-export-round-trip'],
+ ['restore_space_lost','restore-space-check','isolated-restore'],
+ ['oversized_dump','plain-digest','read-only-backup'],
+ ['oversized_ciphertext','cipher-digest','encrypted-export'],
+ ['dump_hits_limit','backup','read-only-backup'],
+ ['decrypt_hits_limit','decrypt','encrypted-export-round-trip']
+])test('lost reserve or an oversized archive cannot authorize recovery: '+mode,()=>{
+ const result=run(mode);
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'Private release verification failed at '+failedGate+suffix);
+ assert.deepEqual(result.trace,[...verifiedTrace.slice(0,verifiedTrace.indexOf(last)+1),...cleanup]);
+ if(mode.endsWith('_hits_limit'))assert.equal(result.diagnostics.at(-1).signal,'SIGXFSZ');
+});
+
+test('a missing kernel file limiter cannot fall back to an unlimited dump',()=>{
+ const result=run('file_limiter_missing');
+ assert.equal(result.status,1);
+ assert.equal(result.diagnostics.at(-1).category,'SPAWN_FAILURE');
+ assert.deepEqual(result.trace,[...source,...prerequisites,'file-limiter-unavailable',...cleanup]);
 });
 
 test('the measured late-start export can finish verified readback within the enlarged preparation window',()=>{
@@ -402,6 +445,21 @@ test('per-table progress forwards only bounded aggregate records in the active s
 test('table timings cannot certify a failed checker or create a recovery registration',()=>{
  const result=run('migration_table_progress_failure',{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});assert.equal(result.status,1);assert.equal(result.stdout,'');assert.equal(result.tables.length,1);
  assert.equal(result.diagnostics.at(-1).category,'EXIT_NONZERO');assert.ok(!result.trace.some(event=>event.startsWith('registration-')||event==='report-upload'));assert.deepEqual(result.trace.slice(-cleanup.length),cleanup);
+});
+
+test('the real Linux file limiter allows exact output and blocks a byte beyond it',{timeout:5000,skip:process.platform!=='linux'},async()=>{
+ const text=readFileSync(worker,'utf8'),runtime=text.slice(text.indexOf('const toolGates='),text.indexOf('\nfunction pgEnvironment'));
+ const messages=[];
+ const execute=new Function('spawn','setTimeout','clearTimeout','process','console',"let gate='read-only-backup';\n"+runtime+'\nreturn execute;')(
+  spawn,setTimeout,clearTimeout,process,{error:line=>messages.push(line)});
+ const output=join(folder,'capped-archive'),writer="require('node:fs').writeFileSync(process.argv[1],Buffer.alloc(Number(process.argv[2])))";
+ const run=size=>execute(process.execPath,['-e',writer,output,String(size)],{timeout:2000,maxFileBytes:4096n});
+ await run(4096);
+ assert.equal(readFileSync(output).byteLength,4096);
+ await assert.rejects(run(4097),/Private verification tool failed/);
+ assert.equal(readFileSync(output).byteLength,4096);
+ const failure=JSON.parse(messages.at(-1).slice('PRIVATE_VERIFICATION_TOOL: '.length));
+ assert.ok(['EXIT_NONZERO','SIGNAL'].includes(failure.category));
 });
 
 test('real timeout removes a stubborn descendant after the restore leader exits',{timeout:8000,skip:process.platform!=='linux'},async()=>{

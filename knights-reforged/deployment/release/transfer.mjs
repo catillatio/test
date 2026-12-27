@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createReadStream,createWriteStream} from 'node:fs';
-import {pipeline} from 'node:stream/promises';
+import {finished,pipeline} from 'node:stream/promises';
 import {Readable,Transform} from 'node:stream';
 import {stat} from 'node:fs/promises';
 import timers from 'node:timers/promises';
@@ -25,11 +25,27 @@ export async function putFile(url,path,{verifyExisting=false,signal}={}){
  const size=(await stat(path)).size;
  const active=operationSignal(600000,signal);
  active.throwIfAborted();
- const response=await fetch(url,{method:'PUT',redirect:'error',headers:{'if-none-match':'*','content-type':'application/octet-stream','content-length':String(size)},body:createReadStream(path,{signal:active}),duplex:'half',signal:active});
- const status=response.status;await response.body?.cancel();
+ const body=createReadStream(path,{signal:active});
+ const closed=new Promise(resolve=>body.once('close',resolve));
+ const sent=finished(body,{cleanup:true,signal:active});
+ // An early response can end the request before reading the whole file.
+ sent.catch(()=>{});
+ try{
+  const response=await fetch(url,{method:'PUT',redirect:'error',headers:{'if-none-match':'*','content-type':'application/octet-stream','content-length':String(size)},body,duplex:'half',signal:active});
+  const status=response.status;await response.body?.cancel();
+  active.throwIfAborted();
+  if(verifyExisting)assert.equal(status,412,'Recovery storage did not enforce conditional writes; promotion stopped.');
+  else{
+   assert.ok(status>=200&&status<300,'Private recovery upload failed; promotion stopped.');
+   await sent;
+   assert.equal(body.bytesRead,size,'Private recovery upload did not consume the expected bytes.');
+  }
+ }finally{
+  body.destroy();
+  await closed;
+ }
  active.throwIfAborted();
- if(verifyExisting)assert.equal(status,412,'Recovery storage did not enforce conditional writes; promotion stopped.');
- else assert.ok(status>=200&&status<300,'Private recovery upload failed; promotion stopped.');
+ if(body.errored)throw body.errored;
 }
 export async function putReport(url,report,{signal}={}){
  httpsOnly(url);

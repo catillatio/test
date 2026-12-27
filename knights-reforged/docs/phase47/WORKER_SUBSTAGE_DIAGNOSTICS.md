@@ -14,7 +14,7 @@ The existing terminal failure message now names one of these fixed substages:
 | `independent-verification-cluster-identity` | Read `pg_control_system()` and require a cluster identifier different from the source. |
 | `independent-verification-advisory-lock` | Acquire the existing verification advisory lock. |
 | `independent-verification-copy-absence` | Require that the uniquely named restored-copy database does not already exist. |
-| `independent-verification-storage-capacity` | Read temporary filesystem capacity and require more than five times the source database size plus 128 MiB. |
+| `independent-verification-storage-capacity` | Require space for the bounded plaintext archive, the bounded age ciphertext, and the ephemeral identity after rounding each to filesystem blocks. Preserve more than 128 MiB of usable reserve. |
 
 The message includes no URL, credential, SQL result, identifier value, exception
 message, stack, or provider response. The labels describe the operation that was
@@ -22,8 +22,15 @@ active; they do not diagnose a particular password, permission, network, or
 storage problem. Existing cleanup is unchanged, including failure propagation
 from cleanup. Earlier and later gates retain their original labels.
 
-All original assertions and their ordering remain. Backup export cannot begin
-until all six prerequisites pass. Source status and export remain read-only;
+Backup export cannot begin until all six prerequisites pass. The source size
+sets a hard file limit on the compressed dump. The worker uses kernel file
+limits for the dump, encryption, identity and readback decryption. The verified
+download enforces the expected ciphertext size. It checks usable capacity again
+before encryption, download, decryption and restore. Each write is sized against
+the live free space at its phase. The initial calculation assumes only one
+plaintext and one ciphertext file coexist. The worker closes both upload
+streams and unlinks obsolete files before creating their replacements. Any
+failed limit, space check or cleanup prevents success. Source status and export remain read-only;
 administrative restore operations remain confined to the independent cluster.
 The controller, protocol, encryption, report upload, recovery retention,
 owner approval, signed promotion, and workflows are unchanged.
