@@ -1,5 +1,15 @@
 # Kingdoms Restored — current authority index
 
+### Local protected recovery qualification — 2026-12-27 UTC
+
+The local candidate is based on protected source `110ef92d888d1e56690472b5e6c7467cf5e4b0b6`.
+The local PostgreSQL 18 qualification uses the [disposable recovery benchmark](../../scripts/benchmark-upgrade-budget.mjs).
+The [release protocol](../../deployment/release/protocol.mjs) defines the shared
+worker and controller deadlines. The [registrar correction](../../deployment/release/retention/upgrade-observation-deadline.sql)
+requires a separate owner review of the installed independent recovery cluster.
+The December 27 complete handoff records the benchmark and pending production
+capacity, cost and backup-key gates. Storage cleanup is paused.
+
 ### Pending reviewed security integration — 2026-11-17 UTC
 
 The [two confirmed Medium fixes](../security/2026-11-16-practical-review.md)

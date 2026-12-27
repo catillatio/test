@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {S3Client,PutObjectCommand,GetObjectCommand} from '@aws-sdk/client-s3';
 import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
-import {httpsOrigin,releaseBudget} from './protocol.mjs';
+import {grantLifetimeSeconds,httpsOrigin} from './protocol.mjs';
 export function recoveryStore(env=process.env){
  const endpoint=httpsOrigin(env.KINGDOM_BACKUP_ENDPOINT);
  assert.match(env.KINGDOM_BACKUP_BUCKET??'',/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/);
@@ -15,11 +15,14 @@ export function recoveryStore(env=process.env){
   credentials:{accessKeyId:env.KINGDOM_BACKUP_ACCESS_KEY_ID,secretAccessKey:env.KINGDOM_BACKUP_SECRET_ACCESS_KEY},
   requestChecksumCalculation:'WHEN_REQUIRED',responseChecksumValidation:'WHEN_REQUIRED',maxAttempts:2});
  return {
-  async grant(key,method){
+  async grant(key,method,scope){
    assert.match(key,/^kingdom-releases\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/(?:realm\.dump\.age|prepare\.json|verify\.json)$/);
    assert.ok(['PUT','GET'].includes(method));
+   const file=key.slice(key.lastIndexOf('/')+1);
+   assert.ok(scope==='prepare'&&(file==='prepare.json'||file==='realm.dump.age')||
+    scope==='verify'&&file==='verify.json'||scope==='export'&&method==='GET'&&file==='realm.dump.age');
    const command=method==='PUT'?new PutObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key,IfNoneMatch:'*'}):new GetObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key});
-   return getSignedUrl(client,command,{expiresIn:releaseBudget.grantSeconds,unhoistableHeaders:new Set(['if-none-match']),signableHeaders:new Set(['if-none-match'])});
+   return getSignedUrl(client,command,{expiresIn:grantLifetimeSeconds(scope),unhoistableHeaders:new Set(['if-none-match']),signableHeaders:new Set(['if-none-match'])});
   },
   close(){client.destroy();}
  };

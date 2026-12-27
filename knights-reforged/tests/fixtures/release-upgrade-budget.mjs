@@ -21,7 +21,8 @@ globalThis.upgradeBudgetFixture={createDatabase(value){
  const pool=new pg.Pool({connectionString:local.href,max:2,connectionTimeoutMillis:5000,application_name:'kr-local-recovery-budget'});
  return {query:(...args)=>pool.query(...args),async connect(){
   const raw=await pool.connect();
-  await raw.query("LOAD 'auto_explain'; SET auto_explain.log_min_duration=0; SET auto_explain.log_analyze=on; SET auto_explain.log_buffers=on; SET auto_explain.log_wal=on; SET auto_explain.log_timing=on; SET auto_explain.log_format=json");
+  if(process.env.SNAPSHOT_EXPLAIN==='1')await raw.query("LOAD 'auto_explain'; SET auto_explain.log_min_duration=0; SET auto_explain.log_analyze=on; SET auto_explain.log_buffers=on; SET auto_explain.log_wal=on; SET auto_explain.log_timing=on; SET auto_explain.log_format=json");
+  if(process.env.SNAPSHOT_TRACE_HASHES!=='1')return raw;
   let active,started,queries=0,digest,rows=0,maxBatch=0;
   async function finish(){if(active){trace({operation:'table',pass,table:active,durationMs:performance.now()-started,queries,rowCount:rows,maxBatch,sha256:digest.digest('hex')});active=undefined;}}
   return {connectionParameters:raw.connectionParameters,

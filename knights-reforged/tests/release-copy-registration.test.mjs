@@ -5,6 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {hash} from '../deployment/release/retention/protocol.mjs';
 import {randomUUID} from 'node:crypto';
+import {requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {fixture,scope} from './fixtures/release-retention.mjs';
 import {observationPayload,registrationConfig,captureCopyIdentity,registrationFields,registrarPreflightConfig,inspectRegistrar} from '../deployment/release/retention/observation.mjs';
 const copy=fixture(70,{now:Date.now()}),manifest=copy.catalog.evidence;
@@ -17,6 +18,14 @@ test('observation payload keeps exact public verification identity and excludes 
  const payload=observationPayload(extra);assert.deepEqual(payload,observationPayload(manifest));assert.deepEqual(Object.keys(payload).sort(),registrationFields.slice().sort());
  const text=JSON.stringify(payload);assert.doesNotMatch(text,/synthetic-secret|signed-url|password|urls|recipient/);
  assert.equal(payload.oid,copy.database.oid);assert.equal(payload.workerDeploymentId,manifest.report.workerDeploymentId);assert.equal(payload.passed,true);
+});
+test('registration admits historical and exactly bounded extended requests, rejecting any excess',()=>{
+ const old=observationPayload(manifest);
+ const extended=structuredClone(manifest);
+ extended.request.expiresAt=new Date(Date.parse(extended.request.createdAt)+requestLifetimeMs('prepare')).toISOString();
+ assert.notEqual(observationPayload(extended).expiresAt,old.expiresAt);
+ extended.request.expiresAt=new Date(Date.parse(extended.request.expiresAt)+1).toISOString();
+ assert.throws(()=>observationPayload(extended));
 });
 test('registration refuses missing or mismatched identity and failed/incomplete verification',()=>{
  for(const mutate of [m=>{delete m.report.verifiedCopyIdentity;},m=>m.report.verifiedCopyIdentity.oid='0',m=>m.report.verifiedCopyIdentity.clusterDigest='f'.repeat(64),m=>m.report.passed=false,m=>m.report.backup.exportRoundTripVerified=false,m=>m.report.restoredCopy.migrationReplay='changed',m=>m.report.restoredCopy.bots=449,m=>m.request.copy='kc_'+'0'.repeat(32)+'_restore_test',m=>m.backupKey+='?secret',m=>m.request.origin+='?secret',m=>m.report.verifiedCopyIdentity.owner='user:password',m=>m.request.createdAt='invalid']){

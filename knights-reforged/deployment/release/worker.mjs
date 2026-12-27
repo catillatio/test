@@ -16,7 +16,7 @@ import {setTimeout,clearTimeout} from 'node:timers';
 import {createDatabase} from '../../dist/db.js';
 import {validateDeploymentEnvironment} from '../environment.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJobReport,releaseBudget,reportDeadline} from './protocol.mjs';
+import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJobReport,releaseBudget,reportDeadline,restoreWindowMs} from './protocol.mjs';
 import {fileDigest,putFile,getFile,putReport} from './transfer.mjs';
 import {captureCopyIdentity,registerVerifiedCopy} from './retention/observation.mjs';
 let gate='configuration';
@@ -384,14 +384,10 @@ async function verifyRealm(request,source,restore,budget){
   });
   gate='isolated-restore';
   const restoreStart=Date.now();
-  const checkerReserveMs=releaseBudget.checkerMaxMs+releaseBudget.reconciliationMs;
   // Lend spare preparation time only after reserving the full checker window.
-  // With no spare time, retain the nominal restore and checker allocations.
-  const borrowedMs=Math.max(0,Math.min(
-   issuedAt+releaseBudget.preparationMs-restoreStart,
-   budget.workEndsAt-restoreStart-releaseBudget.restoreMs-checkerReserveMs
-  ));
-  budget.phase(releaseBudget.restoreMs+borrowedMs,{start:restoreStart,reserveMs:releaseBudget.checkerMs+releaseBudget.reconciliationMs});
+  // Short requests are still clamped to the shared deadline.
+  const restoreWindow=restoreWindowMs(issuedAt,restoreStart,budget.workEndsAt);
+  budget.phase(restoreWindow,{start:restoreStart,reserveMs:releaseBudget.checkerMaxMs+releaseBudget.reconciliationMs});
   await timePhase(gate,async()=>{
    await requireScratch(folder);
    await tool('createdb',['--maintenance-db='+restore.name,'--',request.copy],{env:pgEnvironment(restore)});
@@ -404,6 +400,10 @@ async function verifyRealm(request,source,restore,budget){
    assert.ok(timeout>0,'No time remains for the atomic restore.');
    await tool('pg_restore',['--single-transaction','--exit-on-error','--no-owner','--no-acl','--dbname='+request.copy,restored],{env:pgEnvironment(restore),timeout});
    unfinishedCopy=undefined;
+   budget.check();
+   // The atomic restore has closed the reader. Release verified plaintext
+   // before the preservation scans while the independently verified object stays retained.
+   await unlink(restored);
   });
   gate='copy-migrations-and-preservation';
   const checkerTimeout=budget.phase(releaseBudget.checkerMaxMs,{reserveMs:releaseBudget.reconciliationMs});

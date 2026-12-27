@@ -17,13 +17,14 @@ const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backen
 const request=JSON.parse(Buffer.from(process.env.KINGDOM_RELEASE_JOB_REQUEST,'base64url'));
 const slowStages={prepareMs:releaseBudget.preparationMs-5000,restoreMs:releaseBudget.restoreMs-5000};
 const observedPreparation={prepareMs:445696,restoreSetupMs:407};
+const observedRestoreWindow=releaseBudget.preparationMs+releaseBudget.restoreMs-observedPreparation.prepareMs;
 const recoveryTiming={
  checker_borrowed_time:{prepareMs:600000,restoreMs:527000,checkerMs:768000},
- checker_shared_limit:{...slowStages,checkerMs:609999},
- checker_shared_expiry:{...slowStages,checkerMs:610000},
- restore_borrowed_time:{...observedPreparation,restoreMs:1234303,checkerMs:899999},
- restore_shared_expiry:{...observedPreparation,restoreMs:1234304},
- restore_short_request:{...observedPreparation,restoreMs:899999}
+ checker_shared_limit:{...slowStages,checkerMs:releaseBudget.checkerMaxMs-1},
+ checker_shared_expiry:{...slowStages,checkerMs:releaseBudget.checkerMaxMs},
+ restore_borrowed_time:{...observedPreparation,restoreMs:observedRestoreWindow-1,checkerMs:releaseBudget.checkerMaxMs-1},
+ restore_shared_expiry:{...observedPreparation,restoreMs:observedRestoreWindow},
+ restore_short_request:{...observedPreparation,restoreMs:observedRestoreWindow-360001}
 }[mode]??(stalledRestore?observedPreparation:undefined);
 const preparationTiming={
  preparation_with_headroom:{beforeUploadMs:668000,uploadMs:70000,conditionalMs:65000,downloadMs:120000},
@@ -172,7 +173,8 @@ const fixture={
   const event={
    [temporary+'/realm.dump']:'remove-plaintext',
    [temporary+'/realm.dump.age']:'remove-ciphertext',
-   [temporary+'/downloaded.dump.age']:'remove-downloaded-ciphertext'
+   [temporary+'/downloaded.dump.age']:'remove-downloaded-ciphertext',
+   [temporary+'/restored.dump']:'remove-restored-plaintext'
   }[path];
   if(!event)return block();
   record(event);

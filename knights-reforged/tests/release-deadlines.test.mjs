@@ -4,19 +4,19 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {backupDumpWindowMs,checkGrantExpiry,checkRequest,copyName,protocol,recoveryObservationMs,releaseBudget,reportDeadline,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,checkGrantExpiry,checkRequest,copyName,grantLifetimeSeconds,protocol,recoveryObservationMs,releaseBudget,reportDeadline,requestLifetimeMs,restoreWindowMs} from '../deployment/release/protocol.mjs';
 import {getFile,getReport,putReport} from '../deployment/release/transfer.mjs';
 
 const epoch=Date.parse('2050-01-01T00:00:00Z'),origin='https://recovery.fixture.invalid',object=origin+'/object';
 const iso=value=>new Date(value).toISOString();
 const signingDate=value=>iso(value).replace(/[-:]|[.]\d{3}/g,'');
-function grant(at=epoch,duration=releaseBudget.grantSeconds){
+function grant(at=epoch,duration=grantLifetimeSeconds('prepare')){
  const url=new URL(object);
  for(const [key,value]of Object.entries({'X-Amz-Date':signingDate(at),'X-Amz-Expires':String(duration),
   'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Signature':'a'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);
  return url.href;
 }
-function request(mode='prepare',lifetime=requestLifetimeMs(mode),url=grant()){
+function request(mode='prepare',lifetime=requestLifetimeMs(mode),url=grant(epoch,grantLifetimeSeconds(mode))){
  const jobId='gh_123_1_'+'a'.repeat(32),ids=Array.from({length:4},(_,i)=>String(i+1).repeat(8)+'-1111-4111-8111-111111111111');
  return {protocol,mode,jobId,sha:'e'.repeat(40),candidateDigest:'d'.repeat(64),projectId:ids[0],environmentId:ids[1],
   gameServiceId:ids[2],workerServiceId:ids[3],createdAt:iso(epoch),expiresAt:iso(epoch+lifetime),copy:copyName(jobId),
@@ -29,10 +29,10 @@ test('recovery stage limits fit before the two-minute reserve and the signed gra
  assert.equal(releaseBudget.preparationMs,1080000);
  assert.equal(backupDumpWindowMs,720000);
  assert.equal(releaseBudget.preparationMs-backupDumpWindowMs,360000);
- assert.equal(recoveryObservationMs,2850000);
- assert.equal(requestLifetimeMs('prepare'),2970000);
+ assert.equal(recoveryObservationMs,5850000);
+ assert.equal(requestLifetimeMs('prepare'),5970000);
  assert.equal(requestLifetimeMs('verify'),1200000);
- assert.equal(releaseBudget.grantSeconds,3600);
+ assert.equal(grantLifetimeSeconds('verify'),3600);
  assert.equal(reportDeadline(request()),epoch+recoveryObservationMs);
  assert.equal(checkRequest(request(),{now:epoch}).mode,'prepare');
  assert.equal(checkRequest(request('verify'),{now:epoch}).mode,'verify');
@@ -42,13 +42,14 @@ test('a latest-issued request fits its worker grants and controller export needs
  const issued=epoch+releaseBudget.controllerSetupMs,expiresAt=issued+requestLifetimeMs('prepare');
  const oldGrant=grant(epoch),url=new URL(oldGrant);
  const lateRequest={...request('prepare',requestLifetimeMs('prepare'),oldGrant),createdAt:iso(issued),expiresAt:iso(expiresAt)};
- assert.equal(releaseBudget.grantSeconds*1000-(expiresAt-epoch),450000);
+ const margin=grantLifetimeSeconds('prepare')*1000-(expiresAt-epoch);
+ assert.equal(margin,releaseBudget.grantHeadroomMs+1000);
  assert.doesNotThrow(()=>checkRequest(lateRequest,{now:issued}));
- assert.throws(()=>checkGrantExpiry(oldGrant,expiresAt+450001),/cover the request lifetime/);
+ assert.throws(()=>checkGrantExpiry(oldGrant,expiresAt+margin+1,'prepare'),/cover the request lifetime/);
  const exportStart=reportDeadline(lateRequest),exportEnd=exportStart+releaseBudget.controllerExportMs;
- assert.throws(()=>checkGrantExpiry(url,exportEnd),/cover the request lifetime/);
- assert.doesNotThrow(()=>checkGrantExpiry(grant(exportStart),exportEnd));
- assert.throws(()=>checkGrantExpiry(grant(exportStart,releaseBudget.controllerExportMs/1000-1),exportEnd),/cover the request lifetime/);
+ assert.throws(()=>checkGrantExpiry(url,exportEnd,'prepare'),/cover the request lifetime/);
+ assert.doesNotThrow(()=>checkGrantExpiry(grant(exportStart,grantLifetimeSeconds('export')),exportEnd,'export'));
+ assert.throws(()=>checkGrantExpiry(grant(exportStart,releaseBudget.controllerExportMs/1000-1),exportEnd,'export'),/cover the request lifetime/);
 });
 
 test('protected GitHub step and job caps retain explicit headroom around the recovery clock',async()=>{
@@ -76,9 +77,26 @@ test('request expiry rejects oversized requests, the acceptance boundary, and ea
  assert.throws(()=>checkRequest(request('prepare',requestLifetimeMs('prepare'),endsEarly),{now:epoch}),/cover the request lifetime/);
  const invalid=new URL(grant());invalid.searchParams.set('X-Amz-Date','20500230T000000Z');
  assert.throws(()=>checkRequest(request('prepare',requestLifetimeMs('prepare'),invalid.href),{now:epoch}),/cover the request lifetime/);
- assert.throws(()=>checkRequest(request('prepare',requestLifetimeMs('prepare'),grant(epoch,3601)),{now:epoch}),/Invalid recovery grant lifetime/);
+ assert.throws(()=>checkRequest(request('prepare',requestLifetimeMs('prepare'),grant(epoch,grantLifetimeSeconds('prepare')+1)),{now:epoch}),/Invalid recovery grant lifetime/);
 });
 
+test('restore schedule at the observed Railway preparation duration preserves a full checker and reconciliation reserve',()=>{
+ const workEnd=epoch+recoveryObservationMs-releaseBudget.receiptMs-releaseBudget.reportMs-releaseBudget.cleanupMs;
+ // The 2 GB WAL run restored for 19m12s, stopping at request minute 28.
+ const actualRestoreStart=epoch+528000;
+ assert.equal(restoreWindowMs(epoch,actualRestoreStart,workEnd),2952000);
+ assert.equal(actualRestoreStart+2952000,epoch+3480000);
+ assert.equal(workEnd-(actualRestoreStart+2952000),releaseBudget.checkerMaxMs+releaseBudget.reconciliationMs);
+ assert.equal(restoreWindowMs(epoch,epoch+releaseBudget.preparationMs,workEnd),releaseBudget.restoreMs);
+ assert.equal(restoreWindowMs(epoch,workEnd-releaseBudget.checkerMaxMs-releaseBudget.reconciliationMs,workEnd),0);
+});
+test('registrar SQL ceiling equals the worker request lifetime and older evidence stays admissible',async()=>{
+ const sql=await readFile(new URL('../deployment/release/retention/observations.sql',import.meta.url),'utf8');
+ // Match the precise lifetime expression, independently of comments.
+ const cap=/\(p->>'expiresAt'\)::timestamptz>\(p->>'createdAt'\)::timestamptz\+interval '(\d+) minutes (\d+) seconds'/.exec(sql);
+ assert.ok(cap);
+ assert.equal((Number(cap[1])*60+Number(cap[2]))*1000,requestLifetimeMs('prepare'));
+});
 test('receipt retrieval honors the same recovery deadline beyond twenty minutes',async t=>{
  t.mock.timers.enable({apis:['Date'],now:epoch});
  t.mock.method(globalThis,'fetch',async()=>{

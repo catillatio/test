@@ -59,7 +59,7 @@ BEGIN
  OR p->>'createdAt' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
  OR p->>'expiresAt' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
  OR (p->>'expiresAt')::timestamptz<=(p->>'createdAt')::timestamptz
- OR (p->>'expiresAt')::timestamptz>(p->>'createdAt')::timestamptz+interval '1 hour'
+ OR (p->>'expiresAt')::timestamptz>(p->>'createdAt')::timestamptz+interval '99 minutes 30 seconds'
  OR (p->>'createdAt')::timestamptz>clock_timestamp()+interval '1 minute'
  THEN RAISE EXCEPTION 'Invalid verified-copy observation'; END IF;
  cluster:=encode(sha256(convert_to((SELECT system_identifier::text FROM pg_control_system()),'UTF8')),'hex');

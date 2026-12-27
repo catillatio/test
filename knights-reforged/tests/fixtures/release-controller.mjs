@@ -6,7 +6,7 @@ import {appendFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {backupDumpWindowMs,checkGrantExpiry,copyName,protocol,releaseBudget,reportDeadline,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,checkGrantExpiry,copyName,grantLifetimeSeconds,protocol,releaseBudget,reportDeadline,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 import {getReport as readReport} from '../../deployment/release/transfer.mjs';
 import {signProof as signReleaseProof,verifyProof} from '../../deployment/release/proof.mjs';
 import {approval as imageApproval} from './release-image.mjs';
@@ -26,7 +26,7 @@ for(const [module,names]of[[http,['request','get']],[https,['request','get']],[n
  [child,['spawn','exec','execFile','fork','spawnSync','execSync','execFileSync']],[workers,['Worker']]])for(const name of names)module[name]=block;
 syncBuiltinESMExports();
 
-function grant(method='GET',expiresIn=releaseBudget.grantSeconds){
+function grant(method,expiresIn){
  const url=new URL('https://recovery.fixture.invalid/object');
  for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':String(expiresIn),'X-Amz-Date':new Date(Date.now()).toISOString().replace(/[-:]|[.]\d{3}/g,''),
   'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':method==='PUT'?'host;if-none-match':'host'}))url.searchParams.set(key,value);
@@ -55,11 +55,11 @@ function saved(){
 let request,workerCompleted=false,completionReads=0;
 const fixture={
  store:()=>({
-  grant:async(key,method)=>{
-   if(mode==='controller_export_short_grant'&&workerCompleted&&method==='GET'&&key.endsWith('/realm.dump.age')){
+  grant:async(key,method,scope)=>{
+   if(mode==='controller_export_short_grant'&&workerCompleted&&scope==='export'&&method==='GET'&&key.endsWith('/realm.dump.age')){
     return grant(method,releaseBudget.controllerExportMs/1000-1);
    }
-   return grant(method);
+   return grant(method,grantLifetimeSeconds(scope));
   },
   close:()=>record('store_close')
  }),
@@ -108,8 +108,8 @@ const fixture={
   if(mode==='controller_late_receipt'){
    assert.notEqual(url,request.urls.backupGet);
    const exportDeadline=Date.now()+releaseBudget.controllerExportMs;
-   assert.throws(()=>checkGrantExpiry(request.urls.backupGet,exportDeadline),/cover the request lifetime/);
-   checkGrantExpiry(url,exportDeadline);
+   assert.throws(()=>checkGrantExpiry(request.urls.backupGet,exportDeadline,'prepare'),/cover the request lifetime/);
+   checkGrantExpiry(url,exportDeadline,'export');
   }
   if(mode==='controller_export_elapsed'){
    const now=Date.now();Date.now=()=>now+releaseBudget.controllerExportMs+1;

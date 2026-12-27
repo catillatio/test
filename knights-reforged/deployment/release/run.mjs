@@ -88,8 +88,8 @@ async function main(){
  async function requestJob(jobMode){
   const jobId=settings.id+'_'+randomBytes(16).toString('hex'),prefix='kingdom-releases/'+settings.sha+'/'+jobId+'/';
   const reportKey=prefix+jobMode+'.json',backupKey=prefix+'realm.dump.age';
-  const reportPut=await store.grant(reportKey,'PUT'),reportGet=await store.grant(reportKey,'GET');
-  const urls={reportPut,...(jobMode==='prepare'?{backupPut:await store.grant(backupKey,'PUT'),backupGet:await store.grant(backupKey,'GET')}:{})};
+  const reportPut=await store.grant(reportKey,'PUT',jobMode),reportGet=await store.grant(reportKey,'GET',jobMode);
+  const urls={reportPut,...(jobMode==='prepare'?{backupPut:await store.grant(backupKey,'PUT',jobMode),backupGet:await store.grant(backupKey,'GET',jobMode)}:{})};
   const fingerprint=await candidateDigest(),createdAt=Date.now(),expiresAt=createdAt+requestLifetimeMs(jobMode);
   if(jobMode==='prepare')await during('BACKUP_RESTORE_VERIFICATION',()=>{
    assert.ok(createdAt-startedAt<releaseBudget.controllerSetupMs,'Controller preparation setup deadline reached.');
@@ -100,7 +100,7 @@ async function main(){
    sourceHost:settings.sourceHost,sourceDatabase:settings.sourceDatabase,restoreHost:settings.restoreHost,
    origin:settings.origin,backupOrigin:new URL(reportPut).origin,backupRecipient:process.env.KINGDOM_BACKUP_RECIPIENT,
    copy:copyName(jobId),urls});
-  checkGrantExpiry(reportGet,expiresAt);
+  checkGrantExpiry(reportGet,expiresAt,jobMode);
   // The same absolute request clock covers staging, upload, startup, worker
   // completion and report retrieval. Polling and retries cannot renew it.
   const deadline=reportDeadline(request);
@@ -139,10 +139,10 @@ async function main(){
    const {request,report,backupKey}=await requestJob('prepare');
    await during('BACKUP_RESTORE_VERIFICATION',async()=>{
     const deadline=Date.now()+releaseBudget.controllerExportMs,signal=AbortSignal.timeout(releaseBudget.controllerExportMs);
-    const grant=await store.grant(backupKey,'GET');
+    const grant=await store.grant(backupKey,'GET','export');
     signal.throwIfAborted();
     assert.ok(Date.now()<deadline,'Controller ciphertext export deadline reached.');
-    checkGrantExpiry(grant,deadline);
+    checkGrantExpiry(grant,deadline,'export');
     await getFile(grant,out+'/realm.dump.age',{sha256:report.backup.encryptedSha256,bytes:report.backup.encryptedBytes},{signal});
     signal.throwIfAborted();
     assert.ok(Date.now()<deadline,'Controller evidence handoff deadline reached.');
