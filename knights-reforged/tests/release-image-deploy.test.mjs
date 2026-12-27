@@ -110,7 +110,8 @@ function fixture(mode='success',{install=false,failedLatest=false,regional=false
   }
   throw Error('Unexpected fixture request');
  };
- const run=()=>deployImage(settings,approval(),values,{api,wait:async ms=>{clock+=ms;},now:()=>clock,credentials:install?{username:'catillatio',password:secret}:undefined,log:code=>logs.push(code)});
+ const run=(verifyProtectedHead=async()=>{})=>deployImage(settings,approval(),values,{api,wait:async ms=>{clock+=ms;},now:()=>clock,
+  credentials:install?{username:'catillatio',password:secret}:undefined,log:code=>logs.push(code),verifyProtectedHead});
  return {run,api,settings,values,trace,logs};
 }
 for(const mode of ['success','same_committed_placeholder','empty_placeholder'])test('one exact image deployment follows staged receipt and unchanged parent: '+mode,async()=>{
@@ -134,6 +135,25 @@ for(const [mode,mutations]of[
  assert.ok(!f.logs.some(x=>x.includes(secret)));
 });
 test('pre-backup parent binding cannot be replaced by a different healthy deployment',async()=>{const f=fixture();f.settings.imageTargetDigest='0'.repeat(64);await assert.rejects(f.run());assert.deepEqual(f.trace,['inspect']);});
+test('rehearsal promotion rejects a changed rollback source or expired admission before staging',async()=>{
+ const originalSource={image:null,repo:'catillatio/test'};
+ const rollbackDigest=createHash('sha256').update(canonical(originalSource)).digest('hex');
+ const drift=fixture();
+ drift.settings.rollbackSourceDigest='9'.repeat(64);
+ await assert.rejects(drift.run(),/Rollback image or source changed/);
+ assert.deepEqual(drift.trace,['inspect']);
+ const stale=fixture();
+ stale.settings.rollbackSourceDigest=rollbackDigest;stale.settings.rehearsalAdmissionDeadline=0;
+ await assert.rejects(stale.run(),/too stale/);
+ assert.deepEqual(stale.trace,['inspect']);
+ const partial=fixture('source_not_applied');
+ partial.settings.rollbackSourceDigest=rollbackDigest;partial.settings.rehearsalAdmissionDeadline=10000;
+ await assert.rejects(partial.run());
+ assert.deepEqual(partial.trace.filter(step=>['stage','commit','source','deploy'].includes(step)),['stage','commit','source']);
+ const advanced=fixture();advanced.settings.rollbackSourceDigest=rollbackDigest;advanced.settings.rehearsalAdmissionDeadline=10000;
+ await assert.rejects(advanced.run(async()=>{throw Error('Protected head changed');}),/Protected head changed/);
+ assert.deepEqual(advanced.trace.filter(step=>['stage','commit','source','deploy'].includes(step)),['stage','commit','source']);
+});
 test('unknown or credential-bearing patch entries cannot reach the provider',async()=>{
  const f=fixture();f.values.DATABASE_URL=secret;await assert.rejects(f.run());assert.deepEqual(f.trace,[]);
 });

@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash,generateKeyPairSync} from 'node:crypto';
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {approval,ids,proof,runtimeEnv,workflowEnv} from './fixtures/release-image.mjs';
+import {checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
+import {candidateDigest} from '../deployment/release/candidate.mjs';
+import {rehearsalDeadline,signProof,verifyProof} from '../deployment/release/proof.mjs';
+import {claimRehearsal} from '../deployment/release/store.mjs';
+import {protocol} from '../deployment/release/protocol.mjs';
+
+const now=Date.parse('2026-12-27T22:30:00Z');
+const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+const pem=publicKey.export({type:'spki',format:'pem'});
+const hash=value=>createHash('sha256').update(value).digest('hex');
+
+function fixture(){
+ const p=proof(),image=approval(),recipient='age1'+'a'.repeat(58),backupOrigin='https://fixture.invalid';
+ const settings={...p,workerServiceId:ids[4],id:'gh_456_1'};
+ const env={...workflowEnv(),GITHUB_RUN_ID:'456',GITHUB_ACTOR:'catillatio',GITHUB_TRIGGERING_ACTOR:'catillatio',KINGDOM_RELEASE_OWNER:'Catillatio',
+  RAILWAY_PG_SERVICE_ID:ids[3],RAILWAY_VERIFY_PG_SERVICE_ID:ids[5],GH_TOKEN:'synthetic',KINGDOM_BACKUP_ENDPOINT:backupOrigin,
+  KINGDOM_BACKUP_BUCKET:'fixture-backup',KINGDOM_BACKUP_REGION:'auto',KINGDOM_BACKUP_RECIPIENT:recipient,KINGDOM_RELEASE_VERIFY_KEY:pem};
+ const request={protocol,mode:'prepare',reusable:true,...Object.fromEntries(['jobId','sha','candidateDigest','projectId','environmentId','gameServiceId','workerServiceId','sourceHost','sourceDatabase','restoreHost','copy','origin'].map(k=>[k,settings[k]])),
+  createdAt:new Date(now-60*60000).toISOString(),backupRecipient:recipient,backupOrigin};
+ const ciphertext=Buffer.alloc(120300,43);
+ const report={...request,passed:true,workerDeploymentId:ids[5],accounts:451,bots:450,sourceClusterDigest:'1'.repeat(64),restoreClusterDigest:'2'.repeat(64),
+  backup:{recipient,sha256:p.backupSha256,bytes:120000,encryptedSha256:hash(ciphertext),encryptedBytes:ciphertext.length,conditionalWriteVerified:true,exportRoundTripVerified:true},
+  restoredCopy:{passed:true,accounts:451,bots:450,existingTablesVerified:106,migrationReplay:'unchanged',liveDatabaseConnected:false,restoredDatabase:p.copy,restoredHost:p.restoreHost,sha256:p.preservationSha256},
+  rehearsal:{sourceState:'4'.repeat(64),copyIdentity:{name:p.copy,clusterDigest:'2'.repeat(64),oid:'19001',owner:'postgres'}}};
+ const saved={request,report,backupKey:'kingdom-releases/'+p.sha+'/'+p.jobId+'/realm.dump.age'};
+ const archive={saved,manifestDigest:hash(JSON.stringify(saved))};
+ const target={runningTargetDigest:'5'.repeat(64),rollbackSourceDigest:'6'.repeat(64)};
+ const verification={artifactZipSha256:'7'.repeat(64),zipBytes:121000,sourceSha:p.sha,jobId:p.jobId,recipient,
+  ciphertextSha256:report.backup.encryptedSha256,ciphertextBytes:ciphertext.length,plaintextSha256:p.backupSha256,plaintextBytes:120000,pgRestore:'pg_restore (PostgreSQL) 18.7'};
+ const input={runId:'123',attempt:'1',artifactId:'1234',receiptId:'1235',verification};
+ const recovery={id:input.artifactId,digest:'sha256:'+verification.artifactZipSha256,bytes:verification.zipBytes};
+ const imageBinding={artifactId:image.artifactId,artifactDigest:image.artifactDigest,definitionDigest:image.definitionDigest,
+  manifestDigest:image.candidate.manifestDigest,configDigest:image.candidate.configDigest,reference:image.candidate.reference};
+ const receipt={protocol:'kingdom-image-rehearsal-v1',repository:'catillatio/test',branch:'release/production',runId:input.runId,attempt:input.attempt,sha:p.sha,
+  createdAt:request.createdAt,jobId:p.jobId,manifestDigest:archive.manifestDigest,archive:recovery,image:imageBinding,targetDigest:target.runningTargetDigest,rollbackSourceDigest:target.rollbackSourceDigest,
+  recoveryTargetDigest:hash(JSON.stringify({databases:[ids[3],ids[5]],bucket:'fixture-backup',region:'auto',pathStyle:'false',endpoint:backupOrigin}))};
+ env.KINGDOM_REHEARSAL=JSON.stringify(input);
+ return {p,input,receipt,target,archive,ciphertext,env,settings,image,check:{selection:{input,recovery},image,target,archive,settings,env,actualCandidate:p.candidateDigest,now}};
+}
+
+test('one approved image rehearsal binds the owner archive, original time and exact recovery identity',()=>{
+ const f=fixture();
+ const result=checkRehearsal({...f.check,encoded:signProof(f.receipt,privateKey)});
+ assert.equal(result.expiresAt,rehearsalDeadline(f.receipt.createdAt));
+ assert.deepEqual(result.proof.copyIdentity,f.archive.saved.report.rehearsal.copyIdentity);
+ const last=f.receipt.createdAt;
+ assert.throws(()=>checkRehearsal({...f.check,now:rehearsalDeadline(last)-readinessWindowMs,encoded:signProof(f.receipt,privateKey)}),/freshness/);
+ const long={...f.p,issuedAt:new Date(now).toISOString(),expiresAt:new Date(now+3600001).toISOString(),rehearsal:result.proof};
+ assert.throws(()=>verifyProof(signProof(long,privateKey),pem,runtimeEnv(),f.p.candidateDigest,{now,imageIdentity:f.image.candidate.identity}),/stale/);
+ long.expiresAt=new Date(now+3600000).toISOString();
+ assert.deepEqual(verifyProof(signProof(long,privateKey),pem,runtimeEnv(),f.p.candidateDigest,{now,imageIdentity:f.image.candidate.identity}).rehearsal,result.proof);
+});
+
+test('image, rollback, source and owner archive drift each reject a signed rehearsal',()=>{
+ const mutations=[
+  f=>{f.image.candidate.configDigest='sha256:'+'9'.repeat(64);},
+  f=>{f.image.artifactId='999';},f=>{f.target.rollbackSourceDigest='9'.repeat(64);},
+  f=>{f.target.runningTargetDigest='9'.repeat(64);},f=>{f.settings.sourceDatabase='other';},
+  f=>{f.env.KINGDOM_BACKUP_BUCKET='different-backup';},f=>{f.env.RAILWAY_VERIFY_PG_SERVICE_ID=ids[4];},
+  f=>{f.settings.environmentId=ids[5];},f=>{f.env.KINGDOM_BACKUP_RECIPIENT='age1'+'b'.repeat(58);},
+  f=>{f.archive.manifestDigest='9'.repeat(64);},f=>{f.archive.saved.report.rehearsal.copyIdentity.clusterDigest='9'.repeat(64);},
+  f=>{f.input.verification.plaintextSha256='9'.repeat(64);},f=>{f.input.verification.pgRestore='pg_restore (PostgreSQL) 17.7';},
+  f=>{f.input.verification.zipBytes+=1;},f=>{f.input.attempt='2';}
+ ];
+ for(const change of mutations){const f=fixture(),encoded=signProof(f.receipt,privateKey);change(f);assert.throws(()=>checkRehearsal({...f.check,encoded}));}
+ const f=fixture(),other=generateKeyPairSync('ed25519').privateKey;
+ assert.throws(()=>checkRehearsal({...f.check,encoded:signProof(f.receipt,other)}),/signature/);
+});
+
+test('the artifact, exact workflow attempt, current protected head and owner dispatch come from authenticated metadata',async()=>{
+ const f=fixture();
+ function provider(change=()=>{}){
+  return async(url,opts)=>{
+   assert.equal(new URL(url).hostname,'api.github.com');assert.equal(opts.redirect,'error');
+   const repo={full_name:'catillatio/test',id:77},run={id:123,run_attempt:1,path:'.github/workflows/production-release.yml',event:'workflow_dispatch',
+    head_branch:'release/production',head_sha:f.p.sha,repository:repo,head_repository:repo,status:'completed',conclusion:'success'};
+   const metadata={expired:false,workflow_run:{id:123,head_sha:f.p.sha,repository_id:77,head_repository_id:77}};
+   const path=new URL(url).pathname;
+   const result=path.includes('/branches/')?{protected:true,commit:{sha:f.p.sha}}:path.includes('/runs/')?run:
+    path.endsWith('1234')?{...metadata,id:1234,digest:'sha256:'+f.input.verification.artifactZipSha256,size_in_bytes:121000,name:'kingdom-recovery-123-1'}:
+    {...metadata,id:1235,digest:'sha256:'+'0'.repeat(64),size_in_bytes:5000,name:'kingdom-rehearsal-123-1'};
+   change(path,result);return Response.json(result);
+  };
+ }
+ const selected=await selectRehearsal(f.env,provider());
+ assert.equal(selected.recovery.id,'1234');assert.equal(selected.eligibility.id,'1235');
+ for(const change of [
+  (path,r)=>{if(path.includes('/branches/'))r.commit.sha='9'.repeat(40);},
+  (path,r)=>{if(path.includes('/attempts/'))r.conclusion='failure';},
+  (path,r)=>{if(path.endsWith('/runs/123'))r.run_attempt=2;},
+  (path,r)=>{if(path.endsWith('1234'))r.name='kingdom-release-verification-123-1';},
+  (path,r)=>{if(path.endsWith('1235'))r.expired=true;},
+  (path,r)=>{if(path.endsWith('1234'))r.workflow_run.head_repository_id=78;}
+ ])await assert.rejects(selectRehearsal(f.env,provider(change)));
+ for(const env of [{GITHUB_ACTOR:'stranger'},{GITHUB_TRIGGERING_ACTOR:'stranger'},{GITHUB_RUN_ATTEMPT:'2'},{KINGDOM_IMAGE_PROMOTE:'false'},{KINGDOM_IMAGE_OPERATION:'release'}])
+  assert.throws(()=>reuseInputs({...f.env,...env}));
+});
+
+test('the independently downloaded ciphertext is checked before it becomes evidence',async t=>{
+ const f=fixture(),folder=await mkdtemp(join(tmpdir(),'rehearsal-'));
+ t.after(()=>rm(folder,{recursive:true,force:true}));
+ await writeFile(join(folder,'backup-manifest.json'),JSON.stringify(f.archive.saved));
+ const file=join(folder,'realm.dump.age');await writeFile(file,f.ciphertext);
+ assert.deepEqual(await readRehearsalArchive(folder),f.archive);
+ f.ciphertext[0]^=255;await writeFile(file,f.ciphertext);
+ await assert.rejects(readRehearsalArchive(folder));
+});
+
+test('only an explicit protected non-promoting image rehearsal seals independently verified evidence',async t=>{
+ const f=fixture(),root=await mkdtemp(join(tmpdir(),'rehearsal-seal-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const folder=join(root,'verified-backup');await mkdir(folder);
+ const env={...f.env,RUNNER_TEMP:root,GITHUB_RUN_ID:'123',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_REHEARSAL:'',KINGDOM_RECORD_REHEARSAL:'true',
+  KINGDOM_RELEASE_ENABLED:'true',KINGDOM_RAILWAY_AUTODEPLOY_DISABLED:'true',KINGDOM_RELEASE_TRANSPORT:'private-job-v2',
+  KINGDOM_PRODUCTION_ORIGIN:f.settings.origin,KINGDOM_DATABASE_HOST:f.settings.sourceHost,KINGDOM_DATABASE_NAME:f.settings.sourceDatabase,
+  KINGDOM_RESTORE_DATABASE_HOST:f.settings.restoreHost,KINGDOM_RECOVERY_ARTIFACT_ID:f.input.artifactId,KINGDOM_RECOVERY_ARTIFACT_DIGEST:f.receipt.archive.digest,
+  RAILWAY_PROJECT_ID:f.settings.projectId,RAILWAY_ENVIRONMENT_ID:f.settings.environmentId,RAILWAY_GAME_SERVICE_ID:f.settings.gameServiceId,
+  RAILWAY_RELEASE_WORKER_SERVICE_ID:f.settings.workerServiceId};
+ assert.equal(recordsRehearsal({...env,KINGDOM_RECORD_REHEARSAL:'false'}),false);
+ for(const overrides of [{KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_IMAGE_OPERATION:'release'},{KINGDOM_REHEARSAL:JSON.stringify(f.input)}])
+  assert.throws(()=>recordsRehearsal({...env,...overrides}));
+ const actual=await candidateDigest();
+ f.archive.saved.request.candidateDigest=actual;f.archive.saved.report.candidateDigest=actual;
+ await writeFile(join(folder,'backup-manifest.json'),JSON.stringify(f.archive.saved));
+ await writeFile(join(folder,'realm.dump.age'),f.ciphertext);
+ await writeFile(join(root,'verified-image-candidate.json'),JSON.stringify(f.image));
+ await writeFile(join(root,'verified-image-target.json'),JSON.stringify({...f.target,sha:f.receipt.sha,jobId:'gh_123_1',definitionDigest:f.image.definitionDigest}));
+ const fetcher=async url=>Response.json(url.includes('/branches/')?{protected:true,commit:{sha:f.p.sha}}:
+  {total_count:1,artifacts:[{id:1234,name:'kingdom-recovery-123-1',expired:false,size_in_bytes:121000,digest:f.receipt.archive.digest,
+   workflow_run:{id:123,head_sha:f.p.sha}}]});
+ const receipt=await makeReceipt(env,{fetcher,now:()=>now});
+ assert.deepEqual(receipt.archive,f.receipt.archive);
+ assert.equal(receipt.manifestDigest,hash(JSON.stringify(f.archive.saved)));
+ await assert.rejects(makeReceipt(env,{fetcher,now:()=>rehearsalDeadline(receipt.createdAt)-readinessWindowMs}));
+});
+
+test('only one conditional promotion claim can be created, even by another approved run',async()=>{
+ let claimed=false;
+ const client={send:async command=>{
+  assert.equal(command.input.IfNoneMatch,'*');
+  if(claimed)throw Error('412');
+  claimed=true;return {$metadata:{httpStatusCode:200}};
+ }};
+ const key='kingdom-releases/'+'a'.repeat(40)+'/gh_123_1_'+'a'.repeat(32)+'/promotion-claim.json';
+ await claimRehearsal(client,'fixture',key,{attempt:'gh_456_1'});
+ await assert.rejects(claimRehearsal(client,'fixture',key,{attempt:'gh_457_1'}),/412/);
+ await assert.rejects(claimRehearsal(client,'fixture',key.replace('promotion-claim.json','realm.dump.age'),{}));
+});
+
+test('reuse cannot run prepare, retains the separate protected approval and uses the original archive',async()=>{
+ const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
+ const release=workflow.split('\n  release:\n')[1];
+ assert.match(release,/^    environment: production$/m);
+ assert.match(release,/id: prepare\n        if: inputs.rehearsal == ''/);
+ assert.match(release,/artifact-ids: \$\{\{ steps.reuse.outputs.archive_id \}\}/);
+ assert.match(release,/run-id: \$\{\{ steps.reuse.outputs.run_id \}\}/);
+ assert.match(release,/Promote the exact image from the separately approved rehearsal\n        if: inputs.promote && inputs.rehearsal != ''\n(?:        #[^\n]*\n)*        timeout-minutes: 65/);
+});

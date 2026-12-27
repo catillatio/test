@@ -63,7 +63,11 @@ test('protected GitHub step and job caps retain explicit headroom around the rec
  assert.ok(prepare>=0);
  const criticalPathMs=releaseBudget.controllerSetupMs+recoveryObservationMs+releaseBudget.controllerExportMs;
  assert.equal(stepMinutes[prepare]*60000-criticalPathMs,210000);
- assert.equal(Number(job[1])-stepMinutes.reduce((sum,minutes)=>sum+minutes,0),9);
+ const legacy=steps.filter(step=>!/^        if: .*(!inputs\.promote|inputs\.rehearsal != '')/m.test(step));
+ const ceiling=list=>list.reduce((sum,step)=>sum+Number(/^        timeout-minutes: (\d+)$/m.exec(step)[1]),0);
+ const reuse=steps.filter(step=>!/^        if: .*inputs\.rehearsal == ''/m.test(step));
+ assert.equal(Number(job[1])-ceiling(legacy),9);
+ assert.ok(Number(job[1])-ceiling(reuse)>=9);
 });
 
 test('request expiry rejects oversized requests, the acceptance boundary, and earlier-expiring grants',()=>{

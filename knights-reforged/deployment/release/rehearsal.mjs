@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {readFile,writeFile,appendFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {candidateDigest} from './candidate.mjs';
+import {releaseInputs} from './guard.mjs';
+import {checkJobReport,copyName,digest,httpsOrigin,releaseBudget,uuid} from './protocol.mjs';
+import {readSignedProof,rehearsalDeadline,signProof} from './proof.mjs';
+import {fileDigest} from './transfer.mjs';
+import {waitForRecoveryArtifact} from './wait-recovery-artifact.mjs';
+
+const repository='catillatio/test',branch='release/production';
+const receiptProtocol='kingdom-image-rehearsal-v1';
+const id=value=>{assert.match(value??'',/^[1-9][0-9]{0,15}$/);assert.ok(Number.isSafeInteger(Number(value)));return value;};
+const sha256=value=>createHash('sha256').update(value).digest('hex');
+const fields=(object,keys)=>Object.fromEntries(keys.map(key=>[key,object[key]]));
+const exactKeys=(value,keys)=>assert.deepEqual(Object.keys(value).sort(),keys.slice().sort());
+export const readinessWindowMs=releaseBudget.checkerMaxMs+5*60_000;
+export function recordsRehearsal(env){
+ if(env.KINGDOM_RECORD_REHEARSAL!=='true')return false;
+ assert.equal(env.KINGDOM_IMAGE_OPERATION,'image-release');
+ assert.equal(env.KINGDOM_IMAGE_PROMOTE,'false');
+ assert.ok(!env.KINGDOM_REHEARSAL,'Recording and reuse are different protected runs.');
+ return true;
+}
+
+export function reuseInputs(env){
+ if(!env.KINGDOM_REHEARSAL)return null;
+ assert.equal(env.KINGDOM_IMAGE_OPERATION,'image-release');
+ assert.equal(env.KINGDOM_IMAGE_PROMOTE,'true');
+ assert.equal(env.GITHUB_RUN_ATTEMPT,'1','A reuse approval cannot be rerun.');
+ const owner=env.KINGDOM_RELEASE_OWNER?.toLowerCase();
+ assert.match(owner??'',/^[a-z0-9-]{1,39}$/);
+ assert.equal(env.GITHUB_ACTOR?.toLowerCase(),owner,'The realm owner must submit the offline receipt.');
+ // GitHub supplies the initial dispatcher and the effective actor separately.
+ assert.equal(env.GITHUB_TRIGGERING_ACTOR?.toLowerCase(),owner);
+ assert.ok(env.KINGDOM_REHEARSAL.length<=4096);
+ const input=JSON.parse(env.KINGDOM_REHEARSAL);
+ exactKeys(input,['runId','attempt','artifactId','receiptId','verification']);
+ for(const key of ['runId','attempt','artifactId','receiptId'])id(input[key]);
+ assert.notEqual(input.runId,env.GITHUB_RUN_ID);
+ assert.notEqual(input.artifactId,input.receiptId);
+ exactKeys(input.verification,['artifactZipSha256','zipBytes','sourceSha','jobId','recipient','ciphertextSha256','ciphertextBytes','plaintextSha256','plaintextBytes','pgRestore']);
+ assert.match(input.verification?.artifactZipSha256??'',digest);
+ return input;
+}
+
+async function github(env,path,fetcher){
+ assert.equal(env.GITHUB_REPOSITORY,repository);assert.ok(env.GH_TOKEN&&!/[\r\n]/.test(env.GH_TOKEN));
+ const response=await fetcher('https://api.github.com/repos/'+repository+path,{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(10000),
+  headers:{authorization:'Bearer '+env.GH_TOKEN,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}});
+ assert.equal(response.status,200,'Authenticated GitHub rehearsal evidence is unavailable.');
+ return response.json();
+}
+
+export async function currentProtectedHead(env,fetcher=fetch){
+ const head=await github(env,'/branches/release%2Fproduction',fetcher);
+ assert.equal(head.protected,true);assert.equal(head.commit.sha,env.GITHUB_SHA,'Protected head advanced after rehearsal.');
+}
+
+function artifactRecord(artifact,name,artifactId,runId,sha,repositoryId){
+ assert.equal(id(String(artifact.id)),artifactId);assert.equal(artifact.name,name);assert.equal(artifact.expired,false);
+ assert.match(artifact.digest??'',/^sha256:[a-f0-9]{64}$/);assert.ok(Number.isSafeInteger(artifact.size_in_bytes)&&artifact.size_in_bytes>0);
+ assert.equal(String(artifact.workflow_run?.id),runId);assert.equal(artifact.workflow_run.head_sha,sha);
+ if(repositoryId!==undefined){
+  assert.equal(artifact.workflow_run.repository_id,repositoryId);assert.equal(artifact.workflow_run.head_repository_id,repositoryId);
+ }
+ return {id:artifactId,digest:artifact.digest,bytes:artifact.size_in_bytes};
+}
+
+export async function selectRehearsal(env,fetcher=fetch){
+ const input=reuseInputs(env);assert.ok(input);
+ await currentProtectedHead(env,fetcher);
+ const [run,attempt,artifact,receipt]=await Promise.all([
+  github(env,'/actions/runs/'+input.runId,fetcher),
+  github(env,'/actions/runs/'+input.runId+'/attempts/'+input.attempt,fetcher),
+  github(env,'/actions/artifacts/'+input.artifactId,fetcher),
+  github(env,'/actions/artifacts/'+input.receiptId,fetcher)
+ ]);
+ for(const item of [run,attempt]){
+  assert.equal(String(item.id),input.runId);assert.equal(String(item.run_attempt),input.attempt);
+  assert.equal(item.path,'.github/workflows/production-release.yml');assert.equal(item.event,'workflow_dispatch');
+  assert.equal(item.head_branch,branch);assert.equal(item.head_sha,env.GITHUB_SHA);
+  assert.equal(item.repository?.full_name,repository);assert.equal(item.head_repository?.full_name,repository);
+  assert.equal(item.head_repository.id,item.repository.id);
+  assert.equal(item.status,'completed');assert.equal(item.conclusion,'success');
+ }
+ const suffix=input.runId+'-'+input.attempt;
+ const recovery=artifactRecord(artifact,'kingdom-recovery-'+suffix,input.artifactId,input.runId,env.GITHUB_SHA,run.repository.id);
+ const eligibility=artifactRecord(receipt,'kingdom-rehearsal-'+suffix,input.receiptId,input.runId,env.GITHUB_SHA,run.repository.id);
+ assert.equal(input.verification.artifactZipSha256,recovery.digest.slice(7));
+ assert.equal(input.verification.zipBytes,recovery.bytes);
+ return {input,recovery,eligibility};
+}
+
+const imageBinding=image=>({artifactId:image.artifactId,artifactDigest:image.artifactDigest,definitionDigest:image.definitionDigest,
+ manifestDigest:image.candidate.manifestDigest,configDigest:image.candidate.configDigest,reference:image.candidate.reference});
+const scopeFields=['projectId','environmentId','gameServiceId','workerServiceId','sourceHost','sourceDatabase','restoreHost','origin'];
+
+function recoveryTarget(env){
+ const databases=[env.RAILWAY_PG_SERVICE_ID,env.RAILWAY_VERIFY_PG_SERVICE_ID];
+ for(const service of databases)assert.match(service??'',uuid);
+ assert.notEqual(...databases);
+ const bucket=env.KINGDOM_BACKUP_BUCKET,region=env.KINGDOM_BACKUP_REGION,pathStyle=env.KINGDOM_BACKUP_PATH_STYLE||'false';
+ assert.match(bucket??'',/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/);
+ assert.ok(region&&['true','false'].includes(pathStyle));
+ return sha256(JSON.stringify({databases,bucket,region,pathStyle,endpoint:httpsOrigin(env.KINGDOM_BACKUP_ENDPOINT)}));
+}
+
+function checkManifest(saved,settings,env,actualCandidate){
+ const {request,report,backupKey}=saved;
+ assert.equal(request.sha,settings.sha);assert.equal(request.candidateDigest,actualCandidate);
+ assert.deepEqual(fields(request,scopeFields),fields(settings,scopeFields));
+ assert.equal(request.mode,'prepare');assert.equal(request.reusable,true);assert.equal(request.copy,copyName(request.jobId));
+ assert.equal(request.backupRecipient,env.KINGDOM_BACKUP_RECIPIENT);
+ httpsOrigin(request.backupOrigin);
+ assert.equal(backupKey,'kingdom-releases/'+settings.sha+'/'+request.jobId+'/realm.dump.age');
+ assert.equal(Object.hasOwn(request,'urls'),false);checkJobReport(report,request);
+ return saved;
+}
+
+export async function readRehearsalArchive(folder){
+ const bytes=await readFile(join(folder,'backup-manifest.json'));
+ assert.ok(bytes.length<=100000);
+ const saved=JSON.parse(bytes);
+ assert.deepEqual(await fileDigest(join(folder,'realm.dump.age')),{sha256:saved.report.backup.encryptedSha256,bytes:saved.report.backup.encryptedBytes},'Rehearsal ciphertext changed.');
+ return {saved,manifestDigest:sha256(bytes)};
+}
+
+export async function makeReceipt(env,{fetcher=fetch,now=Date.now}={}){
+ assert.equal(recordsRehearsal(env),true);
+ await currentProtectedHead(env,fetcher);
+ const settings=releaseInputs(env),folder=join(env.RUNNER_TEMP,'verified-backup');
+ const image=JSON.parse(await readFile(join(env.RUNNER_TEMP,'verified-image-candidate.json'),'utf8'));
+ const target=JSON.parse(await readFile(join(env.RUNNER_TEMP,'verified-image-target.json'),'utf8'));
+ const {saved,manifestDigest}=await readRehearsalArchive(folder);
+ checkManifest(saved,settings,env,await candidateDigest());
+ assert.ok(saved.request.jobId.startsWith(settings.id+'_'));
+ assert.equal(target.sha,settings.sha);assert.equal(target.jobId,settings.id);assert.equal(target.definitionDigest,image.definitionDigest);
+ assert.ok(rehearsalDeadline(saved.request.createdAt)>now()+readinessWindowMs,'The rehearsal has no safe pre-deploy window left.');
+ const row=await waitForRecoveryArtifact(env,{fetcher,now});
+ const archive=artifactRecord(row,'kingdom-recovery-'+env.GITHUB_RUN_ID+'-'+env.GITHUB_RUN_ATTEMPT,env.KINGDOM_RECOVERY_ARTIFACT_ID,env.GITHUB_RUN_ID,settings.sha);
+ return {protocol:receiptProtocol,repository,branch,runId:env.GITHUB_RUN_ID,attempt:env.GITHUB_RUN_ATTEMPT,
+  sha:settings.sha,createdAt:saved.request.createdAt,jobId:saved.request.jobId,manifestDigest,archive,image:imageBinding(image),
+  targetDigest:target.runningTargetDigest,rollbackSourceDigest:target.rollbackSourceDigest,recoveryTargetDigest:recoveryTarget(env)};
+}
+
+export function checkRehearsal({encoded,selection,image,target,archive,settings,env,actualCandidate,now=Date.now()}){
+ const receipt=readSignedProof(encoded,env.KINGDOM_RELEASE_VERIFY_KEY);
+ assert.equal(receipt.protocol,receiptProtocol);assert.equal(receipt.repository,repository);assert.equal(receipt.branch,branch);
+ const {input,recovery}=selection;
+ assert.equal(receipt.runId,input.runId);assert.equal(receipt.attempt,input.attempt);assert.equal(receipt.sha,settings.sha);
+ assert.deepEqual(receipt.archive,recovery);assert.deepEqual(receipt.image,imageBinding(image));
+ assert.match(receipt.targetDigest,digest);assert.match(receipt.rollbackSourceDigest,digest);
+ assert.equal(receipt.targetDigest,target.runningTargetDigest,'Running target or rollback deployment changed.');
+ assert.equal(receipt.rollbackSourceDigest,target.rollbackSourceDigest,'Configured rollback image or source changed.');
+ assert.equal(receipt.recoveryTargetDigest,recoveryTarget(env),'Configured recovery cluster or archive store changed.');
+ assert.equal(receipt.manifestDigest,archive.manifestDigest);
+ const {request,report}=checkManifest(archive.saved,settings,env,actualCandidate);
+ assert.equal(receipt.createdAt,request.createdAt);assert.equal(receipt.jobId,request.jobId);
+ assert.ok(request.jobId.startsWith('gh_'+input.runId+'_'+input.attempt+'_'));
+ const expiresAt=rehearsalDeadline(request.createdAt);
+ assert.ok(Date.parse(request.createdAt)<=now&&expiresAt>now+readinessWindowMs,'Insufficient original rehearsal freshness for pre-deploy.');
+ const verification=input.verification;
+ assert.match(verification.pgRestore??'',/^pg_restore \(PostgreSQL\) 18\.[0-9]+$/);
+ assert.deepEqual(fields(verification,['artifactZipSha256','zipBytes','sourceSha','jobId','recipient','ciphertextSha256','ciphertextBytes','plaintextSha256','plaintextBytes']),{
+  artifactZipSha256:recovery.digest.slice(7),zipBytes:recovery.bytes,sourceSha:request.sha,jobId:request.jobId,recipient:request.backupRecipient,
+  ciphertextSha256:report.backup.encryptedSha256,ciphertextBytes:report.backup.encryptedBytes,plaintextSha256:report.backup.sha256,plaintextBytes:report.backup.bytes
+ },'The owner verification must describe this exact archive.');
+ return {expiresAt,proof:{createdAt:request.createdAt,sourceState:report.rehearsal.sourceState,copyIdentity:report.rehearsal.copyIdentity,receiptSha256:sha256(encoded)}};
+}
+
+export async function loadRehearsal(env,settings,image,target,actualCandidate){
+ const selection=await selectRehearsal(env);
+ const folder=join(env.RUNNER_TEMP,'verified-backup');
+ const encoded=(await readFile(join(env.RUNNER_TEMP,'rehearsal-eligibility','receipt.txt'),'utf8')).trim();
+ const archive=await readRehearsalArchive(folder);
+ return {...checkRehearsal({encoded,selection,image,target,archive,settings,env,actualCandidate}),saved:archive.saved};
+}
+
+if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
+ try{
+  const env=process.env;
+  if(process.argv[2]==='seal'){
+   const receipt=await makeReceipt(env);
+   await writeFile(join(env.RUNNER_TEMP,'rehearsal-receipt.txt'),signProof(receipt,env.KINGDOM_RELEASE_SIGNING_KEY),{flag:'wx',mode:0o600});
+   if(env.GITHUB_STEP_SUMMARY){
+    const deadline=new Date(rehearsalDeadline(receipt.createdAt)-readinessWindowMs).toISOString();
+    await appendFile(env.GITHUB_STEP_SUMMARY,'Rehearsal archive '+receipt.archive.id+' must reach the protected promotion admission check before '+deadline+'. Complete owner verification and allow time for approval and runner setup before that cutoff.\n');
+   }
+  }else if(process.argv[2]==='select'){
+   const {input}=await selectRehearsal(env);
+   await appendFile(env.GITHUB_OUTPUT,'run_id='+input.runId+'\narchive_id='+input.artifactId+'\nreceipt_id='+input.receiptId+'\n');
+  }else{assert.equal(process.argv[2],'validate');recordsRehearsal(env);reuseInputs(env);}
+  console.log('REHEARSAL_GATE: PASS');
+ }catch{console.error('REHEARSAL_GATE: FAIL');process.exitCode=1;}
+}

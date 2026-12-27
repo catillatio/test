@@ -1,5 +1,15 @@
 # Kingdoms Restored — current authority index
 
+### Protected image rehearsal reuse — 2026-12-27 UTC
+
+The local follow-up on `77ccdf3` adds an opt-in [rehearsal receipt](../../deployment/release/rehearsal.mjs)
+and separately approved image promotion against the same fresh backup and
+restored copy. [Production pre-deploy](../../deployment/migrate.mjs) still checks
+preservation, copy identity and the live recovery epoch before migration. The
+complete handoff records the focused tests, the Android timing gate and the
+one-release cost estimate. Historical recovery copies stay protected. The
+broader risk-based release classification remains a separate follow-up.
+
 ### Local protected recovery qualification — 2026-12-27 UTC
 
 The local candidate is based on protected source `110ef92d888d1e56690472b5e6c7467cf5e4b0b6`.

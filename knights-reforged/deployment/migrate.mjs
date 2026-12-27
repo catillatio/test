@@ -15,14 +15,40 @@ validateDeploymentEnvironment();
 const {requireReleaseProof}=await import('./release/proof.mjs');
 const approval=await requireReleaseProof();
 const config=loadConfig(); // Validate private Railway target before connecting.
-// The owner restores the backup to a separate *_restore_test database first.
-// Verify that copy before opening the live pool or applying any live migration.
-if(process.env.KINGDOM_RESTORE_TEST_DATABASE){
- const {upgradeReport}=await import('./check-upgrade.mjs');
- if(approval)assert.equal(upgradeReport.sha256,approval.preservationSha256,'Restored-copy data changed after the approved backup rehearsal. No production migration was authorized.');
-}
-const db = createDatabase(config.databaseUrl);
+let recoveryLock,db,safetyTimer;
 try {
+  const rehearsal=approval?.rehearsal;
+  let readRehearsalState;
+  if(rehearsal){
+    const {releaseBudget}=await import('./release/protocol.mjs');
+    const state=await import('./release/rehearsal-state.mjs');
+    const remaining=Math.min(releaseBudget.checkerMaxMs,Date.parse(approval.expiresAt)-Date.now());
+    assert.ok(remaining>0,'The rehearsal proof is stale.');
+    safetyTimer=setTimeout(()=>{console.error('Rehearsal pre-deploy evidence timed out before live migrations.');process.exit(1);},remaining);
+    recoveryLock=await state.lockRehearsalCopy(process.env,rehearsal.copyIdentity);
+    readRehearsalState=state.readRehearsalState;
+  }
+  // Verify the independent copy before opening the live pool.
+  if(process.env.KINGDOM_RESTORE_TEST_DATABASE){
+    const {upgradeReport}=await import('./check-upgrade.mjs');
+    if(approval)assert.equal(upgradeReport.sha256,approval.preservationSha256,'Restored-copy data changed after the approved backup rehearsal. No production migration was authorized.');
+  }
+  if(rehearsal){
+    const {privateDatabase}=await import('./release/protocol.mjs');
+    const {reconcileRehearsalCopy}=await import('./release/rehearsal-state.mjs');
+    const {url}=privateDatabase(process.env.KINGDOM_RESTORE_DATABASE_URL);
+    url.pathname='/'+rehearsal.copyIdentity.name;
+    const copy=createDatabase(url.href);
+    try{await reconcileRehearsalCopy(copy,process.env);}finally{await copy.end();}
+    await recoveryLock.check();
+    assert.ok(Date.now()<Date.parse(approval.expiresAt),'The rehearsal proof expired before live database access.');
+  }
+  db=createDatabase(config.databaseUrl);
+  if(rehearsal){
+    assert.equal(await readRehearsalState(db),rehearsal.sourceState,'Live recovery epoch changed after rehearsal.');
+    assert.ok(Date.now()<Date.parse(approval.expiresAt),'The rehearsal proof expired before live migrations.');
+    clearTimeout(safetyTimer);
+  }
   if(config.privateAlpha&&!process.env.KINGDOM_RESTORE_TEST_DATABASE){
     const exists=(await db.query("SELECT to_regclass('schema_migrations') AS installed")).rows[0].installed;
     if(exists){const versions=(await db.query('SELECT name FROM schema_migrations')).rows.map(row=>row.name);
@@ -34,4 +60,7 @@ try {
   await migrate(db);
   console.log('Database migrations and the provisional ruleset are installed.');
 
-} finally { await db.end(); }
+} finally {
+  clearTimeout(safetyTimer);
+  try{await db?.end();}finally{await recoveryLock?.close();}
+}

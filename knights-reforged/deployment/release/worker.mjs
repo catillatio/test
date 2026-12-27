@@ -19,6 +19,7 @@ import {candidateDigest} from './candidate.mjs';
 import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJobReport,releaseBudget,reportDeadline,restoreWindowMs} from './protocol.mjs';
 import {fileDigest,putFile,getFile,putReport} from './transfer.mjs';
 import {captureCopyIdentity,registerVerifiedCopy} from './retention/observation.mjs';
+import {readRehearsalState,readRehearsalCopy,reconcileRehearsalCopy} from './rehearsal-state.mjs';
 let gate='configuration';
 
 const scratchReserveBytes=128n*1024n*1024n;
@@ -306,6 +307,11 @@ async function verifyRealm(request,source,restore,budget){
   await timePhase(gate,async()=>{checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});});
   return;
  }
+ const readSourceState=async()=>{
+  const db=createDatabase(source.url.href);
+  try{return await readRehearsalState(db);}finally{await db.end();}
+ };
+ const sourceState=request.reusable===true?await timePhase('source-recovery-epoch',readSourceState):undefined;
  // All administrative operations below target the independent verification
  // cluster. The original PostgreSQL receives read-only queries and pg_dump.
  gate='independent-verification-database-connection';budget.check();const scratch=createDatabase(restore.url.href);
@@ -413,13 +419,22 @@ async function verifyRealm(request,source,restore,budget){
   });
   budget.phase(releaseBudget.reconciliationMs);
   await timePhase('reconciliation',async()=>{
-   if(process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1'||sourceStatus.erasureRecorded){
-    gate='copy-erasure-reconciliation';const copyUrl=new URL(restore.url);copyUrl.pathname='/'+request.copy;const copyDb=createDatabase(copyUrl.href);
-    try{assert.ok(process.env.KINGDOM_ERASURE_JOURNAL_URL,'Independent erasure journal reader required.');await assertErasureFence(copyDb,{required:true,publicKey:process.env.KINGDOM_ERASURE_VERIFY_KEY,journalUrl:process.env.KINGDOM_ERASURE_JOURNAL_URL,journalToken:process.env.KINGDOM_ERASURE_JOURNAL_READ_TOKEN,journalScope:process.env.KINGDOM_ERASURE_SCOPE_DIGEST});}
-    finally{await copyDb.end();}
+   if(sourceState){
+    gate='rehearsal-reconciliation';
+    const copyUrl=new URL(restore.url);copyUrl.pathname='/'+request.copy;
+    const copyDb=createDatabase(copyUrl.href);
+    try{await reconcileRehearsalCopy(copyDb,process.env);}finally{await copyDb.end();}
+    assert.equal(await readSourceState(),sourceState,'Live recovery epoch changed during rehearsal.');
+    report.rehearsal={sourceState,copyIdentity:await readRehearsalCopy(lock,request.copy)};
+   }else{
+    if(process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1'||sourceStatus.erasureRecorded){
+     gate='copy-erasure-reconciliation';const copyUrl=new URL(restore.url);copyUrl.pathname='/'+request.copy;const copyDb=createDatabase(copyUrl.href);
+     try{assert.ok(process.env.KINGDOM_ERASURE_JOURNAL_URL,'Independent erasure journal reader required.');await assertErasureFence(copyDb,{required:true,publicKey:process.env.KINGDOM_ERASURE_VERIFY_KEY,journalUrl:process.env.KINGDOM_ERASURE_JOURNAL_URL,journalToken:process.env.KINGDOM_ERASURE_JOURNAL_READ_TOKEN,journalScope:process.env.KINGDOM_ERASURE_SCOPE_DIGEST});}
+     finally{await copyDb.end();}
+    }
+    gate='copy-world-population-reconciliation';const worldCopyUrl=new URL(restore.url);worldCopyUrl.pathname='/'+request.copy;const worldCopyDb=createDatabase(worldCopyUrl.href);
+    try{await assertGraveyardFence(worldCopyDb,{publicKey:process.env.KINGDOM_GRAVEYARD_VERIFY_KEY});}finally{await worldCopyDb.end();}
    }
-   gate='copy-world-population-reconciliation';const worldCopyUrl=new URL(restore.url);worldCopyUrl.pathname='/'+request.copy;const worldCopyDb=createDatabase(worldCopyUrl.href);
-   try{await assertGraveyardFence(worldCopyDb,{publicKey:process.env.KINGDOM_GRAVEYARD_VERIFY_KEY});}finally{await worldCopyDb.end();}
    report.backup={sha256:plain.sha256,bytes:plain.bytes,encryptedSha256:cipher.sha256,encryptedBytes:cipher.bytes,recipient:request.backupRecipient,conditionalWriteVerified:true,exportRoundTripVerified:true};
    // Capture the optional copy identity while the verification lock is held,
    // so independently retained evidence supports replay.

@@ -68,6 +68,7 @@ export function checkGrantExpiry(url,expiresAt,scope){
 }
 export function checkRequest(request,{now=Date.now()}={}){
  assert.equal(request.protocol,protocol);assert.ok(['prepare','verify'].includes(request.mode));
+ if(request.reusable!==undefined)assert.ok(request.mode==='prepare'&&request.reusable===true);
  assert.match(request.jobId,/^gh_[0-9]{1,20}_[0-9]{1,5}_[a-f0-9]{32}$/);
  assert.match(request.sha,sha);assert.match(request.candidateDigest,digest);
  for(const key of ['projectId','environmentId','gameServiceId','workerServiceId'])assert.match(request[key],uuid);
@@ -133,6 +134,13 @@ export function checkJobReport(report,expected){
   assert.equal(report.restoredCopy.restoredDatabase,expected.copy);assert.equal(report.restoredCopy.restoredHost,expected.restoreHost);
   assert.match(report.restoredCopy.sha256??'',digest);assert.match(report.restoreClusterDigest??'',digest);
   assert.notEqual(report.sourceClusterDigest,report.restoreClusterDigest,'Restore target must be a different PostgreSQL cluster.');
+  if(expected.reusable===true){
+   assert.match(report.rehearsal?.sourceState??'',digest);
+   const copy=report.rehearsal.copyIdentity;
+   assert.equal(copy.name,expected.copy);assert.equal(copy.clusterDigest,report.restoreClusterDigest);
+   assert.match(copy.oid,/^[1-9][0-9]{0,9}$/);assert.match(copy.owner,/^[a-zA-Z0-9_-]{1,63}$/);
+   if(report.verifiedCopyIdentity)assert.equal(copy.oid,report.verifiedCopyIdentity.oid);
+  }
  }else{
   assert.equal(report.schemaHead,'055_achievement_gold_lookup.sql');assert.equal(report.active_bots,450+(report.population?.activeAddedBots??0));assert.equal(report.initialized,true);
  }

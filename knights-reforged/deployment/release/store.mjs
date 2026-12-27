@@ -4,6 +4,12 @@ import assert from 'node:assert/strict';
 import {S3Client,PutObjectCommand,GetObjectCommand} from '@aws-sdk/client-s3';
 import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
 import {grantLifetimeSeconds,httpsOrigin} from './protocol.mjs';
+export async function claimRehearsal(client,bucket,key,receipt){
+ assert.match(key,/^kingdom-releases\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/promotion-claim\.json$/);
+ const result=await client.send(new PutObjectCommand({Bucket:bucket,Key:key,IfNoneMatch:'*',
+  ContentType:'application/json',Body:JSON.stringify(receipt)}),{abortSignal:AbortSignal.timeout(15000)});
+ assert.ok(result.$metadata.httpStatusCode>=200&&result.$metadata.httpStatusCode<300,'Rehearsal claim was not accepted.');
+}
 export function recoveryStore(env=process.env){
  const endpoint=httpsOrigin(env.KINGDOM_BACKUP_ENDPOINT);
  assert.match(env.KINGDOM_BACKUP_BUCKET??'',/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/);
@@ -15,6 +21,7 @@ export function recoveryStore(env=process.env){
   credentials:{accessKeyId:env.KINGDOM_BACKUP_ACCESS_KEY_ID,secretAccessKey:env.KINGDOM_BACKUP_SECRET_ACCESS_KEY},
   requestChecksumCalculation:'WHEN_REQUIRED',responseChecksumValidation:'WHEN_REQUIRED',maxAttempts:2});
  return {
+  claimRehearsal:(key,receipt)=>claimRehearsal(client,env.KINGDOM_BACKUP_BUCKET,key,receipt),
   async grant(key,method,scope){
    assert.match(key,/^kingdom-releases\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/(?:realm\.dump\.age|prepare\.json|verify\.json)$/);
    assert.ok(['PUT','GET'].includes(method));
