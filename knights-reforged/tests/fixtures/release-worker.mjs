@@ -67,6 +67,11 @@ const source={
    if(sql==='SELECT EXISTS(SELECT 1 FROM account_erasures) AS recorded'){record('source-erasure-status');return {rows:[{recorded:mode==='later_erasure_missing_guard'}]};}
    if(sql==='SELECT EXISTS(SELECT 1 FROM abandoned_kingdoms) OR EXISTS(SELECT 1 FROM graveyard_operations) AS recorded'){record('source-world-population');return {rows:[{recorded:mode.startsWith('world_')||mode==='later_world_missing_key'}]};}
    if(sql.includes('FROM accounts')&&sql.includes('pg_control_system()')){record('source-status');return {rows:[status]};}
+   if(request.reusable===true){
+    if(sql==="SET LOCAL statement_timeout='5s'; SET LOCAL search_path=public,pg_catalog; SET LOCAL TIME ZONE 'UTC'"){record('source-epoch-settings');return {rows:[]};}
+    if(sql.includes('AS bot_registry')){record('source-recovery-epoch');return {rows:[{cluster:status.clusterId,migrations:[{name:status.schemaHead}]}]};}
+    if(sql==="SELECT to_regclass('expansion_bot_cohorts') AS installed"){record('source-epoch-population');return {rows:[{installed:null}]};}
+   }
    return block();
   },release(){record('source-release');}
  };},async end(){record('source-close');}

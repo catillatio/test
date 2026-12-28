@@ -17,11 +17,12 @@ const env={PATH:process.env.PATH,NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1'
  APP_ORIGIN:'https://realm.fixture.invalid',KINGDOM_BACKUP_ORIGIN:'https://recovery.fixture.invalid',
  DATABASE_URL:'postgres://fixture:fixture@game-db.railway.internal/railway',KINGDOM_RESTORE_DATABASE_URL:'postgres://fixture:fixture@verify-db.railway.internal/railway'};
 let number=0;
-function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0,lifetimeMs=requestLifetimeMs(jobMode)}={}){
+function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0,lifetimeMs=requestLifetimeMs(jobMode),reusable=false}={}){
  const jobId='gh_123_1_'+'a'.repeat(32),created=Date.now()-requestAgeMs;
  const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+lifetimeMs).toISOString(),
   projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[3],sourceHost:'game-db.railway.internal',sourceDatabase:'railway',restoreHost:'verify-db.railway.internal',
-  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created,jobMode),backupGet:grant(created,jobMode),reportPut:grant(created,jobMode)}};
+  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created,jobMode),backupGet:grant(created,jobMode),reportPut:grant(created,jobMode)},
+  ...(reusable?{reusable:true}:{})};
  const trace=join(folder,'trace-'+number++),forbidden=trace+'-forbidden';writeFileSync(trace,'');
  const result=spawnSync(process.execPath,['--import',preload,fileURLToPath(worker)],{env:{...env,FIXTURE_MODE:mode,FIXTURE_WORKER_URL:worker.href,FIXTURE_TRACE:trace,FIXTURE_FORBIDDEN:forbidden,
   KINGDOM_RELEASE_JOB_REQUEST:Buffer.from(JSON.stringify(request)).toString('base64url'),...overrides},encoding:'utf8',timeout:15000});
@@ -48,6 +49,18 @@ const source=['source-pool','source-connect','source-read-only','source-status',
 const prerequisites=['restore-pool','restore-connect','temporary-directory','cluster-query','advisory-lock','copy-check','storage-check'];
 const cleanup=['temporary-cleanup','advisory-unlock','restore-release','restore-close'];
 const suffix='. No promotion is authorized; credentials and provider output are withheld.\n';
+test('recorded rehearsal completes the read-only source recovery epoch before recovery allocation',()=>{
+ const result=run('pool_failure',{reusable:true});
+ assert.deepEqual(result.timings.map(({phase,event})=>[phase,event]),[
+  ['read-only-source-status','start'],['read-only-source-status','complete'],
+  ['source-recovery-epoch','start'],['source-recovery-epoch','complete']
+ ]);
+ assert.deepEqual(result.trace,[...source,'source-pool','source-connect','source-read-only','source-epoch-settings',
+  'source-recovery-epoch','source-epoch-population','source-rollback','source-release','source-close','restore-pool']);
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'Private release verification failed at independent-verification-database-connection'+suffix);
+});
+
 for(const [mode,substage,last,tail]of[
  ['pool_failure','database-connection','restore-pool',[]],
  ['connection_failure','database-connection','restore-connect',['restore-close']],
