@@ -38,7 +38,11 @@ export async function prepareRollbackCommand(){
   +'const guard=await import("data:text/javascript;base64,"+bytes.toString("base64"));'
   +'await guard.runRollbackGuard(createHash("sha256").update(bytes).digest("hex"));'
   +'}catch{console.error("Read-only code rollback admission failed.");process.exit(1);}';
- const command=`node --input-type=module -e '${script}'`;
- assert.ok(Buffer.byteLength(command)<=32*1024,'The inline rollback command exceeds its size budget.');
+ // The bootstrap is one literal argv token with either direct execution or
+ // shell tokenization. The provider does not have to interpret shell quotes.
+ const argument=encodeURIComponent(script).replace(/[!'()*]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase());
+ assert.match(argument,/^[A-Za-z0-9._~%-]+$/);
+ const command=`node --import=data:text/javascript,${argument} --input-type=module -e 0`;
+ assert.ok(Buffer.byteLength(command)<24_000,'The inline rollback command exceeds its size budget.');
  return {command,guardDigest};
 }

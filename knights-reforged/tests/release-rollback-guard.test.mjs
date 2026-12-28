@@ -66,9 +66,11 @@ test('only fresh separately signed rollback evidence binds the exact old image, 
 test('rollback command embeds the exact deterministic guard and only old-image or builtin imports',async()=>{
  const {command,guardDigest}=await prepareRollbackCommand();
  assert.deepEqual(await prepareRollbackCommand(),{command,guardDigest});
- assert.match(command,/^node --input-type=module -e '[^'\n]+'$/);
- assert.ok(Buffer.byteLength(command)<32*1024);
- const payload=/Buffer\.from\("([A-Za-z0-9+/=]+)","base64"\)/.exec(command)?.[1];
+ const directCommand=/^node --import=data:text\/javascript,([A-Za-z0-9._~%-]+) --input-type=module -e 0$/.exec(command);
+ assert.ok(directCommand);
+ assert.ok(Buffer.byteLength(command)<24_000);
+ const script=decodeURIComponent(directCommand[1]);
+ const payload=/Buffer\.from\("([A-Za-z0-9+/=]+)","base64"\)/.exec(script)?.[1];
  assert.ok(payload);
  const body=gunzipSync(Buffer.from(payload,'base64')).toString('utf8');
  assert.equal(createHash('sha256').update(body).digest('hex'),guardDigest);
@@ -78,7 +80,7 @@ test('rollback command embeds the exact deterministic guard and only old-image o
  for(const source of modules)for(const match of source.matchAll(/^import .+ from "([^"]+)";/gm)){
   assert.match(match[1],/^(?:file:\/\/\/app\/(?:dist|deployment)\/|node:|data:text\/javascript;base64,)/);
  }
- assert.doesNotMatch(command,/SECRET|DATABASE_URL|https:\/\//);
+ assert.doesNotMatch(script,/SECRET|DATABASE_URL|https:\/\//);
 });
 
 test('old privacy verifier receives only read-only PostgreSQL sessions',async()=>{

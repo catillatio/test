@@ -3,7 +3,9 @@ import {railwayClient} from './registrar-config.mjs';
 import {uuid} from './protocol.mjs';
 
 export const logicalWorkerLimits=Object.freeze({vCPUs:2,memoryGB:8});
-export const logicalCostCeiling=0.54;
+// The one-time estimate approval applies only to the isolated Gabe profile.
+// `run.mjs` admits this logical backup path only for that exact release tree.
+export const logicalCostCeiling=1;
 const monthMinutes=30*24*60;
 const compute=(limits,minutes)=>(limits.vCPUs*20+limits.memoryGB*10)*minutes/monthMinutes;
 // RailQL showed $0.131 of RAM above the pre-dump baseline during the
