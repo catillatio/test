@@ -59,7 +59,7 @@ on:
         type: boolean
         default: false
       application_only:
-        description: 'Compatible image promotion only. Reviewed JSON binds the rollback baseline, live schema, independent archive receipt and fresh native snapshot.'
+        description: 'Compatible image promotion only. JSON binds the rollback baseline, live schema and authenticated restore. Select native snapshot IDs or the exact gabe-recovery-v1 logical profile.'
         type: string
         default: ''
 permissions:
@@ -401,6 +401,7 @@ jobs:
       KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
       KINGDOM_APPLICATION_ONLY: ${{ inputs.application_only }}
       KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
+      KINGDOM_GABE_ROLLBACK_DEPLOYMENT: ${{ vars.KINGDOM_GABE_ROLLBACK_DEPLOYMENT }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         timeout-minutes: 3
@@ -463,9 +464,20 @@ jobs:
           KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
         run: node knights-reforged/deployment/release/run.mjs prepare
+      - name: Take and independently export the fresh Gabe logical backup
+        if: inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'
+        timeout-minutes: 40
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ secrets.KINGDOM_BACKUP_ACCESS_KEY_ID }}
+          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
+          KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
+        run: node knights-reforged/deployment/release/run.mjs logical
       - name: Retain encrypted recovery backup before any deployment
         id: backup
-        if: inputs.rehearsal == '' && inputs.application_only == ''
+        if: inputs.rehearsal == '' && (inputs.application_only == '' || fromJSON(inputs.application_only).profile == 'gabe-recovery-v1')
         timeout-minutes: 6
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -478,7 +490,7 @@ jobs:
           retention-days: 90
           if-no-files-found: error
       - name: Verify exact uploaded recovery receipt is visible through authenticated GitHub API
-        if: inputs.rehearsal == '' && inputs.application_only == ''
+        if: inputs.rehearsal == '' && (inputs.application_only == '' || fromJSON(inputs.application_only).profile == 'gabe-recovery-v1')
         timeout-minutes: 2
         run: node knights-reforged/deployment/release/wait-recovery-artifact.mjs
         env:
@@ -486,7 +498,7 @@ jobs:
           KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
           KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
       - name: Independently download and verify retained recovery artifact
-        if: inputs.rehearsal == '' && inputs.application_only == ''
+        if: inputs.rehearsal == '' && (inputs.application_only == '' || fromJSON(inputs.application_only).profile == 'gabe-recovery-v1')
         timeout-minutes: 6
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -578,6 +590,8 @@ jobs:
         timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
+          KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
+          KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
           KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}

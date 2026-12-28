@@ -320,7 +320,7 @@ export async function verifyImageDeployment(deploymentId,target,reference,{api}=
  assert.ok(d.meta&&typeof d.meta==='object'&&!Array.isArray(d.meta));assert.equal(d.meta.image,reference);
  assert.ok(['WAITING','QUEUED','INITIALIZING','BUILDING','DEPLOYING','SUCCESS'].includes(d.status));return d;
 }
-export async function deployImage(settings,approval,values,{token,api=railwayClient(token),wait=delay,log=()=>{},now=Date.now,credentials,verifyProtectedHead}={}){
+export async function deployImage(settings,approval,values,{token,api=railwayClient(token),wait=delay,log=()=>{},now=Date.now,credentials,verifyProtectedHead,verifyBeforeMutation}={}){
  const definition=checkImageCandidate(approval.candidate,{sourceSha:settings.sha});
  assert.equal(credentials!==undefined,(settings.registrySetup??'preconfigured')==='install-read-only');if(credentials)checkCredentials(credentials);
  const target={projectId:settings.projectId,environmentId:settings.environmentId,serviceId:settings.gameServiceId};for(const id of Object.values(target))assert.match(id,uuid);
@@ -335,6 +335,7 @@ export async function deployImage(settings,approval,values,{token,api=railwayCli
    assert.ok(now()<settings.rehearsalAdmissionDeadline,'Rehearsal is too stale to queue the pre-deploy check.');
   }
  };
+ if(verifyBeforeMutation)await verifyBeforeMutation();
  checkFreshness();
  const patchValue={services:{[target.serviceId]:{...(credentials?{deploy:{registryCredentials:credentials}}:{}),variables:Object.fromEntries(imageReleaseKeys.map(k=>[k,{value:values[k]}]))}}};
  // Merge preserves any competing edit; the strict post-stage scope check then

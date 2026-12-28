@@ -39,10 +39,10 @@ export function checkImageConfiguration(info,definition){
  for(const entry of info.Config.Env)assert.doesNotMatch(entry,/^(?:DATABASE_URL|RAILWAY_TOKEN|GH_TOKEN|GITHUB_TOKEN|[^=]*(?:PASSWORD|SECRET|SIGNING_KEY|BACKUP_PROOF))=/i);
  return info;
 }
-export function command(executable,args,{input,timeout=120000,maxBuffer=2000000,trim=true}={}){
+export function command(executable,args,{input,timeout=120000,maxBuffer=2000000,trim=true,encoding='utf8'}={}){
  return new Promise((resolve,reject)=>{
   const env={...process.env};for(const k of Object.keys(env))if(/TOKEN|SECRET|PASSWORD|PRIVATE_KEY|SIGNING_KEY|ACCESS_KEY|DATABASE_URL|BACKUP_PROOF/i.test(k))delete env[k];
-  const task=execFile(executable,args,{env,encoding:'utf8',timeout,maxBuffer},(error,stdout)=>error?reject(new Error('Image command rejected.')):resolve(trim?stdout.trim():stdout));
+  const task=execFile(executable,args,{env,encoding,timeout,maxBuffer},(error,stdout)=>error?reject(new Error('Image command rejected.')):resolve(trim?stdout.trim():stdout));
   task.stdin.on('error',()=>reject(new Error('Image command input rejected.')));
   if(input===undefined)task.stdin.end();else task.stdin.end(input);
  });

@@ -96,6 +96,22 @@ test('official S3 signing binds conditional uploads, exact object keys and one-h
   await assert.rejects(store.grant('../other.dump','PUT','prepare'));
  }finally{store.close();}
 });
+test('logical grants cover only the fresh archive and its report without permitting overwrite',async()=>{
+ const store=recoveryStore({KINGDOM_BACKUP_ENDPOINT:'https://storage.example',KINGDOM_BACKUP_BUCKET:'realm-backups',KINGDOM_BACKUP_REGION:'auto',KINGDOM_BACKUP_ACCESS_KEY_ID:'fixture-only',KINGDOM_BACKUP_SECRET_ACCESS_KEY:'fixture-only'});
+ try{
+  const prefix='kingdom-releases/'+valid.GITHUB_SHA+'/'+jobId+'/';
+  for(const file of ['logical.json','realm.dump.age']){
+   const put=new URL(await store.grant(prefix+file,'PUT','logical'));
+   const get=new URL(await store.grant(prefix+file,'GET','logical'));
+   assert.equal(put.pathname,get.pathname);
+   assert.equal(put.searchParams.get('X-Amz-SignedHeaders'),'host;if-none-match');
+   assert.equal(put.searchParams.get('X-Amz-Expires'),String(grantLifetimeSeconds('logical')));
+  }
+  await assert.rejects(store.grant(prefix+'prepare.json','PUT','logical'));
+  await assert.rejects(store.grant(prefix+'logical.json','PUT','prepare'));
+  await assert.rejects(store.grant(prefix+'logical.json','GET','export'));
+ }finally{store.close();}
+});
 test('all transfer helpers reject plaintext transport before opening any file or network request',async()=>{
  await assert.rejects(putFile('http://example.invalid','missing'));await assert.rejects(putReport('http://example.invalid',{}));await assert.rejects(getFile('http://example.invalid','missing',{}));await assert.rejects(getReport('http://example.invalid'));
 });

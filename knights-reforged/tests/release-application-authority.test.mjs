@@ -29,6 +29,12 @@ test('application-only dispatch is exclusive, owner-authorized, and binds a dige
   {snapshotId:'not-a-snapshot'},{unexpected:true}]){
   assert.throws(()=>applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify({...input,...change})}));
  }
+ const {snapshotId:oldSnapshot,volumeId:oldVolume,volumeInstanceId:oldInstance,...common}=input;
+ const gabe={...common,profile:'gabe-recovery-v1'};
+ assert.deepEqual(applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify(gabe)}),gabe);
+ for(const invalid of [{...input,profile:gabe.profile},{...gabe,profile:'any-auth-change'},common]){
+  assert.throws(()=>applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify(invalid)}));
+ }
 });
 
 function nativeBackup(){

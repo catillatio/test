@@ -19,7 +19,8 @@ import {deployImage,preflightImageTarget,verifyImageDeployment} from './image-de
 import {railwayClient} from './registrar-config.mjs';
 import {currentProtectedHead,loadRehearsal,readinessWindowMs,recordsRehearsal,reuseInputs} from './rehearsal.mjs';
 import {applicationInputs,readApplicationBackup,readApplicationRecovery} from './application-authority.mjs';
-import {applicationAdmissionMs,applicationProofProtocol,checkApplicationDiff,checkApplicationProof,recoveryMaxAgeMs,snapshotMaxAgeMs} from './application-policy.mjs';
+import {applicationAdmissionMs,applicationProofProtocol,checkApplicationDiff,checkApplicationProof,checkGabeTree,gabeProductPaths,gabeRecoveryProfile,recoveryMaxAgeMs,snapshotMaxAgeMs} from './application-policy.mjs';
+import {waitForRecoveryArtifact} from './wait-recovery-artifact.mjs';
 
 const base=new URL('../../',import.meta.url).pathname;
 const failureCategories=new WeakMap();
@@ -47,18 +48,23 @@ function command(executable,args,{cwd=base}={}){
 async function main(){
  const startedAt=Date.now();
  process.umask(0o077);
- const mode=process.argv[2];assert.ok(['prepare','promote','application'].includes(mode));
+ const mode=process.argv[2];assert.ok(['prepare','promote','application','logical'].includes(mode));
  const settings=releaseInputs(process.env);
  const reuse=reuseInputs(process.env);
  const record=recordsRehearsal(process.env);
  const application=applicationInputs(process.env);
- assert.equal(Boolean(application),mode==='application');
+ assert.equal(Boolean(application),mode==='application'||mode==='logical');
+ const gabe=application?.profile===gabeRecoveryProfile;
+ if(mode==='logical')assert.ok(gabe);
  assert.ok(!reuse||(mode==='promote'&&settings.gameTransport==='oci-image-v1'));
  assert.ok(!record||(mode==='prepare'&&settings.gameTransport==='oci-image-v1'));
  assert.ok(process.env.RAILWAY_TOKEN&&!process.env.RAILWAY_API_TOKEN,'Use the dedicated project/environment token.');
- const privateKey=createPrivateKey(process.env.KINGDOM_RELEASE_SIGNING_KEY);
- assert.equal(privateKey.asymmetricKeyType,'ed25519');
- assert.deepEqual(createPublicKey(privateKey).export({type:'spki',format:'der'}),createPublicKey(process.env.KINGDOM_RELEASE_VERIFY_KEY).export({type:'spki',format:'der'}),'Release signing and verification keys differ.');
+ let privateKey;
+ if(mode!=='logical'){
+  privateKey=createPrivateKey(process.env.KINGDOM_RELEASE_SIGNING_KEY);
+  assert.equal(privateKey.asymmetricKeyType,'ed25519');
+  assert.deepEqual(createPublicKey(privateKey).export({type:'spki',format:'der'}),createPublicKey(process.env.KINGDOM_RELEASE_VERIFY_KEY).export({type:'spki',format:'der'}),'Release signing and verification keys differ.');
+ }
  let image,imageTargetDigest,registrySetup,imageTarget,baseline;
  if(settings.gameTransport==='oci-image-v1')image=await during('IMAGE_CANDIDATE_VERIFICATION',async()=>{
   const approval=JSON.parse(await readFile(join(process.env.RUNNER_TEMP,'verified-image-candidate.json'),'utf8'));
@@ -73,7 +79,7 @@ async function main(){
   assert.match(target.runningTargetDigest,/^[a-f0-9]{64}$/);imageTargetDigest=target.runningTargetDigest;
   if(mode==='prepare')assert.ok(target.expiresAt>Date.now());
   else{
-   await authenticateImage(approval,process.env);
+   if(mode!=='logical')await authenticateImage(approval,process.env);
    // The original preflight identifies the unchanged baseline. A long recovery
    // may outlive its lease. Authenticate the same target again before signing;
    // deployImage still re-reads and compares it at the mutation boundary.
@@ -83,7 +89,7 @@ async function main(){
   }
   return approval;
  });
- const store=application?undefined:recoveryStore(),out=process.env.GITHUB_WORKSPACE+'/.release-artifacts';
+ const store=application&&mode!=='logical'?undefined:recoveryStore(),out=process.env.GITHUB_WORKSPACE+'/.release-artifacts';
  await mkdir(out,{recursive:true,mode:0o700});
  const railwayArgs=['--project',settings.projectId,'--environment',settings.environmentId];
  const deploy=async(service,root=process.env.GITHUB_WORKSPACE)=>{
@@ -96,17 +102,19 @@ async function main(){
   const apply=()=>command('railway',['variable','set',...railwayArgs,'--service',service,'--skip-deploys',...Object.entries(values).map(([key,value])=>key+'='+value)]);
   await during(service===settings.workerServiceId?'WORKER_VARIABLE_STAGING':'GAME_VARIABLE_STAGING',apply);
  };
- async function requestJob(jobMode){
+ async function requestJob(jobMode,expectedRecovery){
   const jobId=settings.id+'_'+randomBytes(16).toString('hex'),prefix='kingdom-releases/'+settings.sha+'/'+jobId+'/';
   const reportKey=prefix+jobMode+'.json',backupKey=prefix+'realm.dump.age';
   const reportPut=await store.grant(reportKey,'PUT',jobMode),reportGet=await store.grant(reportKey,'GET',jobMode);
-  const urls={reportPut,...(jobMode==='prepare'?{backupPut:await store.grant(backupKey,'PUT',jobMode),backupGet:await store.grant(backupKey,'GET',jobMode)}:{})};
+  const exporting=jobMode==='prepare'||jobMode==='logical';
+  const urls={reportPut,...(exporting?{backupPut:await store.grant(backupKey,'PUT',jobMode),backupGet:await store.grant(backupKey,'GET',jobMode)}:{})};
   const fingerprint=await candidateDigest(),createdAt=Date.now(),expiresAt=createdAt+requestLifetimeMs(jobMode);
-  if(jobMode==='prepare')await during('BACKUP_RESTORE_VERIFICATION',()=>{
+  if(exporting)await during('BACKUP_RESTORE_VERIFICATION',()=>{
    assert.ok(createdAt-startedAt<releaseBudget.controllerSetupMs,'Controller preparation setup deadline reached.');
   });
   const reusable=jobMode==='prepare'&&record;
   const request=checkRequest({protocol,mode:jobMode,jobId,sha:settings.sha,candidateDigest:fingerprint,...(reusable?{reusable:true}:{}),
+   ...(expectedRecovery?{expectedSourceState:expectedRecovery.sourceState,expectedSourceClusterDigest:expectedRecovery.sourceClusterDigest}:{}),
    createdAt:new Date(createdAt).toISOString(),expiresAt:new Date(expiresAt).toISOString(),
    projectId:settings.projectId,environmentId:settings.environmentId,gameServiceId:settings.gameServiceId,workerServiceId:settings.workerServiceId,
    sourceHost:settings.sourceHost,sourceDatabase:settings.sourceDatabase,restoreHost:settings.restoreHost,
@@ -131,7 +139,7 @@ async function main(){
    }
    await cp(join(base,'deployment/release/Dockerfile'),join(bundle,'Dockerfile'),{errorOnExist:true,force:false});
    await during('BACKUP_RESTORE_VERIFICATION',()=>{
-    const latestStart=jobMode==='prepare'?createdAt+backupDumpWindowMs:deadline-releaseBudget.receiptMs-releaseBudget.verifyCleanupMs;
+    const latestStart=exporting?createdAt+backupDumpWindowMs:deadline-releaseBudget.receiptMs-releaseBudget.verifyCleanupMs;
     assert.ok(Date.now()<latestStart,'Private verification startup deadline reached.');
    });
    deploymentId=await deploy(settings.workerServiceId,bundle);
@@ -146,9 +154,57 @@ async function main(){
   });
   return {request,report,backupKey};
  }
+ async function applicationRecovery(){
+  assert.equal(registrySetup,'preconfigured');
+  assert.equal(baseline.source.image,application.baselineImage);
+  const variable=name=>baseline.releaseVariables[name]?.value;
+  assert.equal(variable('KINGDOM_RELEASE_SHA'),application.baselineSha);
+  assert.equal(variable('KINGDOM_RELEASE_IMAGE_REFERENCE'),application.baselineImage);
+  if(gabe){
+   const [active]=JSON.parse(baseline.baseline).activeDeployments;
+   assert.equal(process.env.KINGDOM_GABE_ROLLBACK_DEPLOYMENT,active.id,'The exact running deployment needs qualified code-only rollback.');
+  }
+  // A historical signature identifies the rollback image without authorizing
+  // another deployment of that image. The current admission is separate.
+  const previous=readSignedProof(variable('KINGDOM_RELEASE_BACKUP_PROOF'),process.env.KINGDOM_RELEASE_VERIFY_KEY);
+  assert.ok(['kingdom-release-proof-v3',applicationProofProtocol].includes(previous.protocol));
+  assert.equal(previous.sha,application.baselineSha);
+  const priorImage=previous.image.candidate;
+  checkImageApproval(previous.image,{sourceSha:application.baselineSha,candidate:previous.candidateDigest,
+   reference:application.baselineImage,digest:priorImage.manifestDigest,identity:priorImage.identity});
+  const rollbackManifest=await registryClient(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN).manifest(priorImage.manifestDigest);
+  assert.equal(rollbackManifest.value.config.digest,priorImage.configDigest);
+  for(const key of ['projectId','environmentId','gameServiceId','sourceHost','sourceDatabase'])assert.equal(previous[key],settings[key]);
+  const health=await fetch(settings.origin+'/healthz',{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)});
+  assert.equal(health.status,200);const status=await health.json();assert.equal(status.status,'ready');assert.equal(status.commit,application.baselineSha);
+  await imageCommand('git',['merge-base','--is-ancestor',application.baselineSha,settings.sha]);
+  if(gabe)checkGabeTree(application.baselineSha,await imageCommand('git',['ls-tree','-rz',settings.sha,'--',...gabeProductPaths],{trim:false,encoding:'buffer',maxBuffer:1024*1024}));
+  else checkApplicationDiff(await imageCommand('git',['diff','--name-status','-z','--no-renames',application.baselineSha,settings.sha,'--'],{trim:false}));
+  await currentProtectedHead(process.env);
+  return readApplicationRecovery(application,settings,process.env);
+ }
+ async function retainedLogical(){
+  const artifact=await waitForRecoveryArtifact(process.env);
+  const folder=process.env.RUNNER_TEMP+'/verified-backup';
+  const retained=await readFile(folder+'/backup-manifest.json');
+  assert.ok(retained.equals(await readFile(out+'/backup-manifest.json')),'Retained logical backup manifest differs from the independently exported report.');
+  const {request,report,backupKey}=JSON.parse(retained);
+  assert.equal(request.mode,'logical');assert.ok(request.jobId.startsWith(settings.id+'_'));
+  for(const key of ['sha','projectId','environmentId','gameServiceId','workerServiceId','sourceHost','sourceDatabase','restoreHost','origin'])assert.equal(request[key],settings[key]);
+  assert.equal(Object.hasOwn(request,'urls'),false);
+  assert.equal(request.candidateDigest,await candidateDigest());
+  assert.equal(request.backupRecipient,process.env.KINGDOM_BACKUP_RECIPIENT);
+  assert.equal(backupKey,'kingdom-releases/'+settings.sha+'/'+request.jobId+'/realm.dump.age');
+  checkJobReport(report,request);
+  assert.deepEqual(await fileDigest(folder+'/realm.dump.age'),{sha256:report.backup.encryptedSha256,bytes:report.backup.encryptedBytes});
+  return {backupArtifactId:String(artifact.id),backupArtifactDigest:artifact.digest,jobId:request.jobId,expiresAt:new Date(artifact.expires_at).toISOString(),
+   capturedAt:report.logical.capturedAt,sourceState:report.logical.sourceState,sourceClusterDigest:report.sourceClusterDigest,recipient:report.backup.recipient,
+   plaintextSha256:report.backup.sha256,ciphertextSha256:report.backup.encryptedSha256,plaintextBytes:report.backup.bytes,ciphertextBytes:report.backup.encryptedBytes};
+ }
  try{
-  if(mode==='prepare'){
-   const {request,report,backupKey}=await requestJob('prepare');
+  if(mode==='prepare'||mode==='logical'){
+   const evidence=mode==='logical'?await during('RECOVERY_PROOF_PREPARATION',applicationRecovery):undefined;
+   const {request,report,backupKey}=await requestJob(mode,evidence?.recovery);
    await during('BACKUP_RESTORE_VERIFICATION',async()=>{
     const deadline=Date.now()+releaseBudget.controllerExportMs,signal=AbortSignal.timeout(releaseBudget.controllerExportMs);
     const grant=await store.grant(backupKey,'GET','export');
@@ -162,43 +218,25 @@ async function main(){
     await writeFile(out+'/backup-manifest.json',JSON.stringify({request:publicRequest,report,backupKey},null,2),{signal});
     assert.ok(Date.now()<deadline,'Controller evidence handoff deadline reached.');
    });
-   console.log('Encrypted recovery independently exported and verified; isolated restored-copy migration/replay passed.');
+   console.log(mode==='logical'?'Fresh logical backup independently exported and verified.':'Encrypted recovery independently exported and verified; isolated restored-copy migration/replay passed.');
    return;
   }
-  let checkedSnapshot;
+  let checkedSnapshot,logical;
   const {request,report,proof,rehearsalAdmissionDeadline}=await during('RECOVERY_PROOF_PREPARATION',async()=>{
    if(application){
-    assert.equal(registrySetup,'preconfigured');
-    assert.equal(baseline.source.image,application.baselineImage);
-    const variable=name=>baseline.releaseVariables[name]?.value;
-    assert.equal(variable('KINGDOM_RELEASE_SHA'),application.baselineSha);
-    assert.equal(variable('KINGDOM_RELEASE_IMAGE_REFERENCE'),application.baselineImage);
-    // A historical signature identifies the rollback image. Only the new
-    // proof authorizes this release and must pass current freshness checks.
-    const previous=readSignedProof(variable('KINGDOM_RELEASE_BACKUP_PROOF'),process.env.KINGDOM_RELEASE_VERIFY_KEY);
-    assert.ok(['kingdom-release-proof-v3',applicationProofProtocol].includes(previous.protocol));
-    assert.equal(previous.sha,application.baselineSha);
-    const priorImage=previous.image.candidate;
-    checkImageApproval(previous.image,{sourceSha:application.baselineSha,candidate:previous.candidateDigest,
-     reference:application.baselineImage,digest:priorImage.manifestDigest,identity:priorImage.identity});
-    const rollbackManifest=await registryClient(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN).manifest(priorImage.manifestDigest);
-    assert.equal(rollbackManifest.value.config.digest,priorImage.configDigest);
-    for(const key of ['projectId','environmentId','gameServiceId','sourceHost','sourceDatabase'])assert.equal(previous[key],settings[key]);
-    const health=await fetch(settings.origin+'/healthz',{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)});
-    assert.equal(health.status,200);const status=await health.json();assert.equal(status.status,'ready');assert.equal(status.commit,application.baselineSha);
-    await imageCommand('git',['merge-base','--is-ancestor',application.baselineSha,settings.sha]);
-    checkApplicationDiff(await imageCommand('git',['diff','--name-status','-z','--no-renames',application.baselineSha,settings.sha,'--'],{trim:false}));
-    await currentProtectedHead(process.env);
-    const recovered=await readApplicationRecovery(application,settings,process.env);
-    checkedSnapshot=await readApplicationBackup(application,settings,process.env);
+    const recovered=await applicationRecovery();
+    if(gabe)logical=await retainedLogical();
+    else checkedSnapshot=await readApplicationBackup(application,settings,process.env);
     const issued=Date.now();
-    const expires=Math.min(issued+applicationAdmissionMs,Date.parse(checkedSnapshot.createdAt)+snapshotMaxAgeMs,
+    const expires=Math.min(issued+applicationAdmissionMs,Date.parse(logical?.capturedAt??checkedSnapshot.createdAt)+snapshotMaxAgeMs,
      Date.parse(recovered.recovery.createdAt)+recoveryMaxAgeMs);
     const authorization={protocol:applicationProofProtocol,image,repository:'catillatio/test',branch:'release/production',approvalEnvironment:'production',
      ...Object.fromEntries(['sha','projectId','environmentId','gameServiceId','sourceHost','sourceDatabase','origin'].map(key=>[key,settings[key]])),
      candidateDigest:await candidateDigest(),issuedAt:new Date(issued).toISOString(),expiresAt:new Date(expires).toISOString(),
-     application:{baselineSha:application.baselineSha,baselineImage:application.baselineImage,schemaDigest:application.schemaDigest,snapshot:checkedSnapshot,
+     application:{baselineSha:application.baselineSha,baselineImage:application.baselineImage,schemaDigest:application.schemaDigest,
+      ...(logical?{profile:gabeRecoveryProfile,logical}:{snapshot:checkedSnapshot}),
       recovery:{...Object.fromEntries(['createdAt','sourceState','sourceClusterDigest','preservationSha256'].map(key=>[key,recovered.recovery[key]])),
+       ...(logical?{recipient:recovered.authentication.recipient}:{}),
        archiveId:recovered.artifactId,authenticationArtifactId:application.receiptArtifactId,archiveZipSha256:recovered.authentication.artifactZipSha256}}};
     checkApplicationProof(authorization,{KINGDOM_RELEASE_IMAGE_REFERENCE:image.candidate.reference},Date.now());
     return {proof:signProof(authorization,privateKey),rehearsalAdmissionDeadline:expires};
@@ -234,13 +272,18 @@ async function main(){
   const values={KINGDOM_AUTOMATED_RELEASES:'1',KINGDOM_RELEASE_SHA:settings.sha,KINGDOM_RESTORE_TEST_DATABASE:request?.copy??'',KINGDOM_RELEASE_BACKUP_PROOF:proof};
   let deploymentId;
   if(image){
+   const verifyEvidence=async()=>{
+    await currentProtectedHead(process.env);
+    if(logical){
+     const artifact=await waitForRecoveryArtifact(process.env);
+     assert.equal(String(artifact.id),logical.backupArtifactId);assert.equal(artifact.digest,logical.backupArtifactDigest);
+     assert.equal(new Date(artifact.expires_at).toISOString(),logical.expiresAt);
+    }else if(application)assert.deepEqual(await readApplicationBackup(application,settings,process.env),checkedSnapshot,'Native snapshot changed before deployment.');
+   };
    Object.assign(values,{KINGDOM_RELEASE_ARTIFACT_KIND:'oci-image-v1',KINGDOM_RELEASE_IMAGE_REFERENCE:image.candidate.reference,KINGDOM_RELEASE_IMAGE_DIGEST:image.candidate.manifestDigest});
    deploymentId=await during('GAME_IMAGE_DEPLOYMENT',()=>deployImage({...settings,imageTargetDigest,registrySetup,rehearsalAdmissionDeadline,
     ...(reuse||application?{rollbackSourceDigest:imageTarget.rollbackSourceDigest}:{})},image,values,{credentials:imageRegistryCredentials(process.env),token:process.env.RAILWAY_TOKEN,
-     ...(reuse||application?{verifyProtectedHead:async()=>{
-      await currentProtectedHead(process.env);
-      if(application)assert.deepEqual(await readApplicationBackup(application,settings,process.env),checkedSnapshot,'Native snapshot changed before deployment.');
-     }}:{}),log:code=>console.log('IMAGE_RELEASE: '+code)}));
+     ...(reuse||application?{verifyProtectedHead:verifyEvidence}:{}),...(logical?{verifyBeforeMutation:verifyEvidence}:{}),log:code=>console.log('IMAGE_RELEASE: '+code)}));
   }else{
    await stage(settings.gameServiceId,values);deploymentId=await deploy(settings.gameServiceId);
   }
@@ -266,8 +309,14 @@ async function main(){
   if(post)await during('BACKUP_RESTORE_VERIFICATION',()=>{assert.ok(post.report.accounts>=report.accounts);assert.equal(post.report.sourceClusterDigest,report.sourceClusterDigest);});
   const login=await fetch(settings.origin+'/login',{redirect:'error',signal:AbortSignal.timeout(8000)});
   assert.equal(login.status,200);assert.ok((await login.text()).includes('Enter the realm'));
+  if(gabe){
+   const cookie=login.headers.getSetCookie().map(value=>value.split(';',1)[0]).find(value=>/^kr_session=[a-f0-9]{64}$/.test(value));
+   assert.ok(cookie,'The anonymous health session was not established.');
+   const reset=await fetch(settings.origin+'/password-reset',{headers:{cookie},redirect:'error',signal:AbortSignal.timeout(8000)});
+   assert.equal(reset.status,200);assert.match(await reset.text(),/password-reset\.js/);
+  }
   await writeFile(out+'/post-deploy.json',JSON.stringify({passed:true,sha:settings.sha,deploymentId,health:'ready',
-   ...(application?{applicationOnly:true,snapshotId:checkedSnapshot.id,recoveryAuthenticationArtifactId:application.receiptArtifactId}:{privateStatus:post.report}),anonymousLogin:200,
+   ...(application?{applicationOnly:true,...(logical?{freshBackupArtifactId:logical.backupArtifactId}:{snapshotId:checkedSnapshot.id}),recoveryAuthenticationArtifactId:application.receiptArtifactId}:{privateStatus:post.report}),anonymousLogin:200,
    ...(image?{artifactKind:'oci-image-v1',registrySetup,imageReference:image.candidate.reference,imageManifestDigest:image.candidate.manifestDigest,imageConfigDigest:image.candidate.configDigest,imageCandidateArtifactId:image.artifactId,imageCandidateArtifactDigest:image.artifactDigest}:{})},null,2));
   console.log('Exact-release health, signed pre-deploy guard, saved realm and login verified. No provisioning ran.');
  }finally{store?.close();}

@@ -8,7 +8,7 @@ import {imageDigest,imageRepository} from './image-policy.mjs';
 import {boundedBody,command} from './image.mjs';
 import {archiveDownloadURL,selectRecoveryArchive} from './rehearsal.mjs';
 import {railwayClient} from './registrar-config.mjs';
-import {recoveryMaxAgeMs,snapshotMaxAgeMs,snapshotMinRemainingMs} from './application-policy.mjs';
+import {gabeRecoveryProfile,recoveryMaxAgeMs,snapshotMaxAgeMs,snapshotMinRemainingMs} from './application-policy.mjs';
 
 const repository='catillatio/test',branch='release/production';
 const artifactLimit=65536,receiptEntry='recovery-authentication.json';
@@ -39,14 +39,16 @@ export function applicationInputs(env){
  assert.match(owner??'',/^[a-z0-9-]{1,39}$/);
  assert.equal(env.GITHUB_ACTOR?.toLowerCase(),owner);assert.equal(env.GITHUB_TRIGGERING_ACTOR?.toLowerCase(),owner);
  const input=JSON.parse(raw);
- keys(input,['baselineSha','baselineImage','schemaDigest','receiptRunId','receiptArtifactId','snapshotId','volumeId','volumeInstanceId']);
+ const common=['baselineSha','baselineImage','schemaDigest','receiptRunId','receiptArtifactId'];
+ if(input.profile===gabeRecoveryProfile)keys(input,[...common,'profile']);
+ else keys(input,[...common,'snapshotId','volumeId','volumeInstanceId']);
  assert.match(input.baselineSha,sha);assert.match(input.schemaDigest,digest);
  const prefix=imageRepository+'@';
  assert.equal(typeof input.baselineImage,'string');assert.ok(input.baselineImage.startsWith(prefix));
  assert.match(input.baselineImage.slice(prefix.length),imageDigest);
  assert.ok(matchesId(input.receiptRunId)&&matchesId(input.receiptArtifactId));
  assert.notEqual(input.receiptRunId,env.GITHUB_RUN_ID);
- for(const value of [input.snapshotId,input.volumeId,input.volumeInstanceId])assert.match(value,uuid);
+ if(input.profile===undefined)for(const value of [input.snapshotId,input.volumeId,input.volumeInstanceId])assert.match(value,uuid);
  return input;
 }
 

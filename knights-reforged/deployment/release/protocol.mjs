@@ -19,27 +19,29 @@ export const releaseBudget=Object.freeze({
 export const backupDumpWindowMs=releaseBudget.preparationMs-releaseBudget.backupExportReserveMs;
 export const recoveryObservationMs=releaseBudget.preparationMs+releaseBudget.restoreMs+releaseBudget.checkerMaxMs+
  releaseBudget.reconciliationMs+releaseBudget.cleanupMs+releaseBudget.reportMs+releaseBudget.receiptMs;
+const logicalObservationMs=releaseBudget.preparationMs+releaseBudget.cleanupMs+releaseBudget.reportMs+releaseBudget.receiptMs;
 export function restoreWindowMs(issuedAt,restoreStart,workEndsAt){
  const unusedPreparationMs=Math.max(0,issuedAt+releaseBudget.preparationMs-restoreStart);
  const checkerReserveMs=releaseBudget.checkerMaxMs+releaseBudget.reconciliationMs;
  return Math.max(0,Math.min(releaseBudget.restoreMs+unusedPreparationMs,workEndsAt-restoreStart-checkerReserveMs));
 }
 export function requestLifetimeMs(mode){
- assert.ok(['prepare','verify'].includes(mode));
- return mode==='prepare'?recoveryObservationMs+releaseBudget.headroomMs:releaseBudget.verifyMs;
+ assert.ok(['prepare','logical','verify'].includes(mode));
+ if(mode==='verify')return releaseBudget.verifyMs;
+ return (mode==='prepare'?recoveryObservationMs:logicalObservationMs)+releaseBudget.headroomMs;
 }
 export function grantLifetimeSeconds(scope){
- if(scope==='prepare'){
+ if(scope==='prepare'||scope==='logical'){
   // The first grant may be signed before controller setup completes. Preserve
   // its previous 7:30 margin and round up the one-second SigV4 timestamp.
-  return Math.ceil((releaseBudget.controllerSetupMs+requestLifetimeMs('prepare')+releaseBudget.grantHeadroomMs)/1000)+1;
+  return Math.ceil((releaseBudget.controllerSetupMs+requestLifetimeMs(scope)+releaseBudget.grantHeadroomMs)/1000)+1;
  }
  if(scope==='export')return Math.ceil((releaseBudget.controllerExportMs+releaseBudget.headroomMs)/1000)+1;
  assert.equal(scope,'verify');
  return releaseBudget.verifyGrantSeconds;
 }
 export function reportDeadline(request){
- return Date.parse(request.expiresAt)-(request.mode==='prepare'?releaseBudget.headroomMs:0);
+ return Date.parse(request.expiresAt)-(request.mode==='verify'?0:releaseBudget.headroomMs);
 }
 export function copyName(jobId){return 'kc_'+createHash('sha256').update(jobId).digest('hex').slice(0,32)+'_restore_test';}
 export function httpsOrigin(value){
@@ -67,8 +69,12 @@ export function checkGrantExpiry(url,expiresAt,scope){
   'The recovery grant must cover the request lifetime.');
 }
 export function checkRequest(request,{now=Date.now()}={}){
- assert.equal(request.protocol,protocol);assert.ok(['prepare','verify'].includes(request.mode));
+ assert.equal(request.protocol,protocol);assert.ok(['prepare','logical','verify'].includes(request.mode));
  if(request.reusable!==undefined)assert.ok(request.mode==='prepare'&&request.reusable===true);
+ for(const key of ['expectedSourceState','expectedSourceClusterDigest']){
+  if(request.mode==='logical')assert.match(request[key]??'',digest);
+  else assert.ok(!Object.hasOwn(request,key));
+ }
  assert.match(request.jobId,/^gh_[0-9]{1,20}_[0-9]{1,5}_[a-f0-9]{32}$/);
  assert.match(request.sha,sha);assert.match(request.candidateDigest,digest);
  for(const key of ['projectId','environmentId','gameServiceId','workerServiceId'])assert.match(request[key],uuid);
@@ -83,7 +89,7 @@ export function checkRequest(request,{now=Date.now()}={}){
  assert.match(request.sourceDatabase,/^[a-zA-Z0-9_-]{1,63}$/);assert.ok(!request.sourceDatabase.endsWith('_restore_test'));
  httpsOrigin(request.origin);httpsOrigin(request.backupOrigin);
  assert.match(request.backupRecipient,/^age1[a-z0-9]{58}$/);
- const keys=request.mode==='prepare'?['backupPut','backupGet','reportPut']:['reportPut'];
+ const keys=request.mode==='verify'?['reportPut']:['backupPut','backupGet','reportPut'];
  for(const key of keys){
   const url=new URL(request.urls[key]);assert.equal(url.origin,request.backupOrigin);
   assert.equal(url.protocol,'https:');assert.ok(!url.username&&!url.password&&!url.hash);
@@ -124,11 +130,20 @@ export function checkJobReport(report,expected){
  assert.match(report.workerDeploymentId??'',uuid);assert.match(report.sourceClusterDigest??'',digest);
  const expectedBots=checkPopulationEvidence(report.population);
  assert.ok(report.accounts>=expectedBots+1&&report.bots===expectedBots,'The exact populated realm was not preserved.');
- if(expected.mode==='prepare'){
+ if(expected.mode!=='verify'){
   const backup=report.backup;
   assert.match(backup.sha256,digest);assert.match(backup.encryptedSha256,digest);
   assert.ok(Number.isSafeInteger(backup.bytes)&&backup.bytes>100000&&Number.isSafeInteger(backup.encryptedBytes)&&backup.encryptedBytes>100000);
   assert.equal(backup.recipient,expected.backupRecipient);assert.equal(backup.conditionalWriteVerified,true);assert.equal(backup.exportRoundTripVerified,true);
+ }
+ if(expected.mode==='logical'){
+  assert.deepEqual(Object.keys(report.logical??{}).sort(),['capturedAt','sourceState']);
+  assert.match(expected.expectedSourceState??'',digest);assert.equal(report.logical.sourceState,expected.expectedSourceState);
+  assert.match(expected.expectedSourceClusterDigest??'',digest);assert.equal(report.sourceClusterDigest,expected.expectedSourceClusterDigest);
+  const captured=Date.parse(report.logical.capturedAt),issued=Date.parse(expected.createdAt);
+  assert.ok(Number.isFinite(captured)&&new Date(captured).toISOString()===report.logical.capturedAt&&captured>=issued&&captured<issued+backupDumpWindowMs);
+  for(const key of ['restoredCopy','restoreClusterDigest','rehearsal','verifiedCopyIdentity'])assert.ok(!Object.hasOwn(report,key));
+ }else if(expected.mode==='prepare'){
   assert.equal(report.restoredCopy.passed,true);assert.equal(report.restoredCopy.bots,expectedBots);assert.deepEqual(report.restoredCopy.population??null,report.population??null);assert.ok(report.restoredCopy.accounts>=report.accounts);
   assert.ok(report.restoredCopy.existingTablesVerified>=60);assert.equal(report.restoredCopy.migrationReplay,'unchanged');assert.equal(report.restoredCopy.liveDatabaseConnected,false);
   assert.equal(report.restoredCopy.restoredDatabase,expected.copy);assert.equal(report.restoredCopy.restoredHost,expected.restoreHost);
