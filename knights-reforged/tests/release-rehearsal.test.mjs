@@ -5,7 +5,7 @@ import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {approval,ids,proof,runtimeEnv,workflowEnv} from './fixtures/release-image.mjs';
-import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
+import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recipientInputs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {rehearsalDeadline,signProof,verifyProof} from '../deployment/release/proof.mjs';
 import {claimRehearsal} from '../deployment/release/store.mjs';
@@ -118,9 +118,22 @@ test('the native verifier accepts selectors only for a separate read-only protec
  const env={...f.env,KINGDOM_IMAGE_OPERATION:'archive-verify',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_RECORD_REHEARSAL:'false',KINGDOM_REHEARSAL:JSON.stringify(selectors)};
  assert.deepEqual(archiveInputs(env),selectors);
  for(const changed of [{GITHUB_REF:'refs/heads/main'},{GITHUB_EVENT_NAME:'push'},{GITHUB_RUN_ATTEMPT:'2'},{GITHUB_RUN_ID:selectors.runId},
-  {KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_RECORD_REHEARSAL:'true'},{KINGDOM_IMAGE_OPERATION:'image-release'},
+  {KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_RECORD_REHEARSAL:'true'},{KINGDOM_IMAGE_OPERATION:'image-release'},{KINGDOM_EXPECTED_RECIPIENT:f.input.verification.recipient},
   {KINGDOM_REHEARSAL:JSON.stringify(f.input)},{KINGDOM_REHEARSAL:JSON.stringify({...selectors,receiptId:selectors.artifactId})}]){
   assert.throws(()=>archiveInputs({...env,...changed}));
+ }
+});
+
+test('a replacement recipient can be checked before rotation only in a separate protected read-only run',()=>{
+ const f=fixture(), proposed='age1'+'q'.repeat(58);
+ const env={...f.env,KINGDOM_IMAGE_OPERATION:'archive-verify',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_RECORD_REHEARSAL:'false',KINGDOM_REHEARSAL:'',
+  KINGDOM_EXPECTED_RECIPIENT:proposed,KINGDOM_BACKUP_RECIPIENT:f.input.verification.recipient,KINGDOM_BACKUP_KEY_VERIFIED:'false'};
+ assert.equal(recipientInputs(env),proposed);
+ for(const changed of [{GITHUB_REF:'refs/heads/main'},{GITHUB_EVENT_NAME:'push'},{GITHUB_RUN_ATTEMPT:'2'},
+  {KINGDOM_IMAGE_OPERATION:'image-release'},{KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_RECORD_REHEARSAL:'true'},
+  {KINGDOM_REHEARSAL:JSON.stringify(f.input)},{KINGDOM_BACKUP_KEY_VERIFIED:'true'},{KINGDOM_BACKUP_RECIPIENT:proposed},
+  {KINGDOM_EXPECTED_RECIPIENT:'invalid'},{KINGDOM_EXPECTED_RECIPIENT:''}]){
+  assert.throws(()=>recipientInputs({...env,...changed}));
  }
 });
 
@@ -161,10 +174,15 @@ test('only the read-only Production verifier step receives the temporary recover
  assert.match(job,/permissions:\n      contents: read\n      actions: read\n    env:/);
  assert.deepEqual(workflow.match(/secrets\.KINGDOM_OWNER_AGE_IDENTITY/g),['secrets.KINGDOM_OWNER_AGE_IDENTITY']);
  assert.doesNotMatch(job,/RAILWAY_TOKEN|KINGDOM_.*(?:SIGNING_KEY|ACCESS_KEY|REGISTRY_READ_TOKEN)|upload-artifact|run\.mjs (?:prepare|promote)/);
- const verify=job.split('      - name: Authenticate the archive and perform native PostgreSQL 18 listing')[1].split('\n      - name:')[0];
+ const verify=job.split('      - name: Check the proposed recipient or verify the exact archive with PostgreSQL 18')[1].split('\n      - name:')[0];
  assert.match(verify,/secrets\.KINGDOM_OWNER_AGE_IDENTITY/);
  assert.match(verify,/\/usr\/lib\/postgresql\/18\/bin\/pg_restore/);
  assert.doesNotMatch(verify,/GH_TOKEN|github\.token/);
+ assert.match(verify,/--recipient-only "\$KINGDOM_EXPECTED_RECIPIENT"/);
+ for(const name of ['Select the exact successful rehearsal and check runner scratch','Download only the signed rehearsal eligibility receipt',
+  'Authenticate the signed eligibility and download the exact raw ZIP']){
+  assert.ok(job.includes(`      - name: ${name}\n        if: inputs.expected_recipient == ''`));
+ }
 });
 
 test('only an explicit protected non-promoting image rehearsal seals independently verified evidence',async t=>{

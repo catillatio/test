@@ -260,7 +260,26 @@ def verify_streams(archive, dump, backup, args, fd, key_path, deadline):
                     stream.close()
 
 
+def verify_recipient():
+    parser = argparse.ArgumentParser(description="Check the bound identity against a proposed public recipient.")
+    parser.add_argument("--recipient-only", dest="recipient", required=True)
+    parser.add_argument("--age-keygen", default="age-keygen")
+    args = parser.parse_args()
+    try:
+        require(RECIPIENT.fullmatch(args.recipient) is not None)
+        fd, _ = open_identity(args)
+        os.close(fd)
+        print(args.recipient)
+        return 0
+    except (Exception, KeyboardInterrupt):
+        print("VERIFICATION_FAILED KEY_BINDING_OR_RECIPIENT", file=sys.stderr)
+        return 1
+
+
 def main():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if sys.argv[1:2] == ["--recipient-only"]:
+        return verify_recipient()
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("archive", "artifact-metadata", "run-metadata", "signed-receipt",
                  "verify-key", "release-root", "source-sha", "recipient"):
@@ -269,7 +288,6 @@ def main():
         p.add_argument("--" + name, default=name)
     p.set_defaults(pg_restore="pg_restore")
     args = p.parse_args()
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     deadline = time.monotonic() + 15 * 60
     stage = "TRUSTED_ARTIFACT"
     try:

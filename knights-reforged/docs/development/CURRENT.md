@@ -6,6 +6,9 @@ The protected release workflow has a read-only archive verifier for a successful
 non-promoting rehearsal. It checks the exact GitHub ZIP, signed receipt and archive
 with [native PostgreSQL 18 tooling](../../deployment/release/verify-backup.py).
 The verification job needs a temporary Production environment identity secret.
+Before rotating the configured recipient, dispatch `archive-verify` with only
+the proposed public `expected_recipient` and both release switches off. It compares
+the bound identity without downloading an archive or proving backup readiness.
 Promotion still requires the owner's receipt dispatch and separate approval.
 
 ### Protected image rehearsal reuse — 2026-12-27 UTC

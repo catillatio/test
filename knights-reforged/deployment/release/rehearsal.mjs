@@ -54,14 +54,29 @@ function rehearsalInputs(env,extras=[]){
  return input;
 }
 
-export function archiveInputs(env){
+function archiveDispatch(env){
  assert.equal(env.GITHUB_EVENT_NAME,'workflow_dispatch');
  assert.equal(env.GITHUB_REF,'refs/heads/'+branch);
  assert.equal(env.GITHUB_RUN_ATTEMPT,'1');
  assert.equal(env.KINGDOM_IMAGE_OPERATION,'archive-verify');
  assert.equal(env.KINGDOM_IMAGE_PROMOTE,'false');
  assert.equal(env.KINGDOM_RECORD_REHEARSAL,'false');
+}
+
+export function archiveInputs(env){
+ archiveDispatch(env);
+ assert.ok(!env.KINGDOM_EXPECTED_RECIPIENT,'An archive verification needs exact rehearsal evidence.');
  return rehearsalInputs(env);
+}
+
+export function recipientInputs(env){
+ archiveDispatch(env);
+ assert.ok(!env.KINGDOM_REHEARSAL,'Recipient verification cannot use rehearsal evidence.');
+ assert.equal(env.KINGDOM_BACKUP_KEY_VERIFIED,'false');
+ assert.match(env.KINGDOM_BACKUP_RECIPIENT??'',/^age1[a-z0-9]{58}$/);
+ assert.match(env.KINGDOM_EXPECTED_RECIPIENT??'',/^age1[a-z0-9]{58}$/);
+ assert.notEqual(env.KINGDOM_EXPECTED_RECIPIENT,env.KINGDOM_BACKUP_RECIPIENT,'The proposed recipient is already configured.');
+ return env.KINGDOM_EXPECTED_RECIPIENT;
 }
 
 function githubRequest(env,path,fetcher,redirect){
@@ -267,7 +282,10 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
   }else if(process.argv[2]==='select'){
    const {input}=await selectRehearsal(env);
    await appendFile(env.GITHUB_OUTPUT,'run_id='+input.runId+'\narchive_id='+input.artifactId+'\nreceipt_id='+input.receiptId+'\n');
-  }else if(process.argv[2]==='validate-archive'){archiveInputs(env);}
+  }else if(process.argv[2]==='validate-archive'){
+   if(env.KINGDOM_EXPECTED_RECIPIENT)recipientInputs(env);
+   else archiveInputs(env);
+  }
   else if(process.argv[2]==='select-archive'){await prepareArchiveVerification(env,join(env.RUNNER_TEMP,'native-rehearsal'));}
   else if(process.argv[2]==='download-archive'){await downloadArchiveForVerification(env,join(env.RUNNER_TEMP,'native-rehearsal'));}
   else{assert.equal(process.argv[2],'validate');recordsRehearsal(env);reuseInputs(env);}

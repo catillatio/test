@@ -50,6 +50,10 @@ on:
         description: 'Archive verification JSON with runId, attempt, artifactId and receiptId. For image promotion add verification. No private key.'
         type: string
         default: ''
+      expected_recipient:
+        description: 'Proposed public age recipient for a pre-rotation check. Use archive-verify with no rehearsal.'
+        type: string
+        default: ''
       record_rehearsal:
         description: 'Record reusable evidence during an image-release rehearsal with promote disabled.'
         type: boolean
@@ -119,14 +123,17 @@ jobs:
           KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
           KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
           KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
-      - name: Validate read-only archive verification dispatch
-        if: inputs.operation == 'archive-verify'
+      - name: Validate read-only backup verification dispatch
+        if: inputs.operation == 'archive-verify' || inputs.expected_recipient != ''
         run: node knights-reforged/deployment/release/rehearsal.mjs validate-archive
         env:
           KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
           KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
           KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
           KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+          KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
+          KINGDOM_BACKUP_RECIPIENT: ${{ vars.KINGDOM_BACKUP_RECIPIENT }}
+          KINGDOM_BACKUP_KEY_VERIFIED: ${{ vars.KINGDOM_BACKUP_KEY_VERIFIED }}
   archive-verify:
     needs: safety
     if: inputs.operation == 'archive-verify' && !inputs.promote && !inputs.record_rehearsal
@@ -143,18 +150,28 @@ jobs:
       KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
       KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
       KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+      KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false, ref: '${{ github.sha }}'}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: inputs.expected_recipient == ''
         with: {node-version: '24.22.0'}
+      - name: Install only age for the pre-rotation recipient check
+        if: inputs.expected_recipient != ''
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
       - name: Select the exact successful rehearsal and check runner scratch
+        if: inputs.expected_recipient == ''
         id: evidence
         timeout-minutes: 1
         run: node knights-reforged/deployment/release/rehearsal.mjs select-archive
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Install the native PostgreSQL 18 client and age before exposing the key
+        if: inputs.expected_recipient == ''
         timeout-minutes: 5
         run: |
           key="$RUNNER_TEMP/pgdg.asc"
@@ -168,6 +185,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends postgresql-client-18 age
       - name: Download only the signed rehearsal eligibility receipt
+        if: inputs.expected_recipient == ''
         timeout-minutes: 2
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -178,17 +196,29 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/native-rehearsal
       - name: Authenticate the signed eligibility and download the exact raw ZIP
+        if: inputs.expected_recipient == ''
         timeout-minutes: 10
         run: node knights-reforged/deployment/release/rehearsal.mjs download-archive
         env:
           GH_TOKEN: ${{ github.token }}
           KINGDOM_RELEASE_VERIFY_KEY: ${{ vars.KINGDOM_RELEASE_VERIFY_KEY }}
-      - name: Authenticate the archive and perform native PostgreSQL 18 listing
+      - name: Check the proposed recipient or verify the exact archive with PostgreSQL 18
         timeout-minutes: 15
         env:
           KINGDOM_OWNER_AGE_IDENTITY: ${{ secrets.KINGDOM_OWNER_AGE_IDENTITY }}
           KINGDOM_BACKUP_RECIPIENT: ${{ vars.KINGDOM_BACKUP_RECIPIENT }}
+          KINGDOM_BACKUP_KEY_VERIFIED: ${{ vars.KINGDOM_BACKUP_KEY_VERIFIED }}
         run: |
+          if [ -n "$KINGDOM_EXPECTED_RECIPIENT" ]; then
+            test "$KINGDOM_BACKUP_KEY_VERIFIED" = false
+            test "$KINGDOM_BACKUP_RECIPIENT" != "$KINGDOM_EXPECTED_RECIPIENT"
+            recipient="$(python3 knights-reforged/deployment/release/verify-backup.py \
+              --recipient-only "$KINGDOM_EXPECTED_RECIPIENT" --age-keygen /usr/bin/age-keygen)"
+            unset KINGDOM_OWNER_AGE_IDENTITY
+            printf 'RECIPIENT_VERIFIED %s\n' "$recipient"
+            printf '### Proposed recovery recipient verified\n\n%s\n' "$recipient" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           folder="$RUNNER_TEMP/native-rehearsal"
           receipt="$(python3 knights-reforged/deployment/release/verify-backup.py \
             --archive "$folder/archive.zip" --artifact-metadata "$folder/archive.json" \
@@ -200,7 +230,7 @@ jobs:
           unset KINGDOM_OWNER_AGE_IDENTITY
           printf '%s\n' '### Verified archive receipt' '```json' "$receipt" '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove the verifier’s job-local encrypted inputs
-        if: always()
+        if: always() && inputs.expected_recipient == ''
         run: rm -rf -- "${RUNNER_TEMP:?}/native-rehearsal"
   registrar-config:
     needs: safety
