@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {digest,sha,uuid} from './protocol.mjs';
 import {imageRepository,imageDigest} from './image-policy.mjs';
 
@@ -7,6 +8,14 @@ export const snapshotMaxAgeMs=60*60_000;
 export const snapshotMinRemainingMs=72*60*60_000;
 export const recoveryMaxAgeMs=30*24*60*60_000;
 export const applicationAdmissionMs=10*60_000;
+export const gabeRecoveryProfile='gabe-recovery-v1';
+export const gabeProductPaths=Object.freeze(['knights-reforged/src','knights-reforged/views','knights-reforged/public',
+ 'knights-reforged/migrations','knights-reforged/rulesets','knights-reforged/package.json','knights-reforged/package-lock.json','knights-reforged/tsconfig.json']);
+const gabeBaselineSha='d5e33acd299b1b166b2f1951a148aa14028e8ce6';
+// Exact `git ls-tree -rz` output for the isolated password-recovery product.
+const gabeTreeDigest='2287b997bbe7759d32ff28c5b8de2e23fadbecbd6bb72601fb139bf858503db8';
+const artifactId=/^[1-9][0-9]{0,15}$/;
+const ageRecipient=/^age1[a-z0-9]{58}$/;
 
 function timestamp(value){
  const ms=Date.parse(value);
@@ -27,25 +36,59 @@ export function checkApplicationDiff(diff){
  }
 }
 
+export function checkGabeTree(baselineSha,treeListing){
+ assert.equal(baselineSha,gabeBaselineSha,'Unexpected password-recovery rollback source.');
+ assert.ok(Buffer.isBuffer(treeListing)&&treeListing.length>0&&treeListing.length<=1024**2);
+ assert.equal(createHash('sha256').update(treeListing).digest('hex'),gabeTreeDigest,'The isolated password-recovery product changed.');
+}
+
+function checkLogicalBackup(logical,recovery,env,issued,expiry){
+ assert.deepEqual(Object.keys(logical??{}).sort(),['backupArtifactDigest','backupArtifactId','capturedAt','ciphertextBytes','ciphertextSha256',
+  'expiresAt','jobId','plaintextBytes','plaintextSha256','recipient','sourceClusterDigest','sourceState']);
+ assert.deepEqual(Object.keys(recovery??{}).sort(),['archiveId','archiveZipSha256','authenticationArtifactId','createdAt','preservationSha256',
+  'recipient','sourceClusterDigest','sourceState']);
+ assert.match(logical.backupArtifactId??'',artifactId);
+ assert.notEqual(logical.backupArtifactId,recovery.archiveId);
+ assert.notEqual(logical.backupArtifactId,recovery.authenticationArtifactId);
+ assert.match(logical.backupArtifactDigest??'',imageDigest);
+ assert.match(logical.jobId??'',/^gh_[1-9][0-9]{0,15}_1_[a-f0-9]{32}$/);
+ for(const key of ['ciphertextSha256','plaintextSha256'])assert.match(logical[key]??'',digest);
+ for(const key of ['plaintextBytes','ciphertextBytes'])assert.ok(Number.isSafeInteger(logical[key])&&logical[key]>100000);
+ assert.ok(logical.ciphertextBytes>logical.plaintextBytes);
+ assert.match(logical.recipient??'',ageRecipient);
+ for(const key of ['recipient','sourceClusterDigest','sourceState'])assert.equal(logical[key],recovery[key],'The backup and verified recovery evidence disagree.');
+ if(env.KINGDOM_BACKUP_RECIPIENT!==undefined)assert.equal(logical.recipient,env.KINGDOM_BACKUP_RECIPIENT);
+ const taken=timestamp(logical.capturedAt),retainedUntil=timestamp(logical.expiresAt);
+ assert.ok(taken<=issued&&expiry<=taken+snapshotMaxAgeMs&&retainedUntil>=expiry+snapshotMinRemainingMs,'Logical backup is stale or lacks rollback retention.');
+ return taken;
+}
+
 export function checkApplicationProof(proof,env,now){
  const data=proof.application;
- assert.deepEqual(Object.keys(data??{}).sort(),['baselineImage','baselineSha','recovery','schemaDigest','snapshot']);
+ const gabe=data?.profile===gabeRecoveryProfile;
+ assert.deepEqual(Object.keys(data??{}).sort(),gabe?['baselineImage','baselineSha','logical','profile','recovery','schemaDigest']:
+  ['baselineImage','baselineSha','recovery','schemaDigest','snapshot']);
  assert.match(data.baselineSha,sha);assert.notEqual(data.baselineSha,proof.sha);
+ if(gabe)assert.equal(data.baselineSha,gabeBaselineSha);
  assert.ok(data.baselineImage.startsWith(imageRepository+'@'));
  assert.match(data.baselineImage.slice(imageRepository.length+1),imageDigest);
  assert.notEqual(data.baselineImage,env.KINGDOM_RELEASE_IMAGE_REFERENCE);
  assert.match(data.schemaDigest,digest);
  const {snapshot,recovery}=data;
- for(const name of ['id','volumeId','volumeInstanceId','serviceId'])assert.match(snapshot[name]??'',uuid);
  const issued=timestamp(proof.issuedAt),expiry=timestamp(proof.expiresAt);
- const taken=timestamp(snapshot.createdAt),retainedUntil=timestamp(snapshot.expiresAt);
- const restored=timestamp(recovery.createdAt);
  assert.ok(issued<=now&&expiry>now&&expiry<=issued+applicationAdmissionMs);
- assert.ok(taken<=issued&&expiry<=taken+snapshotMaxAgeMs&&retainedUntil>=now+snapshotMinRemainingMs,'Native snapshot is stale or lacks rollback retention.');
+ let taken;
+ if(gabe)taken=checkLogicalBackup(data.logical,recovery,env,issued,expiry);
+ else{
+  for(const name of ['id','volumeId','volumeInstanceId','serviceId'])assert.match(snapshot[name]??'',uuid);
+  taken=timestamp(snapshot.createdAt);
+  assert.ok(taken<=issued&&expiry<=taken+snapshotMaxAgeMs&&timestamp(snapshot.expiresAt)>=now+snapshotMinRemainingMs,'Native snapshot is stale or lacks rollback retention.');
+ }
+ const restored=timestamp(recovery.createdAt);
  assert.ok(restored<=taken&&expiry<=restored+recoveryMaxAgeMs,'Independent recovery evidence is stale.');
  for(const name of ['sourceState','sourceClusterDigest','preservationSha256','archiveZipSha256'])assert.match(recovery[name]??'',digest);
- assert.match(recovery.archiveId??'',/^[1-9][0-9]{0,15}$/);
- assert.match(recovery.authenticationArtifactId??'',/^[1-9][0-9]{0,15}$/);
+ assert.match(recovery.archiveId??'',artifactId);
+ assert.match(recovery.authenticationArtifactId??'',artifactId);
  assert.ok(!proof.rehearsal&&!env.KINGDOM_RESTORE_TEST_DATABASE,'Application-only approval does not select a restore copy.');
  return data;
 }

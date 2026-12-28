@@ -1,5 +1,24 @@
 # Kingdoms Restored — current authority index
 
+### Isolated password recovery and logical recovery point — 2026-12-28 UTC
+
+The isolated Gabe candidate retains the reviewed password recovery changes and
+defers the pending gameplay changes without rewriting protected history. The
+`gabe-recovery-v1` application profile binds that exact product tree and live
+rollback source. It requires a reviewed live catalog digest and an exact
+code-only rollback deployment qualified in the protected environment. Current
+budget and missing live admission evidence still block deployment.
+
+The Gabe profile can use a fresh encrypted logical backup. The private worker
+exports a read-only PostgreSQL snapshot, matches its source and recovery epoch
+to the independently authenticated restore, and verifies upload, download,
+decryption, digests and the native PostgreSQL 18 archive listing. The fresh
+archive is retained separately and never claims an independent restore. The
+controller verifies the exact retained archive before signing the read-only
+application proof. Other changes retain their existing native or full-restore
+requirements. The canonical handoff records the original authentication receipt,
+remaining rollback conditions and incremental cost estimates.
+
 ### Protected application-only release admission — 2026-12-28 UTC
 
 The reviewed `application_only` path admits changes to existing presentation

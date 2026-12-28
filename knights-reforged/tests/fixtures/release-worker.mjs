@@ -58,6 +58,8 @@ syncBuiltinESMExports();globalThis.fetch=block;
 const status={accounts:452,bots:450,active_bots:450,schemaHead:request.mode==='verify'||mode.startsWith('later_')?'055_achievement_gold_lookup.sql':'054_account_erasure.sql',initialized:true,sourceBytes:'2000000',clusterId:'1234567890'};
 const plain={sha256:'1'.repeat(64),bytes:200000},cipher={sha256:'2'.repeat(64),bytes:200500};
 const temporary='/offline-worker-only/kingdom-release-fixture';
+const snapshot='00000003-0000001B-1';
+let sourceEpochReads=0;
 const source={
  async connect(){record('source-connect');if(mode==='source_failure')return fail();return {
   async query(sql){
@@ -67,13 +69,23 @@ const source={
    if(sql==='SELECT EXISTS(SELECT 1 FROM account_erasures) AS recorded'){record('source-erasure-status');return {rows:[{recorded:mode==='later_erasure_missing_guard'}]};}
    if(sql==='SELECT EXISTS(SELECT 1 FROM abandoned_kingdoms) OR EXISTS(SELECT 1 FROM graveyard_operations) AS recorded'){record('source-world-population');return {rows:[{recorded:mode.startsWith('world_')||mode==='later_world_missing_key'}]};}
    if(sql.includes('FROM accounts')&&sql.includes('pg_control_system()')){record('source-status');return {rows:[status]};}
-   if(request.reusable===true){
+   if(request.mode==='logical'){
+    if(sql==="SET statement_timeout='5s'"){record('source-logical-settings');return {rows:[]};}
+    if(sql.includes('pg_catalog.pg_try_advisory_lock_shared')){record('source-maintenance-lock');return {rows:[{expansion:true,migration:mode!=='logical_maintenance_busy'}]};}
+    if(sql.startsWith('SET LOCAL idle_in_transaction_session_timeout=')){record('source-logical-snapshot-settings');return {rows:[]};}
+    if(sql.includes('pg_catalog.pg_export_snapshot()')){record('source-snapshot-export');return {rows:[{snapshot,cluster:status.clusterId}]};}
+   }
+   if(request.reusable===true||request.mode==='logical'){
     if(sql==="SET LOCAL statement_timeout='5s'; SET LOCAL search_path=public,pg_catalog; SET LOCAL TIME ZONE 'UTC'"){record('source-epoch-settings');return {rows:[]};}
-    if(sql.includes('AS bot_registry')){record('source-recovery-epoch');return {rows:[{cluster:status.clusterId,migrations:[{name:status.schemaHead}]}]};}
+    if(sql.includes('AS bot_registry')){
+     record('source-recovery-epoch');sourceEpochReads++;
+     const schemaHead=mode==='logical_epoch_changed'&&sourceEpochReads===2?'055_achievement_gold_lookup.sql':status.schemaHead;
+     return {rows:[{cluster:status.clusterId,migrations:[{name:schemaHead}]}]};
+    }
     if(sql==="SELECT to_regclass('expansion_bot_cohorts') AS installed"){record('source-epoch-population');return {rows:[{installed:null}]};}
    }
    return block();
-  },release(){record('source-release');}
+  },release(discard){record(discard?'source-discard':'source-release');}
  };},async end(){record('source-close');}
 };
 const restore={
@@ -129,7 +141,7 @@ const fixture={
  clearTimeout(timer){realClearTimeout(timer);},
  createDatabase(url){
   if(url===process.env.DATABASE_URL){record('source-pool');return source;}
-  if(url===process.env.KINGDOM_RESTORE_DATABASE_URL){record('restore-pool');if(mode==='pool_failure')return fail();return restore;}
+  if(url===process.env.KINGDOM_RESTORE_DATABASE_URL){if(request.mode==='logical')return block();record('restore-pool');if(mode==='pool_failure')return fail();return restore;}
   const expected=new URL(process.env.KINGDOM_RESTORE_DATABASE_URL);expected.pathname='/'+request.copy;
   if(url===expected.href){record('copy-pool');return copy;}
   return block();
@@ -249,9 +261,15 @@ const fixture={
   if(executable==='pg_dump'){
    record('backup');failed=mode==='backup_failure';assert.equal(options.env.PGOPTIONS,'-c default_transaction_read_only=on -c statement_timeout=600000');
    assert.equal(options.env.PGHOST,request.sourceHost);assert.equal(options.env.PGDATABASE,request.sourceDatabase);
-   assert.deepEqual(args,['--format=custom','--compress=zstd:level=3','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+temporary+'/realm.dump']);
+   assert.deepEqual(args,['--format=custom','--compress=zstd:level=3','--no-owner','--no-acl','--lock-wait-timeout=15000','--file='+temporary+'/realm.dump',
+    ...(request.mode==='logical'?['--snapshot='+snapshot]:[])]);
   }else if(executable==='pg_restore'&&args[0]==='--list'){
    assert.equal(args.length,2);assert.ok([temporary+'/realm.dump',temporary+'/restored.dump'].includes(args[1]));record('archive-list');
+   if(request.mode==='logical'){
+    const tables=['accounts','sessions','battles','land_partial_settlements','economy_entries'];
+    if(mode==='logical_missing_account_data')tables.shift();
+    output='; Compression: zstd\n'+tables.map(table=>'1; 0 123 TABLE DATA public '+table+' postgres\n').join('');
+   }
   }else if(executable==='age-keygen'){
    record(args[0]==='-o'?'ephemeral-key':'ephemeral-recipient');if(args[0]==='-y')output='age1'+'b'.repeat(58);
   }else if(executable==='age'){record(args[0]==='--encrypt'?'encrypt':'decrypt');

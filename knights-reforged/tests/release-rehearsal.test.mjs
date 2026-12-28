@@ -12,7 +12,7 @@ import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {rehearsalDeadline,signProof,verifyProof} from '../deployment/release/proof.mjs';
 import {claimRehearsal} from '../deployment/release/store.mjs';
 import {protocol} from '../deployment/release/protocol.mjs';
-import {applicationProofProtocol,checkApplicationDiff} from '../deployment/release/application-policy.mjs';
+import {applicationProofProtocol,checkApplicationDiff,checkGabeTree,gabeRecoveryProfile} from '../deployment/release/application-policy.mjs';
 
 const now=Date.parse('2026-12-27T22:30:00Z');
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
@@ -83,6 +83,39 @@ test('application admission only allows existing CSS and a fresh signed exact-im
   x=>{x.application.schemaDigest='incorrect';},x=>{x.rehearsal={};}]){
   const changed=structuredClone(release);change(changed);assert.throws(()=>verify(changed));
  }
+});
+
+test('Gabe logical backup proof binds the reviewed rollback, current epoch, recipient and retention',()=>{
+ const p=proof(),env={...runtimeEnv(),KINGDOM_RESTORE_TEST_DATABASE:''};
+ const stamp=ms=>new Date(now+ms).toISOString(),hour=3600_000;
+ const baselineSha='d5e33acd299b1b166b2f1951a148aa14028e8ce6';
+ const sourceState='4'.repeat(64),sourceClusterDigest='5'.repeat(64),recipient='age1'+'a'.repeat(58);
+ const release={...p,protocol:applicationProofProtocol,issuedAt:stamp(0),expiresAt:stamp(20_000),
+  application:{profile:gabeRecoveryProfile,baselineSha,schemaDigest:'7'.repeat(64),
+   baselineImage:p.image.candidate.reference.replace(p.image.candidate.manifestDigest,'sha256:'+'e'.repeat(64)),
+   recovery:{createdAt:stamp(-120_000),sourceState,sourceClusterDigest,recipient,preservationSha256:'6'.repeat(64),
+    archiveZipSha256:'8'.repeat(64),archiveId:'31',authenticationArtifactId:'32'},
+   logical:{backupArtifactId:'33',backupArtifactDigest:'sha256:'+'9'.repeat(64),jobId:'gh_789_1_'+'a'.repeat(32),
+    capturedAt:stamp(-30_000),expiresAt:stamp(96*hour),sourceState,sourceClusterDigest,recipient,
+    plaintextSha256:'a'.repeat(64),ciphertextSha256:'b'.repeat(64),plaintextBytes:120_000,ciphertextBytes:120_400}}};
+ const verify=(value,target=env)=>verifyProof(signProof(value,privateKey),pem,target,p.candidateDigest,{now,imageIdentity:p.image.candidate.identity});
+ assert.deepEqual(verify(release).application,release.application);
+ for(const change of [
+  x=>{x.baselineSha='c'.repeat(40);},x=>{x.profile='unreviewed';},x=>{x.snapshot={};},
+  x=>{x.logical.backupArtifactId=x.recovery.archiveId;},x=>{x.logical.backupArtifactDigest='9'.repeat(64);},
+  x=>{x.logical.jobId=x.logical.jobId.replace('_1_','_2_');},x=>{x.logical.ciphertextBytes=x.logical.plaintextBytes;},
+  x=>{x.logical.sourceClusterDigest='0'.repeat(64);},x=>{x.logical.sourceState='0'.repeat(64);},
+  x=>{x.logical.recipient='age1'+'b'.repeat(58);},x=>{x.logical.capturedAt=stamp(1000);},
+  x=>{x.logical.capturedAt=stamp(-hour);},x=>{x.logical.expiresAt=stamp(72*hour+19_999);},
+  x=>{x.recovery.createdAt=stamp(-20_000);},x=>{x.recovery.createdAt=stamp(-31*24*hour);}
+ ]){
+  const changed=structuredClone(release);change(changed.application);assert.throws(()=>verify(changed));
+ }
+ assert.throws(()=>verify(release,{...env,KINGDOM_BACKUP_RECIPIENT:'age1'+'b'.repeat(58)}));
+ assert.throws(()=>verify(release,{...env,KINGDOM_RESTORE_TEST_DATABASE:p.copy}));
+ assert.throws(()=>checkGabeTree('c'.repeat(40),Buffer.from('changed\0')),/rollback source/);
+ assert.throws(()=>checkGabeTree(baselineSha,Buffer.from('changed\0')),/product changed/);
+ assert.throws(()=>checkGabeTree(baselineSha,'changed\0'));
 });
 
 test('image, rollback, source and owner archive drift each reject a signed rehearsal',()=>{
@@ -372,5 +405,11 @@ test('the protected workflow separates application promotion from every restore 
  for(const key of ['GH_TOKEN','KINGDOM_GAME_IMAGE_ENABLED','RAILWAY_TOKEN','KINGDOM_RELEASE_SIGNING_KEY','KINGDOM_IMAGE_REGISTRY_READ_TOKEN'])assert.match(application,new RegExp('^          '+key+':','m'));
  assert.doesNotMatch(application,/KINGDOM_BACKUP_(?:ACCESS_KEY|SECRET_ACCESS_KEY)|KINGDOM_OWNER_AGE_IDENTITY/);
  assert.match(application,/run\.mjs application/);
+ assert.match(application,/KINGDOM_RECOVERY_ARTIFACT_ID: \$\{\{ steps\.backup.outputs.artifact-id \}\}/);
+ const logical=release.split('      - name: Take and independently export the fresh Gabe logical backup')[1].split('\n      - ')[0];
+ assert.match(logical,/if: inputs\.application_only != '' && fromJSON\(inputs\.application_only\)\.profile == 'gabe-recovery-v1'/);
+ assert.doesNotMatch(logical,/KINGDOM_RELEASE_SIGNING_KEY|KINGDOM_OWNER_AGE_IDENTITY/);
+ assert.match(logical,/run\.mjs logical/);
+ assert.match(release,/KINGDOM_GABE_ROLLBACK_DEPLOYMENT: \$\{\{ vars\.KINGDOM_GABE_ROLLBACK_DEPLOYMENT \}\}/);
  assert.match(workflow,/Validate owner application-only promotion intent\n        if: inputs\.application_only != ''/);
 });

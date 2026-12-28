@@ -1,5 +1,6 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {mkdtempSync,writeFileSync,readFileSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -16,13 +17,16 @@ const env={PATH:process.env.PATH,NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1'
  RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[3],RAILWAY_DEPLOYMENT_ID:ids[4],
  APP_ORIGIN:'https://realm.fixture.invalid',KINGDOM_BACKUP_ORIGIN:'https://recovery.fixture.invalid',
  DATABASE_URL:'postgres://fixture:fixture@game-db.railway.internal/railway',KINGDOM_RESTORE_DATABASE_URL:'postgres://fixture:fixture@verify-db.railway.internal/railway'};
+const hash=value=>createHash('sha256').update(value).digest('hex');
+const logicalExpected={expectedSourceClusterDigest:hash('1234567890'),expectedSourceState:hash(JSON.stringify({
+ state:{cluster:'1234567890',migrations:[{name:'054_account_erasure.sql'}]},population:null}))};
 let number=0;
-function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0,lifetimeMs=requestLifetimeMs(jobMode),reusable=false}={}){
+function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0,lifetimeMs=requestLifetimeMs(jobMode),reusable=false,logicalOverrides={}}={}){
  const jobId='gh_123_1_'+'a'.repeat(32),created=Date.now()-requestAgeMs;
  const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+lifetimeMs).toISOString(),
   projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[3],sourceHost:'game-db.railway.internal',sourceDatabase:'railway',restoreHost:'verify-db.railway.internal',
   origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created,jobMode),backupGet:grant(created,jobMode),reportPut:grant(created,jobMode)},
-  ...(reusable?{reusable:true}:{})};
+  ...(reusable?{reusable:true}:{}),...(jobMode==='logical'?{...logicalExpected,...logicalOverrides}:{})};
  const trace=join(folder,'trace-'+number++),forbidden=trace+'-forbidden';writeFileSync(trace,'');
  const result=spawnSync(process.execPath,['--import',preload,fileURLToPath(worker)],{env:{...env,FIXTURE_MODE:mode,FIXTURE_WORKER_URL:worker.href,FIXTURE_TRACE:trace,FIXTURE_FORBIDDEN:forbidden,
   KINGDOM_RELEASE_JOB_REQUEST:Buffer.from(JSON.stringify(request)).toString('base64url'),...overrides},encoding:'utf8',timeout:15000});
@@ -59,6 +63,44 @@ test('recorded rehearsal completes the read-only source recovery epoch before re
   'source-recovery-epoch','source-epoch-population','source-rollback','source-release','source-close','restore-pool']);
  assert.equal(result.status,1);
  assert.equal(result.stderr,'Private release verification failed at independent-verification-database-connection'+suffix);
+});
+
+const logicalDumpTrace=['source-pool','source-connect','source-logical-settings','source-maintenance-lock',
+ 'source-read-only','source-logical-snapshot-settings','source-snapshot-export','source-recovery-epoch',
+ 'source-epoch-population','backup','source-discard','source-close'];
+const logicalEpochTrace=['source-pool','source-connect','source-read-only','source-epoch-settings',
+ 'source-recovery-epoch','source-epoch-population','source-rollback','source-release','source-close'];
+test('logical backup verifies readback from its exact snapshot without using any restored copy',()=>{
+ const result=run('success',{jobMode:'logical',overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});
+ assert.equal(result.status,0);assert.equal(result.stderr,'');
+ assert.deepEqual(result.trace,[...source,'temporary-directory','storage-check',...logicalDumpTrace,...logicalEpochTrace,
+  'archive-list','plain-digest','encryption-space-check','ephemeral-key','ephemeral-recipient','encrypt','remove-plaintext',
+  'cipher-digest','encrypted-upload','conditional-upload','remove-ciphertext','download-space-check','encrypted-download',
+  'decryption-space-check','decrypt','restored-digest','archive-list','remove-downloaded-ciphertext','remove-restored-plaintext',
+  'temporary-cleanup','report-upload']);
+ assert.ok(requestLifetimeMs('logical')<requestLifetimeMs('prepare'));
+});
+
+test('logical backup rejects an incompatible source, busy maintenance or epoch drift without publishing evidence',()=>{
+ for(const [mode,options,last] of [
+  ['success',{logicalOverrides:{expectedSourceClusterDigest:'f'.repeat(64)}},'source-close'],
+  ['success',{logicalOverrides:{expectedSourceState:'f'.repeat(64)}},'temporary-cleanup'],
+  ['logical_maintenance_busy',{},'temporary-cleanup'],['logical_epoch_changed',{},'temporary-cleanup']
+ ]){
+  const result=run(mode,{jobMode:'logical',...options});
+  assert.equal(result.status,1);assert.equal(result.trace.at(-1),last);
+  assert.equal(result.trace.includes('backup'),mode==='logical_epoch_changed');
+  assert.ok(!result.trace.includes('encrypted-upload')&&!result.trace.includes('report-upload'));
+ }
+});
+
+test('logical backup rejects missing account data or an unauthenticated readback',()=>{
+ for(const mode of ['logical_missing_account_data','readback_digest_mismatch']){
+  const result=run(mode,{jobMode:'logical'});
+  assert.equal(result.status,1);assert.equal(result.trace.at(-1),'temporary-cleanup');
+  assert.equal(result.trace.includes('encrypted-upload'),mode==='readback_digest_mismatch');
+  assert.ok(!result.trace.includes('report-upload'));
+ }
 });
 
 for(const [mode,substage,last,tail]of[

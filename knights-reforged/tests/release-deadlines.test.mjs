@@ -65,14 +65,18 @@ test('protected GitHub step and job caps retain explicit headroom around the rec
  assert.equal(stepMinutes[prepare]*60000-criticalPathMs,210000);
  const ceiling=list=>list.reduce((sum,step)=>sum+Number(/^        timeout-minutes: (\d+)$/m.exec(step)[1]),0);
  const application=steps.filter(step=>step.includes('run.mjs application'));
+ const logical=steps.filter(step=>step.includes('run.mjs logical'));
  assert.equal(application.length,1);
+ assert.equal(logical.length,1);
  assert.match(application[0],/^        if: inputs\.promote && inputs\.application_only != ''$/m);
- const full=steps.filter(step=>!application.includes(step));
+ assert.match(logical[0],/^        if: inputs\.application_only != '' && fromJSON\(inputs\.application_only\)\.profile == 'gabe-recovery-v1'$/m);
+ const full=steps.filter(step=>!application.includes(step)&&!logical.includes(step));
  const legacy=full.filter(step=>!/^        if: .*(!inputs\.promote|inputs\.rehearsal != '')/m.test(step));
  const reuse=full.filter(step=>!/^        if: .*inputs\.rehearsal == ''/m.test(step));
  assert.equal(Number(job[1])-ceiling(legacy),9);
  assert.ok(Number(job[1])-ceiling(reuse)>=9);
- assert.ok(Number(job[1])-ceiling(application)>=9);
+ const applicationPath=steps.filter(step=>!/^(?:        if: )[^\n]*(?:inputs\.application_only == ''$|inputs\.rehearsal != ''|inputs\.record_rehearsal)/m.test(step));
+ assert.ok(Number(job[1])-ceiling(applicationPath)>=9);
 });
 
 test('request expiry rejects oversized requests, the acceptance boundary, and earlier-expiring grants',()=>{
