@@ -229,7 +229,15 @@ test('workflow remains manual, serialized, environment-approved and independentl
  const runner=readFileSync(new URL('../deployment/release/run.mjs',import.meta.url),'utf8');
  assert.match(runner,/--skip-deploys/);assert.match(runner,/signProof/);assert.match(runner,/verified-backup/);assert.match(runner,/workerDeploymentId/);assert.doesNotMatch(workflow+runner,/RAILWAY_SSH_|StrictHostKeyChecking|ssh-keyscan|trust.on.first.use|['"]ssh['"]|db:seed|db:reset|dev:bots|grant-gray|initializePrivateAlpha/);
  const worker=readFileSync(new URL('../deployment/release/worker.mjs',import.meta.url),'utf8');assert.match(worker,/READ ONLY/);assert.match(worker,/default_transaction_read_only=on/);assert.doesNotMatch(worker,/dropdb|--clean|TRUNCATE|initializePrivateAlpha/);
- const migration=readFileSync(new URL('../deployment/migrate.mjs',import.meta.url),'utf8');assert.match(migration,/upgradeReport\.sha256,approval\.preservationSha256/);assert.ok(migration.indexOf('approval.preservationSha256')<migration.indexOf('const db = createDatabase'));
+ const migration=readFileSync(new URL('../deployment/migrate.mjs',import.meta.url),'utf8');
+ const proofCheck=migration.search(/await requireReleaseProof\(\)/);
+ const preservationCheck=migration.search(/upgradeReport\.sha256,\s*approval\.preservationSha256/);
+ const copyCheck=migration.search(/await reconcileRehearsalCopy\(copy,\s*process\.env\)/);
+ const livePool=migration.search(/^\s*db\s*=\s*createDatabase\(config\.databaseUrl\)/m);
+ const epochCheck=migration.search(/await readRehearsalState\(db\),\s*rehearsal\.sourceState/);
+ const liveMigration=migration.search(/await migrate\(db\)/);
+ assert.ok(proofCheck>=0&&proofCheck<preservationCheck&&preservationCheck<copyCheck&&copyCheck<livePool,'Release proof, preservation and copy verification precede opening the live pool.');
+ assert.ok(livePool<epochCheck&&epochCheck<liveMigration,'The live recovery epoch is checked before live migrations.');
  const image=readFileSync(new URL('../deployment/release/Dockerfile',import.meta.url),'utf8');assert.match(image,/ENTRYPOINT \[\]/);assert.match(image,/USER postgres/);
 });
 

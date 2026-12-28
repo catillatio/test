@@ -54,11 +54,15 @@ function check(retention,sha='a'.repeat(40)){
  return spawnSync(process.execPath,[fileURLToPath(checker)],{cwd:app,encoding:'utf8',timeout:15000,env:{PATH:process.env.PATH,RUNNER_TEMP:retention.runner,GITHUB_SHA:sha}});
 }
 
-test('recovery uploads retain exact files and policy; image evidence has its own two-file allowlist',()=>{
- assert.equal(uploads.length,3);
+test('recovery, image and rehearsal uploads retain their exact file allowlists and policy',()=>{
+ assert.equal(uploads.length,4);
  const image=uploads.find(block=>block.includes('name: kingdom-image-'));
+ const rehearsal=uploads.find(block=>block.includes('name: kingdom-rehearsal-'));
  assert.deepEqual(paths(image),['.image-candidate/candidate.json','.image-candidate/manifest.json']);
  assert.match(image,/^          include-hidden-files: true$/m);assert.match(image,/^          if-no-files-found: error$/m);
+ assert.match(rehearsal,/^        if: inputs\.record_rehearsal && !inputs\.promote && inputs\.rehearsal == ''$/m);
+ assert.deepEqual(rehearsal.match(/^          path: .+$/gm),['          path: ${{ runner.temp }}/rehearsal-receipt.txt']);
+ assert.match(rehearsal,/^          if-no-files-found: error$/m);
  for(const block of uploads){
   assert.match(block,/uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);assert.match(block,/^          retention-days: 90$/m);
   const hidden=/^          include-hidden-files: (.+)$/m.exec(block);if(hidden)assert.equal(hidden[1],block===image?'true':'false');
