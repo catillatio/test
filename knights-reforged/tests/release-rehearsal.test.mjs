@@ -5,7 +5,7 @@ import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {approval,ids,proof,runtimeEnv,workflowEnv} from './fixtures/release-image.mjs';
-import {checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
+import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {rehearsalDeadline,signProof,verifyProof} from '../deployment/release/proof.mjs';
 import {claimRehearsal} from '../deployment/release/store.mjs';
@@ -111,6 +111,60 @@ test('the independently downloaded ciphertext is checked before it becomes evide
  assert.deepEqual(await readRehearsalArchive(folder),f.archive);
  f.ciphertext[0]^=255;await writeFile(file,f.ciphertext);
  await assert.rejects(readRehearsalArchive(folder));
+});
+
+test('the native verifier accepts selectors only for a separate read-only protected run',()=>{
+ const f=fixture(),{verification,...selectors}=f.input;
+ const env={...f.env,KINGDOM_IMAGE_OPERATION:'archive-verify',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_RECORD_REHEARSAL:'false',KINGDOM_REHEARSAL:JSON.stringify(selectors)};
+ assert.deepEqual(archiveInputs(env),selectors);
+ for(const changed of [{GITHUB_REF:'refs/heads/main'},{GITHUB_EVENT_NAME:'push'},{GITHUB_RUN_ATTEMPT:'2'},{GITHUB_RUN_ID:selectors.runId},
+  {KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_RECORD_REHEARSAL:'true'},{KINGDOM_IMAGE_OPERATION:'image-release'},
+  {KINGDOM_REHEARSAL:JSON.stringify(f.input)},{KINGDOM_REHEARSAL:JSON.stringify({...selectors,receiptId:selectors.artifactId})}]){
+  assert.throws(()=>archiveInputs({...env,...changed}));
+ }
+});
+
+test('native verification rejects an incompatible signed archive or an expired rehearsal before downloading',()=>{
+ const f=fixture(),selection=f.check.selection;
+ const cutoff=rehearsalDeadline(f.receipt.createdAt)-readinessWindowMs;
+ assert.equal(archiveVerificationDeadline(signProof(f.receipt,privateKey),pem,selection,f.p.sha,now).cutoff,cutoff);
+ for(const changed of [{sha:'9'.repeat(40)},{attempt:'2'},{archive:{...f.receipt.archive,bytes:1}},{archive:{...f.receipt.archive,digest:'sha256:'+'9'.repeat(64)}},
+  {image:{manifestDigest:'unexpected'}},{createdAt:new Date(now+1000).toISOString()}]){
+  const receipt=signProof({...f.receipt,...changed},privateKey);
+  assert.throws(()=>archiveVerificationDeadline(receipt,pem,selection,f.p.sha,now));
+ }
+ assert.throws(()=>archiveVerificationDeadline(signProof(f.receipt,privateKey),pem,selection,f.p.sha,cutoff),/window.*closed/);
+});
+
+test('raw ZIP retrieval follows only a trusted authenticated storage redirect without forwarding the token',async()=>{
+ const {env}=fixture();
+ const storage='https://productionresultssa15.blob.core.windows.net/path?temporary=fixture';
+ const fetcher=location=>async(url,options)=>{
+  assert.equal(url,'https://api.github.com/repos/catillatio/test/actions/artifacts/1234/zip');
+  assert.equal(options.redirect,'manual');
+  assert.equal(options.headers.authorization,'Bearer synthetic');
+  return Response.redirect(location);
+ };
+ assert.equal(await archiveDownloadURL(env,'1234',fetcher(storage)),storage);
+ for(const url of ['http://productionresultssa15.blob.core.windows.net/path','https://evil.example/path',
+  'https://productionresultssa15.blob.core.windows.net.evil.example/path']){
+  await assert.rejects(archiveDownloadURL(env,'1234',fetcher(url)));
+ }
+ await assert.rejects(archiveDownloadURL(env,'1234',async()=>new Response('',{status:403})));
+});
+
+test('only the read-only Production verifier step receives the temporary recovery key',async()=>{
+ const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
+ const [,job]=workflow.split(/\n  archive-verify:\n|\n  registrar-config:\n/);
+ assert.match(job,/if: inputs\.operation == 'archive-verify' && !inputs\.promote && !inputs\.record_rehearsal/);
+ assert.match(job,/environment: production/);
+ assert.match(job,/permissions:\n      contents: read\n      actions: read\n    env:/);
+ assert.deepEqual(workflow.match(/secrets\.KINGDOM_OWNER_AGE_IDENTITY/g),['secrets.KINGDOM_OWNER_AGE_IDENTITY']);
+ assert.doesNotMatch(job,/RAILWAY_TOKEN|KINGDOM_.*(?:SIGNING_KEY|ACCESS_KEY|REGISTRY_READ_TOKEN)|upload-artifact|run\.mjs (?:prepare|promote)/);
+ const verify=job.split('      - name: Authenticate the archive and perform native PostgreSQL 18 listing')[1].split('\n      - name:')[0];
+ assert.match(verify,/secrets\.KINGDOM_OWNER_AGE_IDENTITY/);
+ assert.match(verify,/\/usr\/lib\/postgresql\/18\/bin\/pg_restore/);
+ assert.doesNotMatch(verify,/GH_TOKEN|github\.token/);
 });
 
 test('only an explicit protected non-promoting image rehearsal seals independently verified evidence',async t=>{

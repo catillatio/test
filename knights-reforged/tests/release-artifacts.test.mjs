@@ -61,7 +61,7 @@ test('recovery, image and rehearsal uploads retain their exact file allowlists a
  assert.deepEqual(paths(image),['.image-candidate/candidate.json','.image-candidate/manifest.json']);
  assert.match(image,/^          include-hidden-files: true$/m);assert.match(image,/^          if-no-files-found: error$/m);
  assert.match(rehearsal,/^        if: inputs\.record_rehearsal && !inputs\.promote && inputs\.rehearsal == ''$/m);
- assert.deepEqual(rehearsal.match(/^          path: .+$/gm),['          path: ${{ runner.temp }}/rehearsal-receipt.txt']);
+ assert.deepEqual(rehearsal.match(/^          path: .+$/gm),['          path: ${{ runner.temp }}/receipt.txt']);
  assert.match(rehearsal,/^          if-no-files-found: error$/m);
  for(const block of uploads){
   assert.match(block,/uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);assert.match(block,/^          retention-days: 90$/m);

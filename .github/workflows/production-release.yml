@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'Source release, image preparation/release, or isolated registrar configuration operation.'
+        description: 'Source or image release, read-only archive verification, or isolated registrar configuration.'
         type: choice
-        options: [release, image-prepare, image-release, registrar-config-inspect, registrar-config-commit]
+        options: [release, image-prepare, image-release, archive-verify, registrar-config-inspect, registrar-config-commit]
         default: release
         required: true
       promote:
@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       rehearsal:
-        description: 'Optional image promotion JSON with runId, attempt, artifactId, receiptId and the owner’s offline verification result. No private key.'
+        description: 'Archive verification JSON with runId, attempt, artifactId and receiptId. For image promotion add verification. No private key.'
         type: string
         default: ''
       record_rehearsal:
@@ -81,7 +81,7 @@ jobs:
           KINGDOM_RELEASE_TRANSPORT: ${{ vars.KINGDOM_RELEASE_TRANSPORT }}
         run: node knights-reforged/deployment/release/preflight.mjs
       - name: Validate configuration-only request separation
-        if: "!startsWith(inputs.operation, 'image-')"
+        if: "inputs.operation != 'archive-verify' && !startsWith(inputs.operation, 'image-')"
         run: |
           node knights-reforged/deployment/release/registrar-config.mjs validate-request
           node knights-reforged/deployment/release/image.mjs validate-source-request
@@ -111,7 +111,7 @@ jobs:
           REGISTRAR_CONFIG_APPROVAL_TOKEN: ${{ inputs.registrar_approval_token }}
           REGISTRAR_CONFIG_EXCLUSIVE_WINDOW: ${{ inputs.registrar_exclusive_window }}
       - name: Validate owner rehearsal reuse intent
-        if: inputs.rehearsal != '' || inputs.record_rehearsal
+        if: inputs.operation != 'archive-verify' && (inputs.rehearsal != '' || inputs.record_rehearsal)
         run: node knights-reforged/deployment/release/rehearsal.mjs validate
         env:
           KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
@@ -119,6 +119,89 @@ jobs:
           KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
           KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
           KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+      - name: Validate read-only archive verification dispatch
+        if: inputs.operation == 'archive-verify'
+        run: node knights-reforged/deployment/release/rehearsal.mjs validate-archive
+        env:
+          KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
+          KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
+          KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
+          KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+  archive-verify:
+    needs: safety
+    if: inputs.operation == 'archive-verify' && !inputs.promote && !inputs.record_rehearsal
+    environment: production
+    runs-on: ubuntu-24.04
+    # Prepare trusted tools and the exact ZIP before exposing the key. The
+    # verifier and the download also enforce the original rehearsal cutoff.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
+      KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
+      KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
+      KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false, ref: '${{ github.sha }}'}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: {node-version: '24.22.0'}
+      - name: Select the exact successful rehearsal and check runner scratch
+        id: evidence
+        timeout-minutes: 1
+        run: node knights-reforged/deployment/release/rehearsal.mjs select-archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Install the native PostgreSQL 18 client and age before exposing the key
+        timeout-minutes: 5
+        run: |
+          key="$RUNNER_TEMP/pgdg.asc"
+          curl --fail --silent --show-error --proto '=https' --max-time 30 \
+            --output "$key" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          fingerprint="$(gpg --show-keys --with-colons "$key" | awk -F: '$1=="fpr" {print $10}')"
+          test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+          sudo install -m 0644 "$key" /usr/share/keyrings/kingdom-postgresql.asc
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/kingdom-postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/kingdom-postgresql.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-client-18 age
+      - name: Download only the signed rehearsal eligibility receipt
+        timeout-minutes: 2
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.evidence.outputs.receipt_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.evidence.outputs.run_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/native-rehearsal
+      - name: Authenticate the signed eligibility and download the exact raw ZIP
+        timeout-minutes: 10
+        run: node knights-reforged/deployment/release/rehearsal.mjs download-archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_RELEASE_VERIFY_KEY: ${{ vars.KINGDOM_RELEASE_VERIFY_KEY }}
+      - name: Authenticate the archive and perform native PostgreSQL 18 listing
+        timeout-minutes: 15
+        env:
+          KINGDOM_OWNER_AGE_IDENTITY: ${{ secrets.KINGDOM_OWNER_AGE_IDENTITY }}
+          KINGDOM_BACKUP_RECIPIENT: ${{ vars.KINGDOM_BACKUP_RECIPIENT }}
+        run: |
+          folder="$RUNNER_TEMP/native-rehearsal"
+          receipt="$(python3 knights-reforged/deployment/release/verify-backup.py \
+            --archive "$folder/archive.zip" --artifact-metadata "$folder/archive.json" \
+            --run-metadata "$folder/run.json" --signed-receipt "$folder/receipt.txt" \
+            --verify-key "$folder/public.pem" --release-root "$GITHUB_WORKSPACE/knights-reforged" \
+            --source-sha "$GITHUB_SHA" --recipient "$KINGDOM_BACKUP_RECIPIENT" \
+            --pg-restore /usr/lib/postgresql/18/bin/pg_restore --age /usr/bin/age \
+            --age-keygen /usr/bin/age-keygen --node "$(command -v node)")"
+          unset KINGDOM_OWNER_AGE_IDENTITY
+          printf '%s\n' '### Verified archive receipt' '```json' "$receipt" '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove the verifier’s job-local encrypted inputs
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/native-rehearsal"
   registrar-config:
     needs: safety
     if: inputs.operation == 'registrar-config-inspect' || inputs.operation == 'registrar-config-commit'
@@ -356,7 +439,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: kingdom-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rehearsal-receipt.txt
+          path: ${{ runner.temp }}/receipt.txt
           retention-days: 90
           if-no-files-found: error
       - name: Select authenticated successful rehearsal artifacts

@@ -1,5 +1,13 @@
 # Kingdoms Restored — current authority index
 
+### Protected native archive verification — 2026-12-28 UTC
+
+The protected release workflow has a read-only archive verifier for a successful
+non-promoting rehearsal. It checks the exact GitHub ZIP, signed receipt and archive
+with [native PostgreSQL 18 tooling](../../deployment/release/verify-backup.py).
+The verification job needs a temporary Production environment identity secret.
+Promotion still requires the owner's receipt dispatch and separate approval.
+
 ### Protected image rehearsal reuse — 2026-12-27 UTC
 
 The local follow-up on `77ccdf3` adds an opt-in [rehearsal receipt](../../deployment/release/rehearsal.mjs)
