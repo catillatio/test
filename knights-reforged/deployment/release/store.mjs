@@ -23,10 +23,11 @@ export function recoveryStore(env=process.env){
  return {
   claimRehearsal:(key,receipt)=>claimRehearsal(client,env.KINGDOM_BACKUP_BUCKET,key,receipt),
   async grant(key,method,scope){
-   assert.match(key,/^kingdom-releases\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/(?:realm\.dump\.age|prepare\.json|verify\.json)$/);
+   assert.match(key,/^kingdom-releases\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/(?:realm\.dump\.age|prepare\.json|logical\.json|verify\.json)$/);
    assert.ok(['PUT','GET'].includes(method));
    const file=key.slice(key.lastIndexOf('/')+1);
    assert.ok(scope==='prepare'&&(file==='prepare.json'||file==='realm.dump.age')||
+    scope==='logical'&&(file==='logical.json'||file==='realm.dump.age')||
     scope==='verify'&&file==='verify.json'||scope==='export'&&method==='GET'&&file==='realm.dump.age');
    const command=method==='PUT'?new PutObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key,IfNoneMatch:'*'}):new GetObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key});
    return getSignedUrl(client,command,{expiresIn:grantLifetimeSeconds(scope),unhoistableHeaders:new Set(['if-none-match']),signableHeaders:new Set(['if-none-match'])});

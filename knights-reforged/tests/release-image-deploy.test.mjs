@@ -110,10 +110,15 @@ function fixture(mode='success',{install=false,failedLatest=false,regional=false
   }
   throw Error('Unexpected fixture request');
  };
- const run=(verifyProtectedHead=async()=>{})=>deployImage(settings,approval(),values,{api,wait:async ms=>{clock+=ms;},now:()=>clock,
-  credentials:install?{username:'catillatio',password:secret}:undefined,log:code=>logs.push(code),verifyProtectedHead});
+ const run=(verifyProtectedHead=async()=>{},verifyBeforeMutation)=>deployImage(settings,approval(),values,{api,wait:async ms=>{clock+=ms;},now:()=>clock,
+  credentials:install?{username:'catillatio',password:secret}:undefined,log:code=>logs.push(code),verifyProtectedHead,verifyBeforeMutation});
  return {run,api,settings,values,trace,logs};
 }
+test('fresh logical recovery evidence can block the release before staging any game configuration',async()=>{
+ const f=fixture();
+ await assert.rejects(f.run(undefined,async()=>{throw Error('Archive no longer available');}),/Archive no longer available/);
+ assert.deepEqual(f.trace,['inspect']);
+});
 for(const mode of ['success','same_committed_placeholder','empty_placeholder'])test('one exact image deployment follows staged receipt and unchanged parent: '+mode,async()=>{
  const f=fixture(mode);assert.equal(await f.run(),newId);
  assert.deepEqual(f.trace,['inspect','stage','inspect','commit','workflow','receipt','receipt','source','receipt','receipt','deploy','identity']);

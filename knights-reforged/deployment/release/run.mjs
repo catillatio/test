@@ -186,7 +186,9 @@ async function main(){
  async function retainedLogical(){
   const artifact=await waitForRecoveryArtifact(process.env);
   const folder=process.env.RUNNER_TEMP+'/verified-backup';
-  const {request,report,backupKey}=JSON.parse(await readFile(folder+'/backup-manifest.json','utf8'));
+  const retained=await readFile(folder+'/backup-manifest.json');
+  assert.ok(retained.equals(await readFile(out+'/backup-manifest.json')),'Retained logical backup manifest differs from the independently exported report.');
+  const {request,report,backupKey}=JSON.parse(retained);
   assert.equal(request.mode,'logical');assert.ok(request.jobId.startsWith(settings.id+'_'));
   for(const key of ['sha','projectId','environmentId','gameServiceId','workerServiceId','sourceHost','sourceDatabase','restoreHost','origin'])assert.equal(request[key],settings[key]);
   assert.equal(Object.hasOwn(request,'urls'),false);
@@ -270,17 +272,18 @@ async function main(){
   const values={KINGDOM_AUTOMATED_RELEASES:'1',KINGDOM_RELEASE_SHA:settings.sha,KINGDOM_RESTORE_TEST_DATABASE:request?.copy??'',KINGDOM_RELEASE_BACKUP_PROOF:proof};
   let deploymentId;
   if(image){
+   const verifyEvidence=async()=>{
+    await currentProtectedHead(process.env);
+    if(logical){
+     const artifact=await waitForRecoveryArtifact(process.env);
+     assert.equal(String(artifact.id),logical.backupArtifactId);assert.equal(artifact.digest,logical.backupArtifactDigest);
+     assert.equal(new Date(artifact.expires_at).toISOString(),logical.expiresAt);
+    }else if(application)assert.deepEqual(await readApplicationBackup(application,settings,process.env),checkedSnapshot,'Native snapshot changed before deployment.');
+   };
    Object.assign(values,{KINGDOM_RELEASE_ARTIFACT_KIND:'oci-image-v1',KINGDOM_RELEASE_IMAGE_REFERENCE:image.candidate.reference,KINGDOM_RELEASE_IMAGE_DIGEST:image.candidate.manifestDigest});
    deploymentId=await during('GAME_IMAGE_DEPLOYMENT',()=>deployImage({...settings,imageTargetDigest,registrySetup,rehearsalAdmissionDeadline,
     ...(reuse||application?{rollbackSourceDigest:imageTarget.rollbackSourceDigest}:{})},image,values,{credentials:imageRegistryCredentials(process.env),token:process.env.RAILWAY_TOKEN,
-     ...(reuse||application?{verifyProtectedHead:async()=>{
-      await currentProtectedHead(process.env);
-      if(logical){
-       const artifact=await waitForRecoveryArtifact(process.env);
-       assert.equal(String(artifact.id),logical.backupArtifactId);assert.equal(artifact.digest,logical.backupArtifactDigest);
-       assert.equal(new Date(artifact.expires_at).toISOString(),logical.expiresAt);
-      }else if(application)assert.deepEqual(await readApplicationBackup(application,settings,process.env),checkedSnapshot,'Native snapshot changed before deployment.');
-     }}:{}),log:code=>console.log('IMAGE_RELEASE: '+code)}));
+     ...(reuse||application?{verifyProtectedHead:verifyEvidence}:{}),...(logical?{verifyBeforeMutation:verifyEvidence}:{}),log:code=>console.log('IMAGE_RELEASE: '+code)}));
   }else{
    await stage(settings.gameServiceId,values);deploymentId=await deploy(settings.gameServiceId);
   }
