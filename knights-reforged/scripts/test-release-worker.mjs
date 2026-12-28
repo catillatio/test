@@ -25,7 +25,7 @@ async function ready(container){for(let n=0;n<100;n++){try{docker(['exec',contai
 const store=recoveryStore({KINGDOM_BACKUP_ENDPOINT:'https://recovery.test:8443',KINGDOM_BACKUP_PATH_STYLE:'true',KINGDOM_BACKUP_BUCKET:'release-fixtures',KINGDOM_BACKUP_REGION:'auto',KINGDOM_BACKUP_ACCESS_KEY_ID:'fixture-only',KINGDOM_BACKUP_SECRET_ACCESS_KEY:'fixture-only'});
 let grants=[];
 const fileFor=key=>join(folder,'objects',createHash('sha256').update(key).digest('hex'));
-async function grant(key,method){const url=await store.grant(key,method);grants.push({key,method,url});await writeFile(join(folder,'grants.json'),JSON.stringify(grants));return url;}
+async function grant(key,method,scope){const url=await store.grant(key,method,scope);grants.push({key,method,url});await writeFile(join(folder,'grants.json'),JSON.stringify(grants));return url;}
 const sourceUrl='postgres://postgres:'+password+'@'+sourceHost+'/railway_test',restoreUrl='postgres://postgres:'+password+'@'+restoreHost+'/railway_test';
 const common={NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1',RAILWAY_PROJECT_ID:projectId,RAILWAY_ENVIRONMENT_ID:environmentId,APP_ORIGIN:'https://realm.example',DATABASE_URL:sourceUrl,KINGDOM_RESTORE_DATABASE_URL:restoreUrl};
 async function envFile(name,values){const path=join(folder,name);await writeFile(path,Object.entries(values).map(([key,value])=>key+'='+value).join('\n')+'\n',{mode:0o600});return path;}
@@ -56,7 +56,7 @@ try{
  async function request(mode='prepare'){
   const jobId='gh_123_1_'+randomBytes(16).toString('hex'),prefix='kingdom-releases/'+'a'.repeat(40)+'/'+jobId+'/';
   const createdAt=Date.now();
-  return {protocol,mode,jobId,sha:'a'.repeat(40),candidateDigest:fingerprint,createdAt:new Date(createdAt).toISOString(),expiresAt:new Date(createdAt+requestLifetimeMs(mode)).toISOString(),projectId,environmentId,gameServiceId,workerServiceId,sourceHost,sourceDatabase:'railway_test',restoreHost,origin:common.APP_ORIGIN,backupOrigin:'https://recovery.test:8443',backupRecipient:recipient,copy:copyName(jobId),urls:{reportPut:await grant(prefix+mode+'.json','PUT'),...(mode==='prepare'?{backupPut:await grant(prefix+'realm.dump.age','PUT'),backupGet:await grant(prefix+'realm.dump.age','GET')}:{})}};
+  return {protocol,mode,jobId,sha:'a'.repeat(40),candidateDigest:fingerprint,createdAt:new Date(createdAt).toISOString(),expiresAt:new Date(createdAt+requestLifetimeMs(mode)).toISOString(),projectId,environmentId,gameServiceId,workerServiceId,sourceHost,sourceDatabase:'railway_test',restoreHost,origin:common.APP_ORIGIN,backupOrigin:'https://recovery.test:8443',backupRecipient:recipient,copy:copyName(jobId),urls:{reportPut:await grant(prefix+mode+'.json','PUT',mode),...(mode==='prepare'?{backupPut:await grant(prefix+'realm.dump.age','PUT','prepare'),backupGet:await grant(prefix+'realm.dump.age','GET','prepare')}:{})}};
  }
  async function runWorker(request,{trust=true,overrides={}}={}){
   const file=await envFile('worker.env',{...common,DATABASE_URL:reader,KINGDOM_RELEASE_WORKER:'1',RAILWAY_SERVICE_ID:workerServiceId,RAILWAY_DEPLOYMENT_ID:randomUUID(),KINGDOM_BACKUP_ORIGIN:'https://recovery.test:8443',NO_PROXY:sourceHost+','+restoreHost+',recovery.test,127.0.0.1,localhost',...(trust?{NODE_EXTRA_CA_CERTS:'/test-ca.pem'}:{}),KINGDOM_RELEASE_JOB_REQUEST:Buffer.from(JSON.stringify(request)).toString('base64url'),...overrides});

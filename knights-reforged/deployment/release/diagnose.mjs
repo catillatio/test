@@ -17,13 +17,14 @@ try{
 try{
  // Dynamic import lets the two key checks still report if dependencies fail.
  const {recoveryStore}=await import('./store.mjs');
+ const {grantLifetimeSeconds}=await import('./protocol.mjs');
  const store=recoveryStore(env);
  try{
   // A syntactically valid synthetic object name; nothing is sent or stored.
   const key='kingdom-releases/'+'0'.repeat(40)+'/gh_1_1_'+'0'.repeat(32)+'/realm.dump.age';
-  const url=new URL(await store.grant(key,'PUT'));
+  const url=new URL(await store.grant(key,'PUT','prepare'));
   backupValid=url.protocol==='https:'&&url.searchParams.get('X-Amz-Algorithm')==='AWS4-HMAC-SHA256'
-   &&url.searchParams.get('X-Amz-Expires')==='3600'
+   &&url.searchParams.get('X-Amz-Expires')===String(grantLifetimeSeconds('prepare'))
    &&/^[a-f0-9]{64}$/.test(url.searchParams.get('X-Amz-Signature')??'')
    &&(url.searchParams.get('X-Amz-SignedHeaders')??'').split(';').includes('if-none-match');
  }finally{store.close();}

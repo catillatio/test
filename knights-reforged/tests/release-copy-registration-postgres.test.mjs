@@ -4,6 +4,7 @@ import pg from 'pg';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {hash} from '../deployment/release/retention/protocol.mjs';
+import {requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {fixture,scope as baseScope} from './fixtures/release-retention.mjs';
 import {observationPayload,recordObservation,checkObservationCatalog,inspectRegistrar} from '../deployment/release/retention/observation.mjs';
 import {inspect,lockCluster} from '../deployment/release/retention/retention.mjs';
@@ -16,7 +17,11 @@ test('append-only registration with real restricted PostgreSQL, concurrency, res
  try{
   await root.query('CREATE DATABASE '+name);admin=await connect();
   await admin.query(await readFile(new URL('../deployment/release/retention/bootstrap.sql',import.meta.url),'utf8'));
-  await admin.query(await readFile(new URL('../deployment/release/retention/observations.sql',import.meta.url),'utf8'));
+  const definitions=await readFile(new URL('../deployment/release/retention/observations.sql',import.meta.url),'utf8');
+  const durationMs=requestLifetimeMs('prepare');
+  const expandedInterval="interval '"+Math.floor(durationMs/60000)+" minutes "+durationMs%60000/1000+" seconds'";
+  assert.ok(definitions.includes(expandedInterval));
+  await admin.query(definitions.replace(expandedInterval,"interval '1 hour'"));
   await admin.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
   const cluster=createHash('sha256').update((await admin.query('SELECT system_identifier::text AS id FROM pg_control_system()')).rows[0].id).digest('hex');
   const scope={...baseScope,clusterDigest:cluster,adminDatabase:name,workerAdminDatabase:name};
@@ -25,6 +30,8 @@ test('append-only registration with real restricted PostgreSQL, concurrency, res
   await root.query('CREATE DATABASE "'+copy.database.name+'"');created.push(copy.database.name);
   const oid=(await root.query('SELECT oid::text FROM pg_database WHERE datname=$1',[copy.database.name])).rows[0].oid;
   m.report.verifiedCopyIdentity={oid,owner:creator,maintenanceDatabase:name,clusterDigest:cluster};
+  const legacyPayload=observationPayload(m);
+  m.request.expiresAt=new Date(Date.parse(m.request.createdAt)+requestLifetimeMs('prepare')).toISOString();
   const payload=observationPayload(m);
   const preservedIdentity=(await root.query('SELECT d.datname AS name,d.oid::text AS oid,r.rolname AS owner FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE d.datname=$1',[copy.database.name])).rows;
   // Populated synthetic realm in the independent copy: no source URL is provided.
@@ -35,6 +42,32 @@ test('append-only registration with real restricted PostgreSQL, concurrency, res
    CREATE TABLE progress AS SELECT id,3 AS equipment,4 AS land,5 AS army,'saved-history' AS history FROM accounts;`);
   const snapshot=async()=>JSON.stringify((await data.query('SELECT (SELECT jsonb_agg(a ORDER BY id) FROM accounts a) AS accounts,(SELECT jsonb_agg(p ORDER BY id) FROM progress p) AS progress')).rows);
   const before=await snapshot();registrar=await connect('kc_copy_registrar');
+  await t.test('owner upgrade is target-bound, preserves historic observations and accepts only the reviewed deadline',async()=>{
+   const signature=await readFile(new URL('../deployment/release/retention/upgrade-observation-deadline.sql',import.meta.url),'utf8');
+   const operation=(database,clusterHash=cluster)=>signature.replace(":'expected_database'","'"+database+"'")
+    .replace(":'expected_cluster_sha256'","'"+clusterHash+"'");
+   const record='SELECT * FROM release_observations.record_verified_copy($1)';
+   await assert.rejects(registrar.query(record,[payload]),/Invalid verified-copy observation/);
+   await assert.rejects(admin.query(operation('wrong_test')),/target mismatch/);
+   await admin.query('ROLLBACK');
+   await assert.rejects(admin.query(operation(name,'0'.repeat(64))),/target mismatch/);
+   await admin.query('ROLLBACK');
+
+   // Validate the existing receipt in an owner transaction and roll back the
+   // synthetic setup. The later lifecycle checks start with an empty catalog.
+   await admin.query('BEGIN');
+   try{
+    const before=(await admin.query(record,[legacyPayload])).rows[0];
+    await admin.query(operation(name).replace(/^BEGIN;$/m,'').replace(/^COMMIT;$/m,''));
+    assert.deepEqual((await admin.query(record,[legacyPayload])).rows[0],before);
+    assert.deepEqual((await admin.query('SELECT details FROM release_observations.verified_copies')).rows[0].details,legacyPayload);
+   }finally{await admin.query('ROLLBACK');}
+   await admin.query(operation(name));
+   await admin.query(operation(name));
+   const over=new Date(Date.parse(payload.expiresAt)+1).toISOString();
+   assert.throws(()=>observationPayload({...m,request:{...m.request,expiresAt:over}}));
+   await assert.rejects(registrar.query(record,[{...payload,expiresAt:over}]),/Invalid verified-copy observation/);
+  });
   let receipt;
   await t.test('restricted registrar preflight is read-only and leaves all metadata and business data untouched',async()=>{
    // PostgreSQL installations can expose this read-only function through PUBLIC.

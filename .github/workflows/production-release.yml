@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'Source release, image preparation/release, or isolated registrar configuration operation.'
+        description: 'Source or image release, read-only archive verification, or isolated registrar configuration.'
         type: choice
-        options: [release, image-prepare, image-release, registrar-config-inspect, registrar-config-commit]
+        options: [release, image-prepare, image-release, archive-verify, registrar-config-inspect, registrar-config-commit]
         default: release
         required: true
       promote:
@@ -46,6 +46,18 @@ on:
         description: 'Image release only: no other Railway editors/automation until completion. Provider has no CAS.'
         type: boolean
         default: false
+      rehearsal:
+        description: 'Archive verification JSON with runId, attempt, artifactId and receiptId. For image promotion add verification. No private key.'
+        type: string
+        default: ''
+      expected_recipient:
+        description: 'Proposed public age recipient for a pre-rotation check. Use archive-verify with no rehearsal.'
+        type: string
+        default: ''
+      record_rehearsal:
+        description: 'Record reusable evidence during an image-release rehearsal with promote disabled.'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -73,7 +85,7 @@ jobs:
           KINGDOM_RELEASE_TRANSPORT: ${{ vars.KINGDOM_RELEASE_TRANSPORT }}
         run: node knights-reforged/deployment/release/preflight.mjs
       - name: Validate configuration-only request separation
-        if: "!startsWith(inputs.operation, 'image-')"
+        if: "inputs.operation != 'archive-verify' && !startsWith(inputs.operation, 'image-')"
         run: |
           node knights-reforged/deployment/release/registrar-config.mjs validate-request
           node knights-reforged/deployment/release/image.mjs validate-source-request
@@ -102,6 +114,124 @@ jobs:
           REGISTRAR_CONFIG_PATCH_ID: ${{ inputs.registrar_patch_id }}
           REGISTRAR_CONFIG_APPROVAL_TOKEN: ${{ inputs.registrar_approval_token }}
           REGISTRAR_CONFIG_EXCLUSIVE_WINDOW: ${{ inputs.registrar_exclusive_window }}
+      - name: Validate owner rehearsal reuse intent
+        if: inputs.operation != 'archive-verify' && (inputs.rehearsal != '' || inputs.record_rehearsal)
+        run: node knights-reforged/deployment/release/rehearsal.mjs validate
+        env:
+          KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
+          KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
+          KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
+          KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
+          KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+      - name: Validate read-only backup verification dispatch
+        if: inputs.operation == 'archive-verify' || inputs.expected_recipient != ''
+        run: node knights-reforged/deployment/release/rehearsal.mjs validate-archive
+        env:
+          KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
+          KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
+          KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
+          KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+          KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
+          KINGDOM_BACKUP_RECIPIENT: ${{ vars.KINGDOM_BACKUP_RECIPIENT }}
+          KINGDOM_BACKUP_KEY_VERIFIED: ${{ vars.KINGDOM_BACKUP_KEY_VERIFIED }}
+  archive-verify:
+    needs: safety
+    if: inputs.operation == 'archive-verify' && !inputs.promote && !inputs.record_rehearsal
+    environment: production
+    runs-on: ubuntu-24.04
+    # Prepare trusted tools and the exact ZIP before exposing the key. The
+    # verifier and the download also enforce the original rehearsal cutoff.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
+      KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
+      KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
+      KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+      KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false, ref: '${{ github.sha }}'}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: inputs.expected_recipient == ''
+        with: {node-version: '24.22.0'}
+      - name: Install only age for the pre-rotation recipient check
+        if: inputs.expected_recipient != ''
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+      - name: Select the exact successful rehearsal and check runner scratch
+        if: inputs.expected_recipient == ''
+        id: evidence
+        timeout-minutes: 1
+        run: node knights-reforged/deployment/release/rehearsal.mjs select-archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Install the native PostgreSQL 18 client and age before exposing the key
+        if: inputs.expected_recipient == ''
+        timeout-minutes: 5
+        run: |
+          key="$RUNNER_TEMP/pgdg.asc"
+          curl --fail --silent --show-error --proto '=https' --max-time 30 \
+            --output "$key" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          fingerprint="$(gpg --show-keys --with-colons "$key" | awk -F: '$1=="fpr" {print $10}')"
+          test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+          sudo install -m 0644 "$key" /usr/share/keyrings/kingdom-postgresql.asc
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/kingdom-postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/kingdom-postgresql.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-client-18 age
+      - name: Download only the signed rehearsal eligibility receipt
+        if: inputs.expected_recipient == ''
+        timeout-minutes: 2
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.evidence.outputs.receipt_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.evidence.outputs.run_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/native-rehearsal
+      - name: Authenticate the signed eligibility and download the exact raw ZIP
+        if: inputs.expected_recipient == ''
+        timeout-minutes: 10
+        run: node knights-reforged/deployment/release/rehearsal.mjs download-archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_RELEASE_VERIFY_KEY: ${{ vars.KINGDOM_RELEASE_VERIFY_KEY }}
+      - name: Check the proposed recipient or verify the exact archive with PostgreSQL 18
+        timeout-minutes: 15
+        env:
+          KINGDOM_OWNER_AGE_IDENTITY: ${{ secrets.KINGDOM_OWNER_AGE_IDENTITY }}
+          KINGDOM_BACKUP_RECIPIENT: ${{ vars.KINGDOM_BACKUP_RECIPIENT }}
+          KINGDOM_BACKUP_KEY_VERIFIED: ${{ vars.KINGDOM_BACKUP_KEY_VERIFIED }}
+        run: |
+          if [ -n "$KINGDOM_EXPECTED_RECIPIENT" ]; then
+            test "$KINGDOM_BACKUP_KEY_VERIFIED" = false
+            test "$KINGDOM_BACKUP_RECIPIENT" != "$KINGDOM_EXPECTED_RECIPIENT"
+            recipient="$(python3 knights-reforged/deployment/release/verify-backup.py \
+              --recipient-only "$KINGDOM_EXPECTED_RECIPIENT" --age-keygen /usr/bin/age-keygen)"
+            unset KINGDOM_OWNER_AGE_IDENTITY
+            printf 'RECIPIENT_VERIFIED %s\n' "$recipient"
+            printf '### Proposed recovery recipient verified\n\n%s\n' "$recipient" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          folder="$RUNNER_TEMP/native-rehearsal"
+          receipt="$(python3 knights-reforged/deployment/release/verify-backup.py \
+            --archive "$folder/archive.zip" --artifact-metadata "$folder/archive.json" \
+            --run-metadata "$folder/run.json" --signed-receipt "$folder/receipt.txt" \
+            --verify-key "$folder/public.pem" --release-root "$GITHUB_WORKSPACE/knights-reforged" \
+            --source-sha "$GITHUB_SHA" --recipient "$KINGDOM_BACKUP_RECIPIENT" \
+            --pg-restore /usr/lib/postgresql/18/bin/pg_restore --age /usr/bin/age \
+            --age-keygen /usr/bin/age-keygen --node "$(command -v node)")"
+          unset KINGDOM_OWNER_AGE_IDENTITY
+          printf '%s\n' '### Verified archive receipt' '```json' "$receipt" '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove the verifier’s job-local encrypted inputs
+        if: always() && inputs.expected_recipient == ''
+        run: rm -rf -- "${RUNNER_TEMP:?}/native-rehearsal"
   registrar-config:
     needs: safety
     if: inputs.operation == 'registrar-config-inspect' || inputs.operation == 'registrar-config-commit'
@@ -189,8 +319,9 @@ jobs:
     # No Railway, bucket or signing secrets exist in the unapproved safety job.
     environment: production
     runs-on: ubuntu-24.04
-    # The step ceilings total 142 minutes. Reserve nine for transitions and runner cleanup.
-    timeout-minutes: 151
+    # The legacy prepare + promote route remains longest at 192 minutes.
+    # Rehearsal sealing and reuse are mutually exclusive alternatives.
+    timeout-minutes: 201
     permissions:
       contents: read
       actions: read
@@ -223,6 +354,9 @@ jobs:
       KINGDOM_IMAGE_RUN_ID: ${{ inputs.image_run_id }}
       KINGDOM_IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
       KINGDOM_IMAGE_MANIFEST_DIGEST: ${{ inputs.image_manifest_digest }}
+      KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
+      KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
+      KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         timeout-minutes: 3
@@ -272,9 +406,10 @@ jobs:
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ inputs.image_install_registry_credentials && secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN || '' }}
       - name: Run private backup and isolated restored-copy job; independently export encrypted recovery
         id: prepare
-        # 3 minutes to issue the request, 47:30 through receipt, and 12 for
+        if: inputs.rehearsal == ''
+        # 3 minutes to issue the request, 97:30 through receipt, and 12 for
         # export and manifest handoff. The remaining 3:30 is step headroom.
-        timeout-minutes: 66
+        timeout-minutes: 116
         env:
           KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
@@ -284,6 +419,7 @@ jobs:
         run: node knights-reforged/deployment/release/run.mjs prepare
       - name: Retain encrypted recovery backup before any deployment
         id: backup
+        if: inputs.rehearsal == ''
         timeout-minutes: 6
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -296,6 +432,7 @@ jobs:
           retention-days: 90
           if-no-files-found: error
       - name: Verify exact uploaded recovery receipt is visible through authenticated GitHub API
+        if: inputs.rehearsal == ''
         timeout-minutes: 2
         run: node knights-reforged/deployment/release/wait-recovery-artifact.mjs
         env:
@@ -303,6 +440,7 @@ jobs:
           KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
           KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
       - name: Independently download and verify retained recovery artifact
+        if: inputs.rehearsal == ''
         timeout-minutes: 6
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -313,10 +451,58 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/verified-backup
       - name: Verify retained ciphertext even for a backup-only rehearsal
+        if: inputs.rehearsal == '' && !inputs.record_rehearsal
         timeout-minutes: 3
         run: node knights-reforged/deployment/release/check-recovery.mjs
+      - name: Seal successful image rehearsal eligibility
+        if: inputs.record_rehearsal && !inputs.promote && inputs.rehearsal == ''
+        timeout-minutes: 2
+        run: node knights-reforged/deployment/release/rehearsal.mjs seal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
+          KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
+          KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
+      - name: Retain signed image rehearsal eligibility receipt
+        if: inputs.record_rehearsal && !inputs.promote && inputs.rehearsal == ''
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kingdom-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt.txt
+          retention-days: 90
+          if-no-files-found: error
+      - name: Select authenticated successful rehearsal artifacts
+        id: reuse
+        if: inputs.rehearsal != ''
+        timeout-minutes: 2
+        run: node knights-reforged/deployment/release/rehearsal.mjs select
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Independently download the selected rehearsal archive
+        if: inputs.rehearsal != ''
+        timeout-minutes: 6
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.reuse.outputs.archive_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.reuse.outputs.run_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified-backup
+      - name: Download the signed rehearsal receipt
+        if: inputs.rehearsal != ''
+        timeout-minutes: 2
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.reuse.outputs.receipt_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.reuse.outputs.run_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/rehearsal-eligibility
       - name: Promote only after every backup gate; verify health and saved realm
-        if: inputs.promote
+        if: inputs.promote && inputs.rehearsal == ''
         timeout-minutes: 35
         env:
           KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
@@ -326,6 +512,19 @@ jobs:
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
           KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ inputs.operation == 'image-release' && secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN || '' }}
+        run: node knights-reforged/deployment/release/run.mjs promote
+      - name: Promote the exact image from the separately approved rehearsal
+        if: inputs.promote && inputs.rehearsal != ''
+        # 40 minutes for pre-deploy/readiness, 20 for verify, and five for handoffs.
+        timeout-minutes: 65
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ secrets.KINGDOM_BACKUP_ACCESS_KEY_ID }}
+          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
+          KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
+          KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
         run: node knights-reforged/deployment/release/run.mjs promote
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

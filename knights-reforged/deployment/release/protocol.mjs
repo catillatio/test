@@ -9,18 +9,34 @@ export const protocol='kingdom-release-job-v2';
 export const releaseBudget=Object.freeze({
  // Allow six minutes for archive validation, encryption and verified export
  // after startup and the dump have used their share of preparation.
- preparationMs:1080000,backupExportReserveMs:360000,restoreMs:900000,checkerMs:600000,reconciliationMs:60000,
- // The checker can borrow unused preparation or restore time within the shared deadline.
- checkerMaxMs:900000,
+ preparationMs:1080000,backupExportReserveMs:360000,
+ // Current and 14-day capacity envelope. Production review must confirm the
+ // timing model and independent volume headroom before a rehearsal.
+ restoreMs:2400000,checkerMaxMs:2100000,reconciliationMs:60000,
  cleanupMs:120000,reportMs:60000,receiptMs:30000,headroomMs:120000,
- verifyMs:1200000,verifyCleanupMs:30000,controllerSetupMs:180000,controllerExportMs:720000,grantSeconds:3600
+ verifyMs:1200000,verifyCleanupMs:30000,controllerSetupMs:180000,controllerExportMs:720000,verifyGrantSeconds:3600,grantHeadroomMs:450000
 });
 export const backupDumpWindowMs=releaseBudget.preparationMs-releaseBudget.backupExportReserveMs;
-export const recoveryObservationMs=releaseBudget.preparationMs+releaseBudget.restoreMs+releaseBudget.checkerMs+
+export const recoveryObservationMs=releaseBudget.preparationMs+releaseBudget.restoreMs+releaseBudget.checkerMaxMs+
  releaseBudget.reconciliationMs+releaseBudget.cleanupMs+releaseBudget.reportMs+releaseBudget.receiptMs;
+export function restoreWindowMs(issuedAt,restoreStart,workEndsAt){
+ const unusedPreparationMs=Math.max(0,issuedAt+releaseBudget.preparationMs-restoreStart);
+ const checkerReserveMs=releaseBudget.checkerMaxMs+releaseBudget.reconciliationMs;
+ return Math.max(0,Math.min(releaseBudget.restoreMs+unusedPreparationMs,workEndsAt-restoreStart-checkerReserveMs));
+}
 export function requestLifetimeMs(mode){
  assert.ok(['prepare','verify'].includes(mode));
  return mode==='prepare'?recoveryObservationMs+releaseBudget.headroomMs:releaseBudget.verifyMs;
+}
+export function grantLifetimeSeconds(scope){
+ if(scope==='prepare'){
+  // The first grant may be signed before controller setup completes. Preserve
+  // its previous 7:30 margin and round up the one-second SigV4 timestamp.
+  return Math.ceil((releaseBudget.controllerSetupMs+requestLifetimeMs('prepare')+releaseBudget.grantHeadroomMs)/1000)+1;
+ }
+ if(scope==='export')return Math.ceil((releaseBudget.controllerExportMs+releaseBudget.headroomMs)/1000)+1;
+ assert.equal(scope,'verify');
+ return releaseBudget.verifyGrantSeconds;
 }
 export function reportDeadline(request){
  return Date.parse(request.expiresAt)-(request.mode==='prepare'?releaseBudget.headroomMs:0);
@@ -40,11 +56,11 @@ export function privateDatabase(value){
  assert.ok(!name.endsWith('_restore_test'),'A restored copy cannot be the source database.');
  return {url,host:url.hostname,name};
 }
-export function checkGrantExpiry(url,expiresAt){
+export function checkGrantExpiry(url,expiresAt,scope){
  const signed=new URL(url).searchParams;
  const stamp=signed.get('X-Amz-Date')??'',duration=Number(signed.get('X-Amz-Expires'));
  const parts=/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(stamp);
- assert.ok(parts&&Number.isSafeInteger(duration)&&duration>0&&duration<=releaseBudget.grantSeconds,'Invalid recovery grant lifetime.');
+ assert.ok(parts&&Number.isSafeInteger(duration)&&duration>0&&duration<=grantLifetimeSeconds(scope),'Invalid recovery grant lifetime.');
  const [,year,month,day,hour,minute,second]=parts;
  const iso=year+'-'+month+'-'+day+'T'+hour+':'+minute+':'+second+'.000Z',signedAt=Date.parse(iso);
  assert.ok(Number.isFinite(signedAt)&&new Date(signedAt).toISOString()===iso&&signedAt+duration*1000>=expiresAt,
@@ -52,6 +68,7 @@ export function checkGrantExpiry(url,expiresAt){
 }
 export function checkRequest(request,{now=Date.now()}={}){
  assert.equal(request.protocol,protocol);assert.ok(['prepare','verify'].includes(request.mode));
+ if(request.reusable!==undefined)assert.ok(request.mode==='prepare'&&request.reusable===true);
  assert.match(request.jobId,/^gh_[0-9]{1,20}_[0-9]{1,5}_[a-f0-9]{32}$/);
  assert.match(request.sha,sha);assert.match(request.candidateDigest,digest);
  for(const key of ['projectId','environmentId','gameServiceId','workerServiceId'])assert.match(request[key],uuid);
@@ -71,7 +88,7 @@ export function checkRequest(request,{now=Date.now()}={}){
   const url=new URL(request.urls[key]);assert.equal(url.origin,request.backupOrigin);
   assert.equal(url.protocol,'https:');assert.ok(!url.username&&!url.password&&!url.hash);
   assert.equal(url.searchParams.get('X-Amz-Algorithm'),'AWS4-HMAC-SHA256');
-  checkGrantExpiry(url,expiresAt);
+  checkGrantExpiry(url,expiresAt,request.mode);
   assert.match(url.searchParams.get('X-Amz-Signature')??'',digest);
   if(key.endsWith('Put'))assert.ok((url.searchParams.get('X-Amz-SignedHeaders')??'').split(';').includes('if-none-match'),'Uploads must be conditional, never overwrite recovery data.');
  }
@@ -117,6 +134,13 @@ export function checkJobReport(report,expected){
   assert.equal(report.restoredCopy.restoredDatabase,expected.copy);assert.equal(report.restoredCopy.restoredHost,expected.restoreHost);
   assert.match(report.restoredCopy.sha256??'',digest);assert.match(report.restoreClusterDigest??'',digest);
   assert.notEqual(report.sourceClusterDigest,report.restoreClusterDigest,'Restore target must be a different PostgreSQL cluster.');
+  if(expected.reusable===true){
+   assert.match(report.rehearsal?.sourceState??'',digest);
+   const copy=report.rehearsal.copyIdentity;
+   assert.equal(copy.name,expected.copy);assert.equal(copy.clusterDigest,report.restoreClusterDigest);
+   assert.match(copy.oid,/^[1-9][0-9]{0,9}$/);assert.match(copy.owner,/^[a-zA-Z0-9_-]{1,63}$/);
+   if(report.verifiedCopyIdentity)assert.equal(copy.oid,report.verifiedCopyIdentity.oid);
+  }
  }else{
   assert.equal(report.schemaHead,'055_achievement_gold_lookup.sql');assert.equal(report.active_bots,450+(report.population?.activeAddedBots??0));assert.equal(report.initialized,true);
  }

@@ -9,7 +9,7 @@ import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {releaseInputs,checkEnvironmentProtection} from '../deployment/release/guard.mjs';
-import {checkRequest,checkWorkerEnvironment,checkJobReport,privateDatabase,copyName,protocol,releaseBudget,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {checkRequest,checkWorkerEnvironment,checkJobReport,privateDatabase,copyName,protocol,grantLifetimeSeconds,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {signProof,verifyProof,requireReleaseProof} from '../deployment/release/proof.mjs';
 import {recoveryStore} from '../deployment/release/store.mjs';
 import {putFile,putReport,getFile,getReport} from '../deployment/release/transfer.mjs';
@@ -18,7 +18,7 @@ const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).rep
 const valid={GITHUB_REF:'refs/heads/release/production',GITHUB_EVENT_NAME:'workflow_dispatch',KINGDOM_RELEASE_ENABLED:'true',KINGDOM_RELEASE_TRANSPORT:'private-job-v2',KINGDOM_RAILWAY_AUTODEPLOY_DISABLED:'true',
  GITHUB_SHA:'a'.repeat(40),GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_GAME_SERVICE_ID:ids[2],RAILWAY_PG_SERVICE_ID:ids[3],RAILWAY_RELEASE_WORKER_SERVICE_ID:ids[4],RAILWAY_VERIFY_PG_SERVICE_ID:ids[5],
  KINGDOM_PRODUCTION_ORIGIN:'https://realm.example',KINGDOM_DATABASE_HOST:'game-db.railway.internal',KINGDOM_DATABASE_NAME:'railway',KINGDOM_RESTORE_DATABASE_HOST:'verify-db.railway.internal'};
-function grant(method,issuedAt,lifetimeSeconds=releaseBudget.grantSeconds){
+function grant(method,issuedAt,lifetimeSeconds=grantLifetimeSeconds('prepare')){
  const url=new URL('https://recovery.storage.example/object');
  const signingDate=new Date(issuedAt).toISOString().replace(/[-:]|[.]\d{3}/g,'');
  for(const [key,value]of Object.entries({
@@ -87,9 +87,13 @@ test('official S3 signing binds conditional uploads, exact object keys and one-h
  const store=recoveryStore({KINGDOM_BACKUP_ENDPOINT:'https://storage.example',KINGDOM_BACKUP_BUCKET:'realm-backups',KINGDOM_BACKUP_REGION:'auto',KINGDOM_BACKUP_ACCESS_KEY_ID:'fixture-only',KINGDOM_BACKUP_SECRET_ACCESS_KEY:'fixture-only'});
  try{
   const key='kingdom-releases/'+valid.GITHUB_SHA+'/'+jobId+'/realm.dump.age';
-  const put=new URL(await store.grant(key,'PUT'));assert.equal(put.protocol,'https:');assert.equal(put.hostname,'realm-backups.storage.example');assert.equal(put.searchParams.get('X-Amz-SignedHeaders'),'host;if-none-match');assert.equal(put.searchParams.get('X-Amz-Expires'),'3600');
-  assert.equal(new URL(await store.grant(key,'GET')).pathname,put.pathname);
-  await assert.rejects(store.grant('../other.dump','PUT'));
+  const put=new URL(await store.grant(key,'PUT','prepare'));assert.equal(put.protocol,'https:');assert.equal(put.hostname,'realm-backups.storage.example');assert.equal(put.searchParams.get('X-Amz-SignedHeaders'),'host;if-none-match');assert.equal(put.searchParams.get('X-Amz-Expires'),String(grantLifetimeSeconds('prepare')));
+  const exported=new URL(await store.grant(key,'GET','export'));
+  assert.equal(exported.pathname,put.pathname);
+  assert.equal(exported.searchParams.get('X-Amz-Expires'),String(grantLifetimeSeconds('export')));
+  await assert.rejects(store.grant(key,'PUT','export'));
+  await assert.rejects(store.grant(key,'GET','verify'));
+  await assert.rejects(store.grant('../other.dump','PUT','prepare'));
  }finally{store.close();}
 });
 test('all transfer helpers reject plaintext transport before opening any file or network request',async()=>{
@@ -225,7 +229,15 @@ test('workflow remains manual, serialized, environment-approved and independentl
  const runner=readFileSync(new URL('../deployment/release/run.mjs',import.meta.url),'utf8');
  assert.match(runner,/--skip-deploys/);assert.match(runner,/signProof/);assert.match(runner,/verified-backup/);assert.match(runner,/workerDeploymentId/);assert.doesNotMatch(workflow+runner,/RAILWAY_SSH_|StrictHostKeyChecking|ssh-keyscan|trust.on.first.use|['"]ssh['"]|db:seed|db:reset|dev:bots|grant-gray|initializePrivateAlpha/);
  const worker=readFileSync(new URL('../deployment/release/worker.mjs',import.meta.url),'utf8');assert.match(worker,/READ ONLY/);assert.match(worker,/default_transaction_read_only=on/);assert.doesNotMatch(worker,/dropdb|--clean|TRUNCATE|initializePrivateAlpha/);
- const migration=readFileSync(new URL('../deployment/migrate.mjs',import.meta.url),'utf8');assert.match(migration,/upgradeReport\.sha256,approval\.preservationSha256/);assert.ok(migration.indexOf('approval.preservationSha256')<migration.indexOf('const db = createDatabase'));
+ const migration=readFileSync(new URL('../deployment/migrate.mjs',import.meta.url),'utf8');
+ const proofCheck=migration.search(/await requireReleaseProof\(\)/);
+ const preservationCheck=migration.search(/upgradeReport\.sha256,\s*approval\.preservationSha256/);
+ const copyCheck=migration.search(/await reconcileRehearsalCopy\(copy,\s*process\.env\)/);
+ const livePool=migration.search(/^\s*db\s*=\s*createDatabase\(config\.databaseUrl\)/m);
+ const epochCheck=migration.search(/await readRehearsalState\(db\),\s*rehearsal\.sourceState/);
+ const liveMigration=migration.search(/await migrate\(db\)/);
+ assert.ok(proofCheck>=0&&proofCheck<preservationCheck&&preservationCheck<copyCheck&&copyCheck<livePool,'Release proof, preservation and copy verification precede opening the live pool.');
+ assert.ok(livePool<epochCheck&&epochCheck<liveMigration,'The live recovery epoch is checked before live migrations.');
  const image=readFileSync(new URL('../deployment/release/Dockerfile',import.meta.url),'utf8');assert.match(image,/ENTRYPOINT \[\]/);assert.match(image,/USER postgres/);
 });
 

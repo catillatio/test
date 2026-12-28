@@ -1,5 +1,36 @@
 # Kingdoms Restored — current authority index
 
+### Protected native archive verification — 2026-12-28 UTC
+
+The protected release workflow has a read-only archive verifier for a successful
+non-promoting rehearsal. It checks the exact GitHub ZIP, signed receipt and archive
+with [native PostgreSQL 18 tooling](../../deployment/release/verify-backup.py).
+The verification job needs a temporary Production environment identity secret.
+Before rotating the configured recipient, dispatch `archive-verify` with only
+the proposed public `expected_recipient` and both release switches off. It compares
+the bound identity without downloading an archive or proving backup readiness.
+Promotion still requires the owner's receipt dispatch and separate approval.
+
+### Protected image rehearsal reuse — 2026-12-27 UTC
+
+The local follow-up on `77ccdf3` adds an opt-in [rehearsal receipt](../../deployment/release/rehearsal.mjs)
+and separately approved image promotion against the same fresh backup and
+restored copy. [Production pre-deploy](../../deployment/migrate.mjs) still checks
+preservation, copy identity and the live recovery epoch before migration. The
+complete handoff records the focused tests, the Android timing gate and the
+one-release cost estimate. Historical recovery copies stay protected. The
+broader risk-based release classification remains a separate follow-up.
+
+### Local protected recovery qualification — 2026-12-27 UTC
+
+The local candidate is based on protected source `110ef92d888d1e56690472b5e6c7467cf5e4b0b6`.
+The local PostgreSQL 18 qualification uses the [disposable recovery benchmark](../../scripts/benchmark-upgrade-budget.mjs).
+The [release protocol](../../deployment/release/protocol.mjs) defines the shared
+worker and controller deadlines. The [registrar correction](../../deployment/release/retention/upgrade-observation-deadline.sql)
+requires a separate owner review of the installed independent recovery cluster.
+The December 27 complete handoff records the benchmark and pending production
+capacity, cost and backup-key gates. Storage cleanup is paused.
+
 ### Pending reviewed security integration — 2026-11-17 UTC
 
 The [two confirmed Medium fixes](../security/2026-11-16-practical-review.md)

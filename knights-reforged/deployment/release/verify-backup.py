@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Check one exact protected rehearsal on Linux. Only the receipt goes to stdout."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import stat
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+
+KEY_ENV = "KINGDOM_OWNER_AGE_IDENTITY"
+REPO = "catillatio/test"
+REPO_ID = 1422842538
+BRANCH = "release/production"
+MAX_ARCHIVE = 40 * 1024**3
+CHUNK = 1024**2
+HEX = re.compile(r"[0-9a-f]{64}")
+RECIPIENT = re.compile(r"age1[a-z0-9]{58}")
+NATIVE_ENV = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"}
+
+# Use the release's existing signature, worker report and freshness checks.
+CHECK_RECEIPT = """
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+const [root,keyFile]=process.argv.slice(1);
+const {archiveVerificationDeadline}=await import(pathToFileURL(join(root,'deployment/release/rehearsal.mjs')));
+const {checkJobReport}=await import(pathToFileURL(join(root,'deployment/release/protocol.mjs')));
+const {encoded,manifest,manifestDigest,artifact,run,source,recipient}=JSON.parse(readFileSync(0,'utf8'));
+const {signed,cutoff}=archiveVerificationDeadline(encoded,readFileSync(keyFile,'utf8'),{
+ input:{runId:String(run.id),attempt:String(run.run_attempt)},
+ recovery:{id:String(artifact.id),digest:artifact.digest,bytes:artifact.size_in_bytes}
+},source);
+const {request,report,backupKey}=manifest;
+assert.equal(signed.manifestDigest,manifestDigest);
+assert.equal(signed.createdAt,request.createdAt);
+assert.equal(signed.jobId,request.jobId);
+assert.equal(request.mode,'prepare');
+assert.equal(request.reusable,true);
+assert.equal(request.sha,source);
+assert.equal(request.backupRecipient,recipient);
+assert.ok(request.jobId.startsWith('gh_'+run.id+'_'+run.run_attempt+'_'));
+assert.equal(backupKey,'kingdom-releases/'+source+'/'+request.jobId+'/realm.dump.age');
+assert.equal(Object.hasOwn(request,'urls'),false);
+checkJobReport(report,request);
+process.stdout.write(String(cutoff));
+"""
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("verification failed")
+
+
+def read_small(path, limit=100_000):
+    with Path(path).open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(0 < len(data) <= limit)
+    return data
+
+
+def github_bindings(artifact, run, source):
+    require(re.fullmatch(r"[0-9a-f]{40}", source) is not None)
+    require(type(artifact["id"]) is int and artifact["id"] > 0)
+    require(type(run["id"]) is int and run["id"] > 0)
+    require(type(run["run_attempt"]) is int and run["run_attempt"] > 0)
+    require(run["path"] == ".github/workflows/production-release.yml")
+    require(run["status"] == "completed" and run["conclusion"] == "success")
+    require(run["event"] == "workflow_dispatch" and run["head_branch"] == BRANCH)
+    require(run["head_sha"] == source)
+    for repository in (run["repository"], run["head_repository"]):
+        require(repository["id"] == REPO_ID and repository["full_name"] == REPO)
+    require(artifact["name"] == f"kingdom-recovery-{run['id']}-{run['run_attempt']}")
+    require(artifact["expired"] is False)
+    expires = datetime.fromisoformat(artifact["expires_at"].replace("Z", "+00:00"))
+    require(expires > datetime.now(timezone.utc))
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["digest"]) is not None)
+    require(type(artifact["size_in_bytes"]) is int and 0 < artifact["size_in_bytes"] <= MAX_ARCHIVE)
+    found = artifact["workflow_run"]
+    require(found["id"] == run["id"] and found["head_branch"] == BRANCH)
+    require(found["head_sha"] == source)
+    require(found["repository_id"] == REPO_ID and found["head_repository_id"] == REPO_ID)
+
+
+def stream_hash(stream, expected_size, deadline):
+    digest = hashlib.sha256()
+    size = 0
+    while data := stream.read(CHUNK):
+        require(time.monotonic() < deadline)
+        size += len(data)
+        require(size <= expected_size)
+        digest.update(data)
+    require(size == expected_size and time.monotonic() < deadline)
+    return digest.hexdigest()
+
+
+def release_inputs(archive, artifact, run, args):
+    require(len(archive.infolist()) == 2)
+    manifest_name = next(name for name in archive.namelist() if name in (
+        "backup-manifest.json", ".release-artifacts/backup-manifest.json"
+    ))
+    dump_name = manifest_name.replace("backup-manifest.json", "realm.dump.age")
+    require(sorted(archive.namelist()) == sorted([manifest_name, dump_name]))
+    for entry in archive.infolist():
+        require(not entry.is_dir() and not entry.flag_bits & 1)
+    require(0 < archive.getinfo(manifest_name).file_size <= 100_000)
+    raw = archive.read(manifest_name)
+    manifest = json.loads(raw)
+    backup = manifest["report"]["backup"]
+    require(0 < backup["bytes"] < backup["encryptedBytes"] <= MAX_ARCHIVE)
+    require(archive.getinfo(dump_name).file_size == backup["encryptedBytes"])
+    require(RECIPIENT.fullmatch(args.recipient) is not None)
+    payload = dict(encoded=read_small(args.signed_receipt, 24_001).decode().strip(),
+                   manifest=manifest, manifestDigest=hashlib.sha256(raw).hexdigest(),
+                   run=run, artifact=artifact, source=args.source_sha, recipient=args.recipient)
+    response = subprocess.run(
+        [args.node, "--input-type=module", "-e", CHECK_RECEIPT, "--", args.release_root, args.verify_key],
+        input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=NATIVE_ENV, timeout=15, check=True,
+    ).stdout
+    require(re.fullmatch(rb"[0-9]{13}", response) is not None)
+    return dump_name, manifest, int(response) / 1000
+
+
+def pg_version(program):
+    version = subprocess.run([program, "--version"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=NATIVE_ENV, check=True, timeout=5).stdout
+    matched = re.fullmatch(rb"(pg_restore \(PostgreSQL\) 18\.[0-9]+)(?: [^\r\n]*)?\r?\n?", version)
+    require(matched is not None)
+    return matched[1].decode()
+
+
+def open_identity(args):
+    secret = os.environ.pop(KEY_ENV, None)
+    require(secret is not None and len(secret) <= 4096)
+    lines = [line.strip() for line in secret.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    require(len(lines) == 1 and re.fullmatch(r"AGE-SECRET-KEY-1[A-Z0-9]{20,120}", lines[0]) is not None)
+    fd = os.memfd_create("age-verification-identity", os.MFD_CLOEXEC)
+    try:
+        key = (lines[0] + "\n").encode("ascii")
+        require(os.write(fd, key) == len(key))
+        os.lseek(fd, 0, os.SEEK_SET)
+        path = f"/proc/self/fd/{fd}"
+        actual = subprocess.run(
+            [args.age_keygen, "-y", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=NATIVE_ENV, pass_fds=(fd,), check=True, timeout=5,
+        ).stdout.decode().strip()
+        require(actual == args.recipient)
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd, path
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def verify_streams(archive, dump, backup, args, fd, key_path, deadline):
+    encrypted, plaintext = hashlib.sha256(), hashlib.sha256()
+    toc, faults = bytearray(), []
+    children = []
+
+    def stop():
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+
+    require(deadline > time.monotonic())
+    timeout = threading.Timer(deadline - time.monotonic(), stop)
+    try:
+        decrypt = subprocess.Popen(
+            [args.age, "--decrypt", "--identity", key_path], pass_fds=(fd,), env=NATIVE_ENV,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        children.append(decrypt)
+        native = subprocess.Popen(
+            [args.pg_restore, "--list"], env=NATIVE_ENV, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        children.append(native)
+
+        def feed():
+            size = 0
+            try:
+                with archive.open(dump) as source, decrypt.stdin as sink:
+                    while data := source.read(CHUNK):
+                        size += len(data)
+                        require(size <= backup["encryptedBytes"])
+                        encrypted.update(data)
+                        sink.write(data)
+                require(size == backup["encryptedBytes"])
+            except Exception:
+                faults.append("ciphertext")
+                stop()
+
+        def read_toc():
+            try:
+                while data := native.stdout.read(65_536):
+                    require(len(toc) + len(data) <= 4 * CHUNK)
+                    toc.extend(data)
+            except Exception:
+                faults.append("native")
+                stop()
+
+        timeout.start()
+        feeder = threading.Thread(target=feed)
+        reader = threading.Thread(target=read_toc)
+        feeder.start()
+        reader.start()
+        size, listing = 0, native.stdin
+        try:
+            while data := decrypt.stdout.read(CHUNK):
+                size += len(data)
+                require(size <= backup["bytes"])
+                plaintext.update(data)
+                if listing is not None:
+                    try:
+                        listing.write(data)
+                    except BrokenPipeError:
+                        # pg_restore --list reads the TOC, not all table data.
+                        # Continue draining age to authenticate every byte.
+                        try:
+                            listing.close()
+                        except BrokenPipeError:
+                            pass
+                        listing = None
+            if listing is not None:
+                try:
+                    listing.close()
+                except BrokenPipeError:
+                    pass
+        except BaseException:
+            stop()
+            raise
+        finally:
+            feeder.join()
+            reader.join()
+        require(decrypt.wait() == 0 and native.wait() == 0 and not faults)
+        require(time.monotonic() < deadline and size == backup["bytes"])
+        require(encrypted.hexdigest() == backup["encryptedSha256"])
+        require(plaintext.hexdigest() == backup["sha256"])
+        require(re.search(rb"^;\s+Compression: zstd$", toc, re.M) is not None)
+        require(re.search(rb" TABLE public battles ", toc) is not None)
+        for table in (b"battles", b"land_partial_settlements", b"economy_entries"):
+            require(b" TABLE DATA public " + table + b" " in toc)
+        return plaintext.hexdigest()
+    finally:
+        timeout.cancel()
+        stop()
+        for child in children:
+            child.wait()
+            for stream in (child.stdin, child.stdout):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+
+def verify_recipient():
+    parser = argparse.ArgumentParser(description="Check the bound identity against a proposed public recipient.")
+    parser.add_argument("--recipient-only", dest="recipient", required=True)
+    parser.add_argument("--age-keygen", default="age-keygen")
+    args = parser.parse_args()
+    try:
+        require(RECIPIENT.fullmatch(args.recipient) is not None)
+        fd, _ = open_identity(args)
+        os.close(fd)
+        print(args.recipient)
+        return 0
+    except (Exception, KeyboardInterrupt):
+        print("VERIFICATION_FAILED KEY_BINDING_OR_RECIPIENT", file=sys.stderr)
+        return 1
+
+
+def main():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if sys.argv[1:2] == ["--recipient-only"]:
+        return verify_recipient()
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("archive", "artifact-metadata", "run-metadata", "signed-receipt",
+                 "verify-key", "release-root", "source-sha", "recipient"):
+        p.add_argument("--" + name, required=True)
+    for name in ("age", "age-keygen", "pg-restore", "node"):
+        p.add_argument("--" + name, default=name)
+    p.set_defaults(pg_restore="pg_restore")
+    args = p.parse_args()
+    deadline = time.monotonic() + 15 * 60
+    stage = "TRUSTED_ARTIFACT"
+    try:
+        artifact = json.loads(read_small(args.artifact_metadata))
+        run = json.loads(read_small(args.run_metadata))
+        github_bindings(artifact, run, args.source_sha)
+        with Path(args.archive).open("rb") as source:
+            file = os.fstat(source.fileno())
+            require(stat.S_ISREG(file.st_mode) and file.st_size == artifact["size_in_bytes"])
+            zip_hash = stream_hash(source, file.st_size, deadline)
+            require("sha256:" + zip_hash == artifact["digest"])
+            source.seek(0)
+            with zipfile.ZipFile(source) as archive:
+                dump, manifest, cutoff = release_inputs(archive, artifact, run, args)
+                deadline = min(deadline, time.monotonic() + cutoff - time.time())
+                require(deadline > time.monotonic())
+                stage = "POSTGRESQL_18"
+                version = pg_version(args.pg_restore)
+                stage = "KEY_BINDING_OR_RECIPIENT"
+                fd, identity = open_identity(args)
+                try:
+                    stage = "AUTHENTICATED_ARCHIVE_AND_NATIVE_TOC"
+                    backup = manifest["report"]["backup"]
+                    plain_hash = verify_streams(archive, dump, backup, args, fd, identity, deadline)
+                finally:
+                    os.close(fd)
+        request = manifest["request"]
+        print(json.dumps(dict(
+            artifactZipSha256=zip_hash, zipBytes=artifact["size_in_bytes"],
+            sourceSha=request["sha"], jobId=request["jobId"],
+            ciphertextSha256=backup["encryptedSha256"], ciphertextBytes=backup["encryptedBytes"],
+            plaintextSha256=plain_hash, plaintextBytes=backup["bytes"],
+            recipient=request["backupRecipient"], pgRestore=version,
+        ), separators=(",", ":")))
+        return 0
+    except (Exception, KeyboardInterrupt):
+        print("VERIFICATION_FAILED " + stage, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

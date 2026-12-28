@@ -10,7 +10,7 @@ export function signProof(payload,pem){
  const data=Buffer.from(JSON.stringify(payload));
  return Buffer.from(JSON.stringify({payload:data.toString('base64url'),signature:sign(null,data,key).toString('base64url')})).toString('base64url');
 }
-export function verifyProof(encoded,pem,env,actualCandidate,{now=Date.now(),imageIdentity}={}){
+export function readSignedProof(encoded,pem){
  assert.match(encoded??'',/^[A-Za-z0-9_-]{1,24000}$/,'A signed verified-backup approval is required.');
  const envelope=JSON.parse(Buffer.from(encoded,'base64url').toString('utf8'));
  assert.match(envelope.payload??'',/^[A-Za-z0-9_-]{1,20000}$/);assert.match(envelope.signature??'',/^[A-Za-z0-9_-]{86}$/);
@@ -18,7 +18,16 @@ export function verifyProof(encoded,pem,env,actualCandidate,{now=Date.now(),imag
  const key=createPublicKey(pem);assert.equal(key.asymmetricKeyType,'ed25519');
  const bytes=Buffer.from(envelope.payload,'base64url');
  assert.ok(verify(null,bytes,key,Buffer.from(envelope.signature,'base64url')),'Invalid release approval signature.');
- const proof=JSON.parse(bytes.toString('utf8'));
+ return JSON.parse(bytes.toString('utf8'));
+}
+export const rehearsalMaxAgeMs=150*60_000;
+export function rehearsalDeadline(createdAt){
+ const start=Date.parse(createdAt);
+ assert.ok(Number.isFinite(start)&&new Date(start).toISOString()===createdAt,'Invalid rehearsal timestamp.');
+ return start+rehearsalMaxAgeMs;
+}
+export function verifyProof(encoded,pem,env,actualCandidate,{now=Date.now(),imageIdentity}={}){
+ const proof=readSignedProof(encoded,pem);
  const artifactKind=env.KINGDOM_RELEASE_ARTIFACT_KIND||'source-v2';
  assert.ok(['source-v2','oci-image-v1'].includes(artifactKind));
  assert.equal(proof.protocol,artifactKind==='oci-image-v1'?'kingdom-release-proof-v3':'kingdom-release-proof-v2');
@@ -35,6 +44,14 @@ export function verifyProof(encoded,pem,env,actualCandidate,{now=Date.now(),imag
  assert.ok(Number.isSafeInteger(proof.backupBytes)&&proof.backupBytes>100000);assert.equal(proof.independentRecoveryVerified,true);
  assert.match(String(proof.artifactId),/^[1-9][0-9]{0,24}$/);assert.equal(proof.backupKeyVerified,true);
  assert.ok(Date.parse(proof.issuedAt)<=now+60000&&Date.parse(proof.expiresAt)>now&&Date.parse(proof.expiresAt)-Date.parse(proof.issuedAt)<=7200000,'Release approval expired. Rehearse and verify a fresh backup.');
+ if(proof.rehearsal!==undefined){
+  assert.equal(artifactKind,'oci-image-v1');
+  const {createdAt,sourceState,copyIdentity,receiptSha256}=proof.rehearsal;
+  assert.ok(Date.parse(createdAt)<=Date.parse(proof.issuedAt)&&Date.parse(proof.expiresAt)<=rehearsalDeadline(createdAt)&&Date.parse(proof.expiresAt)-Date.parse(proof.issuedAt)<=3600000,'Rehearsal backup is stale.');
+  for(const value of [sourceState,receiptSha256,copyIdentity.clusterDigest])assert.match(value,digest);
+  assert.equal(copyIdentity.name,proof.copy);assert.match(copyIdentity.oid,/^[1-9][0-9]{0,9}$/);
+  assert.match(copyIdentity.owner,/^[a-zA-Z0-9_-]{1,63}$/);
+ }
  return proof;
 }
 export async function requireReleaseProof(env=process.env){

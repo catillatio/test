@@ -6,12 +6,12 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {spawn,spawnSync} from 'node:child_process';
-import {backupDumpWindowMs,copyName,protocol,releaseBudget,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,copyName,protocol,releaseBudget,grantLifetimeSeconds,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 
 const folder=mkdtempSync(join(tmpdir(),'worker-substages-'));after(()=>rmSync(folder,{recursive:true,force:true}));
 const worker=new URL('../deployment/release/worker.mjs',import.meta.url),preload=fileURLToPath(new URL('./fixtures/release-worker.mjs',import.meta.url));
 const ids=Array.from({length:5},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
-const grant=now=>{const url=new URL('https://recovery.fixture.invalid/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':String(releaseBudget.grantSeconds),'X-Amz-Date':new Date(now).toISOString().replace(/[-:]|[.]\d{3}/g,''),'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);return url.href;};
+const grant=(now,mode)=>{const url=new URL('https://recovery.fixture.invalid/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':String(grantLifetimeSeconds(mode)),'X-Amz-Date':new Date(now).toISOString().replace(/[-:]|[.]\d{3}/g,''),'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);return url.href;};
 const env={PATH:process.env.PATH,NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1',KINGDOM_RELEASE_WORKER:'1',
  RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[3],RAILWAY_DEPLOYMENT_ID:ids[4],
  APP_ORIGIN:'https://realm.fixture.invalid',KINGDOM_BACKUP_ORIGIN:'https://recovery.fixture.invalid',
@@ -21,7 +21,7 @@ function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0,lifetimeMs=requ
  const jobId='gh_123_1_'+'a'.repeat(32),created=Date.now()-requestAgeMs;
  const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+lifetimeMs).toISOString(),
   projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[3],sourceHost:'game-db.railway.internal',sourceDatabase:'railway',restoreHost:'verify-db.railway.internal',
-  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created),backupGet:grant(created),reportPut:grant(created)}};
+  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created,jobMode),backupGet:grant(created,jobMode),reportPut:grant(created,jobMode)}};
  const trace=join(folder,'trace-'+number++),forbidden=trace+'-forbidden';writeFileSync(trace,'');
  const result=spawnSync(process.execPath,['--import',preload,fileURLToPath(worker)],{env:{...env,FIXTURE_MODE:mode,FIXTURE_WORKER_URL:worker.href,FIXTURE_TRACE:trace,FIXTURE_FORBIDDEN:forbidden,
   KINGDOM_RELEASE_JOB_REQUEST:Buffer.from(JSON.stringify(request)).toString('base64url'),...overrides},encoding:'utf8',timeout:15000});
@@ -72,7 +72,7 @@ for(const [mode,substage,last,tail]of[
 
 const verifiedTrace=[...source,...prerequisites,'backup','archive-list','plain-digest','encryption-space-check','ephemeral-key','ephemeral-recipient','encrypt','remove-plaintext','cipher-digest',
  'encrypted-upload','conditional-upload','remove-ciphertext','download-space-check','encrypted-download','decryption-space-check','decrypt','restored-digest','archive-list','remove-downloaded-ciphertext',
- 'restore-space-check','create-copy','copy-pool','restore-privilege-inspect','restore-privilege-defaults','restore-privilege-verify','copy-close','restore-copy','copy-migration-check','copy-pool','world-population-fence','copy-close'];
+ 'restore-space-check','create-copy','copy-pool','restore-privilege-inspect','restore-privilege-defaults','restore-privilege-verify','copy-close','restore-copy','remove-restored-plaintext','copy-migration-check','copy-pool','world-population-fence','copy-close'];
 const successTrace=[...verifiedTrace,...cleanup,'report-upload'];
 for(const mode of ['success','one_byte_above_limit','above_rounded_limit','phase_log_failure'])test('successful preparation retains the complete backup and restoration gates: '+mode,()=>{
  const result=run(mode);assert.equal(result.status,0);assert.equal(result.stderr,'');
@@ -159,18 +159,18 @@ for(const [mode,expired] of [['preparation_export_deadline',true],['encrypted_up
  assert.equal(result.timings.at(-1).event,'complete');
 });
 
-test('the checker can borrow early-stage time and still finish cleanup before reporting',()=>{
+test('an early restore preserves the complete checker and downstream cleanup windows',()=>{
  const result=run('checker_borrowed_time');
  assert.equal(result.status,0);assert.equal(result.stderr,'');
- assert.equal(result.diagnostics[0].timeout_ms,900000);
+ assert.equal(result.diagnostics[0].timeout_ms,releaseBudget.checkerMaxMs);
  assert.deepEqual(result.trace,successTrace);
 });
 
-test('slow preparation and restore clamp the checker deadline and leave time for reconciliation',()=>{
+test('late preparation and restore still reserve the complete checker and reconciliation windows',()=>{
  const result=run('checker_shared_limit');
  assert.equal(result.status,0);assert.equal(result.stderr,'');
- assert.equal(result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start').remaining_ms,releaseBudget.restoreMs);
- assert.equal(result.diagnostics[0].timeout_ms,610000);
+ assert.equal(result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start').remaining_ms,releaseBudget.restoreMs+5000);
+ assert.equal(result.diagnostics[0].timeout_ms,releaseBudget.checkerMaxMs);
  assert.deepEqual(result.trace,successTrace);
 });
 
@@ -178,7 +178,7 @@ test('a checker result at the shared cutoff fails closed without reconciliation 
  const result=run('checker_shared_expiry',{overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});
  assert.equal(result.status,1);assert.equal(result.stdout,'');
  assert.equal(result.stderr,'Private release verification failed at copy-migrations-and-preservation'+suffix);
- assert.equal(result.diagnostics[0].timeout_ms,610000);
+ assert.equal(result.diagnostics[0].timeout_ms,releaseBudget.checkerMaxMs);
  assert.deepEqual(result.trace,[...verifiedTrace.slice(0,verifiedTrace.indexOf('copy-migration-check')+1),...cleanup]);
 });
 
@@ -186,6 +186,13 @@ test('existing independent population requires its public key before backup or r
  const result=run('world_missing_key');assert.equal(result.status,1);assert.equal(result.stdout,'');
  assert.equal(result.stderr,'Private release verification failed at read-only-source-status'+suffix);assert.deepEqual(result.trace,source);
 });
+test('plaintext cleanup failure blocks preservation and successful evidence',()=>{
+ const result=run('remove-restored-plaintext');
+ assert.equal(result.status,1);
+ assert.equal(result.stderr,'Private release verification failed at isolated-restore'+suffix);
+ assert.deepEqual(result.trace,[...verifiedTrace.slice(0,verifiedTrace.indexOf('remove-restored-plaintext')+1),...cleanup]);
+});
+
 test('independent population fence follows migration verification and precedes every successful report',()=>{
  const result=run('world_present',{overrides:{KINGDOM_GRAVEYARD_VERIFY_KEY:'synthetic-public-key'}});assert.equal(result.status,0);assert.equal(result.stderr,'');assert.deepEqual(result.trace,successTrace);
 });
@@ -248,7 +255,7 @@ test('observed early preparation lends restore time and leaves the full checker 
  assert.deepEqual(result.trace,successTrace);
  const restore=result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start');
  assert.equal(restore.request_elapsed_ms,445696);
- assert.equal(restore.remaining_ms,1234304);
+ assert.equal(restore.remaining_ms,releaseBudget.preparationMs+releaseBudget.restoreMs-445696);
  assert.equal(result.diagnostics[0].timeout_ms,releaseBudget.checkerMaxMs);
 });
 
@@ -257,17 +264,18 @@ test('a restore reaching its shared deadline fails closed before the checker or 
  assert.equal(result.status,1);
  assert.equal(result.stderr,'Private release verification failed at isolated-restore'+suffix);
  const failure=result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='failure');
- assert.equal(failure.request_elapsed_ms,1680000);
+ assert.equal(failure.request_elapsed_ms,releaseBudget.preparationMs+releaseBudget.restoreMs);
  assert.equal(failure.remaining_ms,0);
  assert.deepEqual(result.trace,[...verifiedTrace.slice(0,verifiedTrace.indexOf('restore-copy')+1),...cleanup]);
 });
 
-test('a shorter request retains the nominal restore and leaves time for required verification',()=>{
+test('a shorter request trims restore and preserves the full checker reserve',()=>{
  const result=run('restore_short_request',{lifetimeMs:requestLifetimeMs('prepare')-360000});
  assert.equal(result.status,0,result.stderr);
  assert.deepEqual(result.trace,successTrace);
- assert.equal(result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start').remaining_ms,releaseBudget.restoreMs);
- assert.equal(result.diagnostics[0].timeout_ms,874305);
+ assert.equal(result.timings.find(event=>event.phase==='isolated-restore'&&event.event==='start').remaining_ms,
+  releaseBudget.preparationMs+releaseBudget.restoreMs-445696-360000);
+ assert.equal(result.diagnostics[0].timeout_ms,releaseBudget.checkerMaxMs);
 });
 
 for(const [mode,receipt]of[
@@ -280,7 +288,7 @@ for(const [mode,receipt]of[
  assert.ok(result.trace.indexOf('kill-SIGTERM')<result.trace.indexOf('kill-SIGKILL'));
  assert.ok(!result.trace.includes('copy-migration-check')&&!result.trace.includes('report-upload'));
  assert.equal(result.diagnostics.at(-1).category,'TIMEOUT');
- assert.equal(result.diagnostics.at(-1).timeout_ms,1233897);
+ assert.equal(result.diagnostics.at(-1).timeout_ms,releaseBudget.preparationMs+releaseBudget.restoreMs-445696-407);
  assert.equal(result.diagnostics.at(-1).signal,'SIGKILL');
 });
 
@@ -360,7 +368,7 @@ for(const [mode,category,exitCode,signal]of[
  assert.equal(result.stderr,'Private release verification failed at copy-migrations-and-preservation'+suffix);
  assert.equal(result.diagnostics.length,2,'one start and one failure even after error/duplicate close events');
  const {timeout_ms:checkerTimeout}=result.diagnostics[0];
- assert.ok(checkerTimeout>releaseBudget.checkerMs&&checkerTimeout<=releaseBudget.checkerMaxMs);
+ assert.ok(checkerTimeout>0&&checkerTimeout<=releaseBudget.checkerMaxMs);
  assert.deepEqual(result.diagnostics[0],{gate:'copy-migrations-and-preservation',event:'start',elapsed_ms:0,timeout_ms:checkerTimeout});
  const failure=result.diagnostics[1];
  assert.deepEqual(Object.keys(failure).sort(),['category','elapsed_ms','event','exit_code','gate','signal','timeout_ms']);

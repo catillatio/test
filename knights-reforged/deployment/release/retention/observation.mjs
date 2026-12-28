@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
-import {checkJobReport,copyName,privateDatabase,uuid,digest,protocol,httpsOrigin} from '../protocol.mjs';
+import {checkJobReport,copyName,privateDatabase,uuid,digest,protocol,httpsOrigin,requestLifetimeMs} from '../protocol.mjs';
 const hash=value=>createHash('sha256').update(JSON.stringify(value,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)?Object.fromEntries(Object.keys(item).sort().map(k=>[k,item[k]])):item)).digest('hex');
 const pick=(value,keys)=>Object.fromEntries(keys.map(key=>[key,value[key]]));
 export const registrationFields=['name','oid','owner','maintenanceDatabase','clusterDigest','sourceClusterDigest','jobId','workerDeploymentId','projectId','environmentId','gameServiceId','workerServiceId','sha','candidateDigest','sourceHost','sourceDatabase','restoreHost','createdAt','expiresAt','backupSha256','encryptedSha256','preservationSha256','reportSha256','evidenceSha256','populationSha256','accounts','bots','existingTablesVerified','passed','migrationReplay','liveDatabaseConnected'];
@@ -67,7 +67,7 @@ export function observationPayload(manifest){
  assert.match(q.sourceDatabase??'',/^[a-zA-Z0-9_-]{1,63}$/);assert.ok(!q.sourceDatabase.endsWith('_restore_test'));
  httpsOrigin(q.origin);assert.match(q.backupRecipient??'',/^age1[a-z0-9]{58}$/);
  const created=Date.parse(q.createdAt),expires=Date.parse(q.expiresAt);
- assert.ok(Number.isFinite(created)&&created<=Date.now()+60000&&expires>created&&expires-created<=3600000);
+ assert.ok(Number.isFinite(created)&&created<=Date.now()+60000&&expires>created&&expires-created<=requestLifetimeMs('prepare'));
  assert.equal(new Date(created).toISOString(),q.createdAt);assert.equal(new Date(expires).toISOString(),q.expiresAt);
  checkJobReport(r,q);
  for(const n of [r.accounts,r.bots,r.restoredCopy.accounts,r.restoredCopy.bots,r.restoredCopy.existingTablesVerified])assert.ok(Number.isSafeInteger(n));

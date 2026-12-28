@@ -878,6 +878,11 @@
       "weight": 1
     },
     {
+      "file": "tests/release-rehearsal.test.mjs",
+      "lane": "unit",
+      "weight": 1
+    },
+    {
       "file": "tests/release-report-readiness.test.mjs",
       "lane": "unit",
       "weight": 1
