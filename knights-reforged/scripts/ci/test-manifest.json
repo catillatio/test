@@ -873,6 +873,11 @@
       "weight": 1
     },
     {
+      "file": "tests/release-logical-cost.test.mjs",
+      "lane": "unit",
+      "weight": 1
+    },
+    {
       "file": "tests/release-registrar-config.test.mjs",
       "lane": "unit",
       "weight": 1
@@ -936,6 +941,11 @@
     },
     {
       "file": "tests/release-retention.test.mjs",
+      "lane": "unit",
+      "weight": 1
+    },
+    {
+      "file": "tests/release-rollback-guard.test.mjs",
       "lane": "unit",
       "weight": 1
     },

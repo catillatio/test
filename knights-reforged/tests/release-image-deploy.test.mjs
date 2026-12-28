@@ -110,14 +110,28 @@ function fixture(mode='success',{install=false,failedLatest=false,regional=false
   }
   throw Error('Unexpected fixture request');
  };
- const run=(verifyProtectedHead=async()=>{},verifyBeforeMutation)=>deployImage(settings,approval(),values,{api,wait:async ms=>{clock+=ms;},now:()=>clock,
-  credentials:install?{username:'catillatio',password:secret}:undefined,log:code=>logs.push(code),verifyProtectedHead,verifyBeforeMutation});
+ const run=(verifyProtectedHead=async()=>{},verifyBeforeMutation,rollbackCommand)=>deployImage(settings,approval(),values,{api,wait:async ms=>{clock+=ms;},now:()=>clock,
+  credentials:install?{username:'catillatio',password:secret}:undefined,log:code=>logs.push(code),verifyProtectedHead,verifyBeforeMutation,rollbackCommand});
  return {run,api,settings,values,trace,logs};
 }
 test('fresh logical recovery evidence can block the release before staging any game configuration',async()=>{
  const f=fixture();
  await assert.rejects(f.run(undefined,async()=>{throw Error('Archive no longer available');}),/Archive no longer available/);
  assert.deepEqual(f.trace,['inspect']);
+});
+test('code rollback changes only the exact reviewed guard before deploying once',async()=>{
+ const command="node --input-type=module -e 'console.log(1)'";
+ const make=applied=>fixture('success',{edit:(data,{committed})=>{
+  if(!committed)return;
+  data.environment.config.services[ids[2]].deploy.preDeployCommand=[applied];
+  data.game.preDeployCommand=[applied];
+ }});
+ for(const applied of [command,'node deployment/migrate.mjs']){
+  const f=make(applied),verify=async()=>{};
+  f.settings.rehearsalAdmissionDeadline=6000;f.values.KINGDOM_RESTORE_TEST_DATABASE='';
+  if(applied===command){assert.equal(await f.run(verify,verify,command),newId);assert.equal(f.trace.filter(x=>x==='deploy').length,1);}
+  else{await assert.rejects(f.run(verify,verify,command));assert.ok(!f.trace.includes('source'));assert.ok(!f.trace.includes('deploy'));}
+ }
 });
 for(const mode of ['success','same_committed_placeholder','empty_placeholder'])test('one exact image deployment follows staged receipt and unchanged parent: '+mode,async()=>{
  const f=fixture(mode);assert.equal(await f.run(),newId);

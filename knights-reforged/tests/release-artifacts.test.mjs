@@ -55,7 +55,7 @@ function check(retention,sha='a'.repeat(40)){
 }
 
 test('recovery, image and rehearsal uploads retain their exact file allowlists and policy',()=>{
- assert.equal(uploads.length,5);
+ assert.equal(uploads.length,6);
  const image=uploads.find(block=>block.includes('name: kingdom-image-'));
  const rehearsal=uploads.find(block=>block.includes('name: kingdom-rehearsal-'));
  const authentication=uploads.find(block=>block.includes('name: kingdom-recovery-authentication-'));
@@ -72,7 +72,11 @@ test('recovery, image and rehearsal uploads retain their exact file allowlists a
   const hidden=/^          include-hidden-files: (.+)$/m.exec(block);if(hidden)assert.equal(hidden[1],block===image?'true':'false');
  }
  assert.deepEqual(paths(recovery),recoveryPaths);assert.match(recovery,/^          if-no-files-found: error$/m);
- assert.deepEqual(paths(verification),[...recoveryPaths,'.release-artifacts/post-deploy.json']);assert.match(verification,/^        if: always\(\)$/m);assert.match(verification,/^          if-no-files-found: warn$/m);
+ assert.deepEqual(paths(verification),[...recoveryPaths,'.release-artifacts/post-deploy.json']);
+ assert.ok(verification.includes("if: always() && inputs.application_only == ''"));assert.match(verification,/^          if-no-files-found: warn$/m);
+ const application=uploads.find(block=>block.includes('path: .release-artifacts/post-deploy.json'));
+ assert.ok(application.includes("if: inputs.promote && inputs.application_only != ''"));
+ assert.deepEqual(application.match(/^          path: .+$/gm),['          path: .release-artifacts/post-deploy.json']);
 });
 
 test('prepare writes both finalized recovery files under GITHUB_WORKSPACE from repository cwd',()=>{prepare(repo);});

@@ -10,7 +10,7 @@ import http from 'node:http';import https from 'node:https';
 import net from 'node:net';import tls from 'node:tls';
 import dns from 'node:dns';import dgram from 'node:dgram';
 import child from 'node:child_process';import workers from 'node:worker_threads';
-import {backupDumpWindowMs,checkJobReport,releaseBudget,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,checkJobReport,logicalCiphertextLimitBytes,releaseBudget,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 
 const mode=process.env.FIXTURE_MODE;
 const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backend_unreadable'].includes(mode);
@@ -55,7 +55,7 @@ for(const [module,names]of[[http,['request','get']],[https,['request','get']],[n
  [child,['spawn','exec','execFile','fork','spawnSync','execSync','execFileSync']],[workers,['Worker']]])for(const name of names)module[name]=block;
 syncBuiltinESMExports();globalThis.fetch=block;
 
-const status={accounts:452,bots:450,active_bots:450,schemaHead:request.mode==='verify'||mode.startsWith('later_')?'055_achievement_gold_lookup.sql':'054_account_erasure.sql',initialized:true,sourceBytes:'2000000',clusterId:'1234567890'};
+const status={accounts:452,bots:450,active_bots:450,schemaHead:request.mode==='verify'||mode.startsWith('later_')?'055_achievement_gold_lookup.sql':'054_account_erasure.sql',initialized:true,sourceBytes:mode==='logical_source_larger_than_cap'?'20700000000':'2000000',clusterId:'1234567890'};
 const plain={sha256:'1'.repeat(64),bytes:200000},cipher={sha256:'2'.repeat(64),bytes:200500};
 const temporary='/offline-worker-only/kingdom-release-fixture';
 const snapshot='00000003-0000001B-1';
@@ -64,6 +64,7 @@ const source={
  async connect(){record('source-connect');if(mode==='source_failure')return fail();return {
   async query(sql){
    if(sql==='BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'){record('source-read-only');return {rows:[]};}
+   if(request.mode==='logical'&&sql==="SET LOCAL statement_timeout='20s'; SET LOCAL transaction_timeout='30s'"){record('source-logical-status-deadlines');return {rows:[]};}
    if(sql==='ROLLBACK'){record('source-rollback');return {rows:[]};}
    if(sql==="SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name='054_account_erasure.sql') AS installed"){record('source-privacy-schema');return {rows:[{installed:true}]};}
    if(sql==='SELECT EXISTS(SELECT 1 FROM account_erasures) AS recorded'){record('source-erasure-status');return {rows:[{recorded:mode==='later_erasure_missing_guard'}]};}
@@ -170,6 +171,7 @@ const fixture={
   const lateFailure=['','encryption_space_lost','download_space_lost','decryption_space_lost','restore_space_lost'][stage];
   if(mode===lateFailure)return {bavail:reserve+planned,bsize:1n};
   if(stage===0){
+   if(mode==='logical_source_larger_than_cap')return {bavail:7000000000n,bsize:1n};
    if(['below_rounded_limit','exact_rounded_limit','above_rounded_limit'].includes(mode)){
     // 2,002,944 + 2,068,480 + 4,096, before reserve.
     const limit=33763n;
@@ -211,6 +213,7 @@ const fixture={
   return block();
  },
  async putFile(url,path,options){
+  assert.notEqual(request.mode,'logical');
   assert.equal(url,request.urls.backupPut);assert.equal(path,temporary+'/realm.dump.age');
   assert.ok(options.signal instanceof AbortSignal);
   if(options.verifyExisting){
@@ -221,6 +224,15 @@ const fixture={
    if(preparationTiming)clock+=preparationTiming.uploadMs;
    if(mode==='encrypted_upload_failure')return fail();
   }
+ },
+ async putLogicalFile(url,path,{signal}){
+  assert.equal(request.mode,'logical');assert.equal(url,request.urls.backupPut);assert.equal(path,temporary+'/realm.dump.age');
+  assert.ok(signal instanceof AbortSignal);record('encrypted-upload');
+ },
+ async confirmLogicalPrecondition(url,size,{signal}){
+  assert.equal(request.mode,'logical');assert.equal(url,request.urls.backupPut);assert.equal(size,cipher.bytes);
+  assert.ok(signal instanceof AbortSignal);record('conditional-headers-only');
+  if(mode==='logical_conditional_rejected')return fail();
  },
  async getFile(url,path,expected){
   record('encrypted-download');assert.equal(url,request.urls.backupGet);
@@ -254,7 +266,7 @@ const fixture={
   const restoring=executable==='pg_restore'&&args[0]!=='--list';
   currentTool=upgrade?'copy-migration-check':restoring?'restore-copy':executable==='pg_dump'?'backup':'other';
   let output='',failed=false;
-  const expectedCap=executable==='pg_dump'?2000000:
+  const expectedCap=executable==='pg_dump'?(mode==='logical_source_larger_than_cap'?logicalCiphertextLimitBytes-1024*1024:2000000):
    executable==='age-keygen'&&args[0]==='-o'?4096:
    executable==='age'?args[0]==='--encrypt'?265616:200000:undefined;
   assert.equal(cap,expectedCap===undefined?undefined:'--fsize='+expectedCap+':'+expectedCap);
@@ -367,7 +379,7 @@ const mocks={
  '../../dist/expansion-population.js':'export const populationEvidence=async()=>null;',
  './candidate.mjs':"export const candidateDigest=async()=>(process.env.FIXTURE_MODE==='bad_candidate'?'e':'d').repeat(64);",
  './retention/observation.mjs':['captureCopyIdentity','registerVerifiedCopy'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n'),
- './transfer.mjs':['fileDigest','putFile','getFile','putReport'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n')
+ './transfer.mjs':['fileDigest','putFile','putLogicalFile','confirmLogicalPrecondition','getFile','putReport'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n')
 };
 const sources=new Map(Object.entries(mocks).map(([name,source])=>['worker-fixture:'+encodeURIComponent(name),source]));
 registerHooks({

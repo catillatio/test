@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,createHash} from 'node:crypto';
-import {once} from 'node:events';
+import {EventEmitter,once} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {mkdtemp,mkdir,stat,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {Writable} from 'node:stream';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {releaseInputs,checkEnvironmentProtection} from '../deployment/release/guard.mjs';
-import {checkRequest,checkWorkerEnvironment,checkJobReport,privateDatabase,copyName,protocol,grantLifetimeSeconds,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {checkRequest,checkWorkerEnvironment,checkJobReport,privateDatabase,copyName,protocol,grantLifetimeSeconds,logicalCiphertextLimitBytes,logicalObjectPrefix,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {signProof,verifyProof,requireReleaseProof} from '../deployment/release/proof.mjs';
-import {recoveryStore} from '../deployment/release/store.mjs';
-import {putFile,putReport,getFile,getReport} from '../deployment/release/transfer.mjs';
+import {checkLogicalRetention,recoveryStore} from '../deployment/release/store.mjs';
+import {putFile,putLogicalFile,confirmLogicalPrecondition,putReport,getFile,getReport} from '../deployment/release/transfer.mjs';
 
 const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
 const valid={GITHUB_REF:'refs/heads/release/production',GITHUB_EVENT_NAME:'workflow_dispatch',KINGDOM_RELEASE_ENABLED:'true',KINGDOM_RELEASE_TRANSPORT:'private-job-v2',KINGDOM_RAILWAY_AUTODEPLOY_DISABLED:'true',
@@ -99,7 +100,7 @@ test('official S3 signing binds conditional uploads, exact object keys and one-h
 test('logical grants cover only the fresh archive and its report without permitting overwrite',async()=>{
  const store=recoveryStore({KINGDOM_BACKUP_ENDPOINT:'https://storage.example',KINGDOM_BACKUP_BUCKET:'realm-backups',KINGDOM_BACKUP_REGION:'auto',KINGDOM_BACKUP_ACCESS_KEY_ID:'fixture-only',KINGDOM_BACKUP_SECRET_ACCESS_KEY:'fixture-only'});
  try{
-  const prefix='kingdom-releases/'+valid.GITHUB_SHA+'/'+jobId+'/';
+  const prefix=logicalObjectPrefix(valid.GITHUB_SHA,jobId);
   for(const file of ['logical.json','realm.dump.age']){
    const put=new URL(await store.grant(prefix+file,'PUT','logical'));
    const get=new URL(await store.grant(prefix+file,'GET','logical'));
@@ -107,10 +108,78 @@ test('logical grants cover only the fresh archive and its report without permitt
    assert.equal(put.searchParams.get('X-Amz-SignedHeaders'),'host;if-none-match');
    assert.equal(put.searchParams.get('X-Amz-Expires'),String(grantLifetimeSeconds('logical')));
   }
+  assert.equal(new URL(await store.grant(prefix+'realm.dump.age','GET','export')).pathname,'/'+prefix+'realm.dump.age');
+  await assert.rejects(store.grant(prefix.replace('kingdom-logical/','kingdom-releases/')+'realm.dump.age','PUT','logical'));
+  assert.throws(()=>logicalObjectPrefix(valid.GITHUB_SHA,jobId.replace('_1_','_2_')));
   await assert.rejects(store.grant(prefix+'prepare.json','PUT','logical'));
   await assert.rejects(store.grant(prefix+'logical.json','PUT','prepare'));
   await assert.rejects(store.grant(prefix+'logical.json','GET','export'));
  }finally{store.close();}
+});
+test('logical retention requires a read-only exact prefix rule of at most seven days',async()=>{
+ const rule={ID:'logical-expiry',Status:'Enabled',Filter:{Prefix:'kingdom-logical/'},Expiration:{Days:7}};
+ const check=rules=>checkLogicalRetention({send:async command=>{
+  assert.equal(command.constructor.name,'GetBucketLifecycleConfigurationCommand');
+  assert.deepEqual(command.input,{Bucket:'realm-backups'});
+  return {Rules:rules};
+ }},'realm-backups');
+ assert.equal(await check([rule,{...rule,Filter:{Prefix:'independent-archive/'}}]),7);
+ for(const rules of [[],[{...rule,Status:'Disabled'}],[{...rule,Expiration:{Days:8}}],
+  [rule,{...rule,Filter:{Prefix:''}}],[rule,{...rule,Filter:{Prefix:'kingdom-logical/old/'}}],
+  [rule,{...rule,Filter:{Tag:{Key:'scope',Value:'other'}}}],[{...rule,Filter:{Prefix:'kingdom-releases/'}}]]){
+  await assert.rejects(check(rules));
+ }
+});
+test('logical recovery sends one exact bounded PUT body',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'kingdom-logical-upload-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const path=join(root,'ciphertext'),payload=Buffer.alloc(256*1024,37);
+ await writeFile(path,payload);
+ const calls=[],chunks=[];
+ const request=(url,options,respond)=>{
+  calls.push(url);
+  assert.equal(options.method,'PUT');assert.equal(options.agent,false);
+  assert.equal(options.headers['if-none-match'],'*');
+  assert.equal(Number(options.headers['content-length']),payload.byteLength);
+  const outgoing=new Writable({write(chunk,_encoding,next){chunks.push(chunk);next();}});
+  outgoing.once('finish',()=>respond({statusCode:200,destroy(){}}));
+  return outgoing;
+ };
+ const url='https://storage.example/kingdom-logical/exact/ciphertext';
+ await putLogicalFile(url,path,{request});
+ assert.deepEqual(calls,[url]);
+ assert.deepEqual(Buffer.concat(chunks),payload);
+});
+test('logical precondition needs final 412 on the exact key and never sends a body or retries',async()=>{
+ const url='https://storage.example/kingdom-logical/exact/ciphertext';
+ async function check(event,status){
+  let calls=0,closed=0;
+  const request=(target,options,respond)=>{
+   calls++;
+   assert.equal(target,url);assert.equal(options.method,'PUT');assert.equal(options.agent,false);
+   assert.equal(options.headers['if-none-match'],'*');assert.equal(options.headers.expect,'100-continue');
+   assert.equal(options.headers['content-length'],'200000');
+   const task=new EventEmitter();
+   task.write=task.end=()=>assert.fail('Conditional probe tried to transmit bytes.');
+   task.destroy=()=>{closed++;};
+   task.flushHeaders=()=>queueMicrotask(()=>{
+    if(event)task.emit(event);
+    if(status)respond({statusCode:status,destroy(){}});
+   });
+   return task;
+  };
+  const result=confirmLogicalPrecondition(url,200000,{request});
+  if(event||status!==412)await assert.rejects(result,/did not prove/);
+  else await result;
+  assert.equal(calls,1);assert.equal(closed,1);
+ }
+ await check(null,412);
+ await check('continue',412);
+ await check('information',412);
+ await check('error');
+ await check(null,200);
+ await check(null,307);
+ await assert.rejects(confirmLogicalPrecondition(url,logicalCiphertextLimitBytes+1,{request:()=>assert.fail('Oversized request reached the network.')}));
 });
 test('all transfer helpers reject plaintext transport before opening any file or network request',async()=>{
  await assert.rejects(putFile('http://example.invalid','missing'));await assert.rejects(putReport('http://example.invalid',{}));await assert.rejects(getFile('http://example.invalid','missing',{}));await assert.rejects(getReport('http://example.invalid'));

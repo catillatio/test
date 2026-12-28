@@ -18,12 +18,15 @@ const config=loadConfig(); // Validate private Railway target before connecting.
 if(approval?.application){
   const {assertApplicationState}=await import('./release/application-state.mjs');
   const db=createDatabase(config.databaseUrl);
+  const safetyTimer=approval.application.profile==='gabe-recovery-v1'?setTimeout(()=>{
+    console.error('The bounded read-only password-recovery pre-deploy check timed out.');process.exit(1);
+  },45_000):undefined;
   try{
     await assertApplicationState(db,process.env,{schemaDigest:approval.application.schemaDigest,sourceState:approval.application.recovery.sourceState});
     assert.ok(Date.now()<Date.parse(approval.expiresAt),'The application-only approval expired during inspection.');
     console.log('Read-only application release checks passed.');
   }catch{throw new Error('Application-only database admission failed.');}
-  finally{await db.end();}
+  finally{try{await db.end();}finally{clearTimeout(safetyTimer);}}
 }else await applyMigrations();
 
 async function applyMigrations(){
