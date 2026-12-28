@@ -2,9 +2,14 @@
 
 ### Protected native archive verification — 2026-12-28 UTC
 
-The protected release workflow has a read-only archive verifier for a successful
-non-promoting rehearsal. It checks the exact GitHub ZIP, signed receipt and archive
-with [native PostgreSQL 18 tooling](../../deployment/release/verify-backup.py).
+The protected workflow separates `archive-authenticate` from `archive-verify`.
+Both check the exact GitHub ZIP and archive with
+[native PostgreSQL 18 tooling](../../deployment/release/verify-backup.py).
+Archive authentication reads the immutable archive and authenticated step records
+from the exact protected rehearsal attempt. A sealing failure or expired
+promotion window can still leave a valid recovery archive. The archive-only
+result cannot satisfy promotion. `archive-verify` still requires a successful
+rehearsal, its signed receipt and the original freshness window.
 The verification job needs a temporary Production environment identity secret.
 Before rotating the configured recipient, dispatch `archive-verify` with only
 the proposed public `expected_recipient` and both release switches off. It compares

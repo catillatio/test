@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {approval,ids,proof,runtimeEnv,workflowEnv} from './fixtures/release-image.mjs';
-import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recipientInputs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
+import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recipientInputs,recordsRehearsal,recoveryArchiveInputs,reuseInputs,selectRehearsal,selectRecoveryArchive} from '../deployment/release/rehearsal.mjs';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {rehearsalDeadline,signProof,verifyProof} from '../deployment/release/proof.mjs';
 import {claimRehearsal} from '../deployment/release/store.mjs';
@@ -126,6 +126,59 @@ test('the native verifier accepts selectors only for a separate read-only protec
  }
 });
 
+test('recovery archive authentication accepts a historical seal-only failure and cannot select promotion',async()=>{
+ const {env:base,input,p}=fixture();
+ const {runId,attempt,artifactId}=input, sourceSha=p.sha, verifierSha='b'.repeat(40);
+ const selectors={runId,attempt,artifactId,sourceSha};
+ const env={...base,GITHUB_SHA:verifierSha,KINGDOM_IMAGE_OPERATION:'archive-authenticate',KINGDOM_IMAGE_PROMOTE:'false',
+  KINGDOM_RECORD_REHEARSAL:'false',KINGDOM_REHEARSAL:JSON.stringify(selectors)};
+ assert.deepEqual(recoveryArchiveInputs(env),selectors);
+ assert.throws(()=>archiveInputs(env));
+ assert.throws(()=>reuseInputs({...env,KINGDOM_IMAGE_OPERATION:'image-release',KINGDOM_IMAGE_PROMOTE:'true'}));
+ for(const changes of [{KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_RECORD_REHEARSAL:'true'},{KINGDOM_EXPECTED_RECIPIENT:'age1'+'q'.repeat(58)},
+  {KINGDOM_REHEARSAL:JSON.stringify({...selectors,receiptId:input.receiptId})}])assert.throws(()=>recoveryArchiveInputs({...env,...changes}));
+
+ const steps=(names,conclusion)=>names.map(name=>({name,conclusion,status:'completed'}));
+ const safetyChecks=['Verify protected branch, owner approval rule and successful exact-commit checks','Validate owner rehearsal reuse intent'];
+ const recoveryChecks=['Authorize image release inside the protected production environment',
+  'Authenticate retained exact-image candidate and registry before recovery','Verify game target and empty staging before recovery without signing credentials',
+  'Run private backup and isolated restored-copy job; independently export encrypted recovery','Retain encrypted recovery backup before any deployment',
+  'Verify exact uploaded recovery receipt is visible through authenticated GitHub API','Independently download and verify retained recovery artifact'];
+ const seal='Seal successful image rehearsal eligibility';
+ const promotion=['Promote only after every backup gate; verify health and saved realm','Promote the exact image from the separately approved rehearsal'];
+ const skipped=['Retain signed image rehearsal eligibility receipt',...promotion];
+ function provider(change=()=>{}){
+  const repo={id:1422842538,full_name:'catillatio/test'};
+  const run={id:123,run_attempt:1,path:'.github/workflows/production-release.yml',event:'workflow_dispatch',
+   head_branch:'release/production',head_sha:sourceSha,repository:repo,head_repository:repo,status:'completed',conclusion:'failure'};
+  const executions={head_sha:sourceSha,status:'completed',run_attempt:1,run_id:123};
+  const release={...executions,name:'release',conclusion:'failure',steps:[...steps(recoveryChecks,'success'),...steps([seal],'failure'),...steps(skipped,'skipped')]};
+  const jobs={total_count:2,jobs:[{...executions,name:'safety',conclusion:'success',steps:steps(safetyChecks,'success')},release]};
+  const artifact={id:1234,name:'kingdom-recovery-123-1',expired:false,digest:'sha256:'+'7'.repeat(64),size_in_bytes:121000,
+   workflow_run:{id:123,head_sha:sourceSha,repository_id:repo.id,head_repository_id:repo.id}};
+  const head={protected:true,commit:{sha:verifierSha}};
+  const attemptRun=structuredClone(run);
+  change({head,run,attemptRun,jobs,release,artifact});
+  return async url=>{
+   const path=new URL(url).pathname;
+   if(path.endsWith('/jobs'))return Response.json(jobs);
+   if(path.endsWith('/attempts/1'))return Response.json(attemptRun);
+   if(path.endsWith('/runs/123'))return Response.json(run);
+   if(path.endsWith('/artifacts/1234'))return Response.json(artifact);
+   if(path.includes('/branches/'))return Response.json(head);
+   assert.fail('Unexpected provenance endpoint');
+  };
+ }
+ assert.equal((await selectRecoveryArchive(env,provider())).recovery.id,artifactId);
+ for(const change of [
+  ({head})=>{head.commit.sha=sourceSha;},({attemptRun})=>{attemptRun.head_sha=verifierSha;},
+  ({release})=>{release.run_attempt=2;},({release})=>{release.steps.find(step=>step.name===recoveryChecks.at(-1)).conclusion='failure';},
+  ({release})=>{release.steps.find(step=>step.name===promotion[0]).conclusion='success';},
+  ({artifact})=>{artifact.expired=true;},({artifact})=>{artifact.workflow_run.head_repository_id=99;},
+  ({artifact})=>{artifact.digest='0'.repeat(64);},({run})=>{run.path='.github/workflows/other.yml';}
+ ])await assert.rejects(selectRecoveryArchive(env,provider(change)));
+});
+
 test('a replacement recipient can be checked before rotation only in a separate protected read-only run',()=>{
  const f=fixture(), proposed='age1'+'q'.repeat(58);
  const env={...f.env,KINGDOM_IMAGE_OPERATION:'archive-verify',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_RECORD_REHEARSAL:'false',KINGDOM_REHEARSAL:'',
@@ -171,7 +224,7 @@ test('raw ZIP retrieval follows only a trusted authenticated storage redirect wi
 test('only the read-only Production verifier step receives the temporary recovery key',async()=>{
  const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
  const [,job]=workflow.split(/\n  archive-verify:\n|\n  registrar-config:\n/);
- assert.match(job,/if: inputs\.operation == 'archive-verify' && !inputs\.promote && !inputs\.record_rehearsal/);
+ assert.match(job,/if: \(inputs\.operation == 'archive-verify' \|\| inputs\.operation == 'archive-authenticate'\) && !inputs\.promote && !inputs\.record_rehearsal/);
  assert.match(job,/environment: production/);
  assert.match(job,/permissions:\n      contents: read\n      actions: read\n    env:/);
  assert.deepEqual(workflow.match(/secrets\.KINGDOM_OWNER_AGE_IDENTITY/g),['secrets.KINGDOM_OWNER_AGE_IDENTITY']);
@@ -181,10 +234,11 @@ test('only the read-only Production verifier step receives the temporary recover
  assert.match(verify,/\/usr\/lib\/postgresql\/18\/bin\/pg_restore/);
  assert.doesNotMatch(verify,/GH_TOKEN|github\.token/);
  assert.match(verify,/--recipient-only "\$KINGDOM_EXPECTED_RECIPIENT"/);
- for(const name of ['Select the exact successful rehearsal and check runner scratch','Download only the signed rehearsal eligibility receipt',
-  'Authenticate the signed eligibility and download the exact raw ZIP']){
+ for(const name of ['Select the exact protected recovery evidence and check runner scratch','Download the authenticated exact raw ZIP']){
   assert.ok(job.includes(`      - name: ${name}\n        if: inputs.expected_recipient == ''`));
  }
+ assert.match(job,/Download only the signed rehearsal eligibility receipt\n        if: inputs\.operation == 'archive-verify' && inputs\.expected_recipient == ''/);
+ assert.match(verify,/\bproof=\(--recovery-only\)/);
 });
 
 test('the recipient verifier accepts identity-file framing and reports only nonsecret failure labels',async t=>{
