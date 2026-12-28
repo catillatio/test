@@ -9,6 +9,9 @@ The verification job needs a temporary Production environment identity secret.
 Before rotating the configured recipient, dispatch `archive-verify` with only
 the proposed public `expected_recipient` and both release switches off. It compares
 the bound identity without downloading an archive or proving backup readiness.
+The verifier accepts UTF-8 identity files with LF or CRLF and an optional BOM.
+Failure labels distinguish missing or malformed input, public-only input, native
+age errors, and recipient mismatch. The key and native error output stay private.
 Promotion still requires the owner's receipt dispatch and separate approval.
 
 ### Protected image rehearsal reuse — 2026-12-27 UTC

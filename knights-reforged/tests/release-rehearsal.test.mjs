@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {createHash,generateKeyPairSync} from 'node:crypto';
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {approval,ids,proof,runtimeEnv,workflowEnv} from './fixtures/release-image.mjs';
 import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recipientInputs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
@@ -175,13 +177,50 @@ test('only the read-only Production verifier step receives the temporary recover
  assert.deepEqual(workflow.match(/secrets\.KINGDOM_OWNER_AGE_IDENTITY/g),['secrets.KINGDOM_OWNER_AGE_IDENTITY']);
  assert.doesNotMatch(job,/RAILWAY_TOKEN|KINGDOM_.*(?:SIGNING_KEY|ACCESS_KEY|REGISTRY_READ_TOKEN)|upload-artifact|run\.mjs (?:prepare|promote)/);
  const verify=job.split('      - name: Check the proposed recipient or verify the exact archive with PostgreSQL 18')[1].split('\n      - name:')[0];
- assert.match(verify,/secrets\.KINGDOM_OWNER_AGE_IDENTITY/);
+ assert.match(verify,/^          KINGDOM_OWNER_AGE_IDENTITY: \$\{\{ secrets\.KINGDOM_OWNER_AGE_IDENTITY \}\}$/m);
  assert.match(verify,/\/usr\/lib\/postgresql\/18\/bin\/pg_restore/);
  assert.doesNotMatch(verify,/GH_TOKEN|github\.token/);
  assert.match(verify,/--recipient-only "\$KINGDOM_EXPECTED_RECIPIENT"/);
  for(const name of ['Select the exact successful rehearsal and check runner scratch','Download only the signed rehearsal eligibility receipt',
   'Authenticate the signed eligibility and download the exact raw ZIP']){
   assert.ok(job.includes(`      - name: ${name}\n        if: inputs.expected_recipient == ''`));
+ }
+});
+
+test('the recipient verifier accepts identity-file framing and reports only nonsecret failure labels',async t=>{
+ const folder=await mkdtemp(join(tmpdir(),'rehearsal-recipient-'));
+ t.after(()=>rm(folder,{recursive:true,force:true}));
+ const verifier=fileURLToPath(new URL('../deployment/release/verify-backup.py',import.meta.url));
+ // Stub the native executable in CI. The mock identity is a shape-only test value.
+ const identity='AGE-SECRET-KEY-1'+'A'.repeat(58);
+ const expected='age1'+'q'.repeat(58),different='age1'+'z'.repeat(58);
+ const native=join(folder,'age-keygen'),rejected=join(folder,'age-keygen-reject'),invalid=join(folder,'age-keygen-invalid');
+ await writeFile(native,`#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+assert sys.argv[1] == "-y" and sys.argv[2].startswith("/proc/self/fd/")
+assert "KINGDOM_OWNER_AGE_IDENTITY" not in os.environ
+assert Path(sys.argv[2]).read_text() == ${JSON.stringify(identity+'\n')}
+print(${JSON.stringify(expected)})
+`,{mode:0o700});
+ await writeFile(rejected,'#!/usr/bin/python3\nimport sys\nprint("native error detail", file=sys.stderr)\nsys.exit(1)\n',{mode:0o700});
+ await writeFile(invalid,'#!/usr/bin/python3\nprint("unexpected native output")\n',{mode:0o700});
+ const run=(value,recipient=expected,executable=native)=>spawnSync('python3',[verifier,'--recipient-only',recipient,'--age-keygen',executable],{
+  env:{PATH:process.env.PATH,...(value===null?{}:{KINGDOM_OWNER_AGE_IDENTITY:value})},encoding:'utf8',timeout:10000
+ });
+ for(const value of [identity,identity+'\r\n','\ufeff# age identity\r\n'+identity+'\r\n']){
+  const result=run(value);
+  assert.deepEqual([result.status,result.stdout,result.stderr],[0,expected+'\n','']);
+ }
+ for(const [value,recipient,executable,label] of [
+  [null,expected,native,'IDENTITY_NOT_BOUND'],['',expected,native,'IDENTITY_NOT_BOUND'],
+  [expected,expected,native,'IDENTITY_IS_PUBLIC_RECIPIENT'],[identity+'\\n',expected,native,'IDENTITY_LITERAL_NEWLINE'],
+  [identity+'\n'+identity,expected,native,'IDENTITY_FORMAT_INVALID'],[identity,expected,rejected,'NATIVE_AGE_REJECTED'],
+  [identity,expected,invalid,'NATIVE_AGE_OUTPUT_INVALID'],[identity,expected,join(folder,'missing'),'NATIVE_AGE_UNAVAILABLE'],
+  [identity,different,native,'RECIPIENT_MISMATCH'],[identity,'invalid-recipient',native,'RECIPIENT_FORMAT_INVALID'],
+ ]){
+  const result=run(value,recipient,executable);
+  assert.deepEqual([result.status,result.stdout,result.stderr],[1,'',`VERIFICATION_FAILED ${label}\n`]);
  }
 });
 
