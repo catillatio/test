@@ -807,6 +807,16 @@
       "weight": 1
     },
     {
+      "file": "tests/release-application-authority.test.mjs",
+      "lane": "unit",
+      "weight": 1
+    },
+    {
+      "file": "tests/release-application-state.test.mjs",
+      "lane": "unit",
+      "weight": 1
+    },
+    {
       "file": "tests/release-artifacts.test.mjs",
       "lane": "unit",
       "weight": 1

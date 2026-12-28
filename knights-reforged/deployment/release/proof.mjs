@@ -4,6 +4,7 @@ import {candidateDigest} from './candidate.mjs';
 import {uuid,digest,sha,privateDatabase,copyName,httpsOrigin} from './protocol.mjs';
 import {readFile} from 'node:fs/promises';
 import {checkImageApproval} from './image-policy.mjs';
+import {applicationProofProtocol,checkApplicationProof} from './application-policy.mjs';
 
 export function signProof(payload,pem){
  const key=pem?.type==='private'?pem:createPrivateKey(pem);assert.equal(key.asymmetricKeyType,'ed25519');
@@ -29,16 +30,24 @@ export function rehearsalDeadline(createdAt){
 export function verifyProof(encoded,pem,env,actualCandidate,{now=Date.now(),imageIdentity}={}){
  const proof=readSignedProof(encoded,pem);
  const artifactKind=env.KINGDOM_RELEASE_ARTIFACT_KIND||'source-v2';
+ const application=proof.protocol===applicationProofProtocol;
  assert.ok(['source-v2','oci-image-v1'].includes(artifactKind));
- assert.equal(proof.protocol,artifactKind==='oci-image-v1'?'kingdom-release-proof-v3':'kingdom-release-proof-v2');
+ if(application)assert.equal(artifactKind,'oci-image-v1');
+ else{
+  assert.equal(proof.protocol,artifactKind==='oci-image-v1'?'kingdom-release-proof-v3':'kingdom-release-proof-v2');
+  assert.equal(proof.application,undefined);
+ }
  if(artifactKind==='oci-image-v1')checkImageApproval(proof.image,{sourceSha:env.KINGDOM_RELEASE_SHA,candidate:actualCandidate,reference:env.KINGDOM_RELEASE_IMAGE_REFERENCE,digest:env.KINGDOM_RELEASE_IMAGE_DIGEST,identity:imageIdentity});
  else{assert.equal(imageIdentity,undefined);assert.equal(proof.image,undefined);assert.ok(!env.KINGDOM_RELEASE_IMAGE_REFERENCE&&!env.KINGDOM_RELEASE_IMAGE_DIGEST);}
  assert.equal(proof.repository,'catillatio/test');assert.equal(proof.branch,'release/production');assert.equal(proof.approvalEnvironment,'production');
  assert.match(proof.sha,sha);assert.equal(proof.sha,env.KINGDOM_RELEASE_SHA);assert.equal(proof.candidateDigest,actualCandidate);
  for(const [key,variable] of [['projectId','RAILWAY_PROJECT_ID'],['environmentId','RAILWAY_ENVIRONMENT_ID'],['gameServiceId','RAILWAY_SERVICE_ID']]){assert.match(proof[key],uuid);assert.equal(proof[key],env[variable]);}
  assert.equal(httpsOrigin(proof.origin),httpsOrigin(env.APP_ORIGIN));
- const source=privateDatabase(env.DATABASE_URL),restore=privateDatabase(env.KINGDOM_RESTORE_DATABASE_URL);
- assert.equal(proof.sourceHost,source.host);assert.equal(proof.sourceDatabase,source.name);assert.equal(proof.restoreHost,restore.host);assert.notEqual(source.host,restore.host);
+ const source=privateDatabase(env.DATABASE_URL);
+ assert.equal(proof.sourceHost,source.host);assert.equal(proof.sourceDatabase,source.name);
+ if(application){checkApplicationProof(proof,env,now);return proof;}
+ const restore=privateDatabase(env.KINGDOM_RESTORE_DATABASE_URL);
+ assert.equal(proof.restoreHost,restore.host);assert.notEqual(source.host,restore.host);
  assert.equal(proof.copy,copyName(proof.jobId));assert.equal(proof.copy,env.KINGDOM_RESTORE_TEST_DATABASE);
  assert.match(proof.backupSha256,digest);assert.match(proof.encryptedSha256,digest);assert.match(proof.preservationSha256,digest);
  assert.ok(Number.isSafeInteger(proof.backupBytes)&&proof.backupBytes>100000);assert.equal(proof.independentRecoveryVerified,true);

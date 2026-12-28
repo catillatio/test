@@ -182,22 +182,41 @@ async function checkpoint(sql:Sql,state:JournalState,scope:string,publicKey:stri
  const old=(await sql.query('SELECT root_sha256 FROM account_erasure_checkpoints WHERE sequence=$1',[state.sequence])).rows[0];
  if(old)assert.equal(old.root_sha256,state.root);else await sql.query('INSERT INTO account_erasure_checkpoints(sequence,root_sha256,source_scope_sha256) VALUES($1,$2,$3)',[state.sequence,state.root,scope]);
 }
-export async function assertErasureFence(db:Database,options:{required:boolean;journalPath?:string;publicKey?:string;journalUrl?:string;journalToken?:string;journalScope?:string;fetcher?:typeof fetch}){
- try{
- const installed=await privacySchema(db);const hasRecords=installed&&!!(await db.query('SELECT 1 FROM account_erasures LIMIT 1')).rowCount;
+interface ErasureFenceOptions {required:boolean;journalPath?:string;publicKey?:string;journalUrl?:string;journalToken?:string;journalScope?:string;fetcher?:typeof fetch}
+async function activeJournal(sql:Sql,options:ErasureFenceOptions){
+ const installed=await privacySchema(sql);const hasRecords=installed&&!!(await sql.query('SELECT 1 FROM account_erasures LIMIT 1')).rowCount;
  if(!options.required&&!hasRecords)return;
  assert.ok(installed&&options.required&&options.publicKey&&(options.journalUrl||options.journalPath),'Erasure reconciliation is required before startup.');
  const state=options.journalUrl?await readRemoteJournal({journalUrl:options.journalUrl,journalToken:options.journalToken??'',journalScope:options.journalScope??'',publicKey:options.publicKey,fetcher:options.fetcher}):await readJournal(options.journalPath!,options.publicKey);
- await transaction(db,async sql=>{
-  await sql.query("SET LOCAL statement_timeout='120s'; SET LOCAL transaction_timeout='300s'");await pinRelations(sql);
-  const dashboard=await assertReviewedSchema(sql);
-  const receipts=(await sql.query('SELECT * FROM account_erasures')).rows;
-  assert.equal(receipts.length,state.entries.length,'Unreconciled restored account data.');
-  for(const entry of state.entries){
-   const receipt=receipts.find(r=>r.operation_id===entry.intent.operationId);assert.ok(receipt);
-   verifyReceiptApproval(receipt,entry,options.publicKey!,dashboard);await verifyErased(sql,entry.intent,receipt.outcome);
-  }
-  if(state.sequence){const mark=(await sql.query('SELECT root_sha256 FROM account_erasure_checkpoints WHERE sequence=$1',[state.sequence])).rows[0];assert.equal(mark?.root_sha256,state.root,'Journal checkpoint mismatch.');}
- },{expansionLock:'exclusive'});
+ return {state,publicKey:options.publicKey};
+}
+
+async function assertJournalReceipts(sql:Sql,{state,publicKey}:{state:JournalState;publicKey:string}){
+ const dashboard=await assertReviewedSchema(sql);
+ const receipts=(await sql.query('SELECT * FROM account_erasures')).rows;
+ assert.equal(receipts.length,state.entries.length,'Unreconciled restored account data.');
+ for(const entry of state.entries){
+  const receipt=receipts.find(r=>r.operation_id===entry.intent.operationId);assert.ok(receipt);
+  verifyReceiptApproval(receipt,entry,publicKey,dashboard);await verifyErased(sql,entry.intent,receipt.outcome);
+ }
+ if(state.sequence){const mark=(await sql.query('SELECT root_sha256 FROM account_erasure_checkpoints WHERE sequence=$1',[state.sequence])).rows[0];assert.equal(mark?.root_sha256,state.root,'Journal checkpoint mismatch.');}
+}
+
+export async function assertErasureFenceSnapshot(sql:Sql,options:ErasureFenceOptions){
+ try{
+  const journal=await activeJournal(sql,options);
+  if(journal)await assertJournalReceipts(sql,journal);
+ }catch{throw new Error('Account erasure reconciliation failed; startup/promotion is blocked.');}
+}
+
+export async function assertErasureFence(db:Database,options:ErasureFenceOptions){
+ try{
+  const journal=await activeJournal(db,options);
+  if(!journal)return;
+  await transaction(db,async sql=>{
+   await sql.query("SET LOCAL statement_timeout='120s'; SET LOCAL transaction_timeout='300s'");
+   await pinRelations(sql);
+   await assertJournalReceipts(sql,journal);
+  },{expansionLock:'exclusive'});
  }catch{throw new Error('Account erasure reconciliation failed; startup/promotion is blocked.');}
 }

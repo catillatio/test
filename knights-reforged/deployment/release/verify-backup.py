@@ -375,9 +375,15 @@ def main():
             recipient=request["backupRecipient"], pgRestore=version,
         )
         if args.recovery_only:
+            recovery = {key: request[key] for key in ("createdAt", "projectId", "environmentId",
+                        "gameServiceId", "sourceHost", "sourceDatabase")}
+            report = manifest["report"]
+            recovery.update(sourceClusterDigest=report["sourceClusterDigest"],
+                            sourceState=report["rehearsal"]["sourceState"],
+                            preservationSha256=report["restoredCopy"]["sha256"])
             result = dict(protocol="kingdom-recovery-archive-authentication-v1",
                           runId=str(run["id"]), attempt=str(run["run_attempt"]),
-                          artifactId=str(artifact["id"]), authentication=result)
+                          artifactId=str(artifact["id"]), authentication=result, recovery=recovery)
         print(json.dumps(result, separators=(",", ":")))
         return 0
     except IdentityVerificationError as failure:
