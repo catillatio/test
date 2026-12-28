@@ -18,7 +18,7 @@ export function logicalCostModel({worker,source,game,retentionDays,rolloutSecond
  const transfer=3.05*0.05;
  const storage=2.95*0.015*(retentionDays+1)/30;
  const workerCost=compute(worker,24);
- const sourceCost=compute(source,12.5);
+ const sourceCost=compute(source,12.75);
  const rollout=compute(game,rolloutSeconds/60);
  const directPhaseTotal=transfer+storage+workerCost+sourceCost+rollout;
  return {transfer,storage,worker:workerCost,source:sourceCost,rollout,directPhaseTotal,sourceMemoryReserve,
