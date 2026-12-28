@@ -96,7 +96,7 @@ function startWorkerBudget(request){
 }
 
 const recoveryPhases=new Set([
- 'read-only-source-status','read-only-backup','plaintext-archive-validation','backup-encryption','ciphertext-digest',
+ 'read-only-source-status','source-recovery-epoch','read-only-backup','plaintext-archive-validation','backup-encryption','ciphertext-digest',
  'encrypted-export','conditional-write-enforcement','encrypted-download','encrypted-readback-verification',
  'isolated-restore','copy-migrations-and-preservation','reconciliation','recovery-cleanup',
  'verified-recovery-report','post-deployment-report'
