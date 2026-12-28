@@ -6,6 +6,7 @@ import {imagePolicy,imageRepository} from '../deployment/release/image-policy.mj
 import {prepareRollbackCommand} from '../deployment/release/rollback-command.mjs';
 import {assertNoActiveRecovery,rollbackReadOnlyDatabase} from '../deployment/release/rollback-guard.mjs';
 import {codeRollbackProtocol,rollbackCandidateDigest,rollbackImageReference,rollbackSourceSha,verifyRollbackProof} from '../deployment/release/rollback-proof.mjs';
+import {rollbackInputs} from '../deployment/release/code-rollback.mjs';
 
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
 const now=Date.parse('2026-12-30T10:00:00Z');
@@ -25,6 +26,16 @@ const proof={protocol:codeRollbackProtocol,repository:'catillatio/test',branch:'
  sourceSha:rollbackSourceSha,imageReference:rollbackImageReference,candidateDigest:rollbackCandidateDigest,
  guardDigest:fingerprint,schemaDigest:'c'.repeat(64),sourceState:'d'.repeat(64),
  recovery:{createdAt:date(-25*60_000),expiresAt:date(4*86400_000),bindingSha256:'e'.repeat(64)}};
+
+test('code rollback dispatch requires a new owner request with an exclusive exact deployment',()=>{
+ const input={GITHUB_REPOSITORY:'catillatio/test',GITHUB_REF:'refs/heads/release/production',GITHUB_EVENT_NAME:'workflow_dispatch',
+  GITHUB_RUN_ATTEMPT:'1',GITHUB_ACTOR:'owner',GITHUB_TRIGGERING_ACTOR:'owner',KINGDOM_RELEASE_OWNER:'owner',
+  KINGDOM_IMAGE_OPERATION:'image-code-rollback',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_IMAGE_EXCLUSIVE_WINDOW:'true',KINGDOM_ROLLBACK_FROM:id(5)};
+ assert.equal(rollbackInputs(input),id(5));
+ for(const change of [{GITHUB_RUN_ATTEMPT:'2'},{GITHUB_TRIGGERING_ACTOR:'other'},{KINGDOM_ROLLBACK_FROM:'latest'},
+  {KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_IMAGE_EXCLUSIVE_WINDOW:'false'},{KINGDOM_IMAGE_RUN_ID:'500'},
+  {KINGDOM_APPLICATION_ONLY:'{}'},{KINGDOM_REHEARSAL:'{}'}])assert.throws(()=>rollbackInputs({...input,...change}));
+});
 
 function signed(value){
  const bytes=Buffer.from(JSON.stringify(value));

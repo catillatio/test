@@ -4,8 +4,9 @@ import {createReadStream,createWriteStream} from 'node:fs';
 import {finished,pipeline} from 'node:stream/promises';
 import {Readable,Transform} from 'node:stream';
 import {stat} from 'node:fs/promises';
+import {request as httpsRequest} from 'node:https';
 import timers from 'node:timers/promises';
-import {recoveryObservationMs,releaseBudget} from './protocol.mjs';
+import {logicalCiphertextLimitBytes,recoveryObservationMs,releaseBudget} from './protocol.mjs';
 const httpsOnly=url=>{const target=new URL(url);assert.equal(target.protocol,'https:');assert.ok(!target.username&&!target.password);};
 
 function operationSignal(timeout,signal){
@@ -46,6 +47,63 @@ export async function putFile(url,path,{verifyExisting=false,signal}={}){
  }
  active.throwIfAborted();
  if(body.errored)throw body.errored;
+}
+function logicalPutHeaders(size){
+ assert.ok(Number.isSafeInteger(size)&&size>0&&size<=logicalCiphertextLimitBytes,'Logical archive exceeds its cost envelope.');
+ return {'if-none-match':'*','content-type':'application/octet-stream','content-length':String(size)};
+}
+export async function putLogicalFile(url,path,{signal,request=httpsRequest}={}){
+ httpsOnly(url);
+ const {size}=await stat(path),headers=logicalPutHeaders(size);
+ const active=operationSignal(600000,signal);
+ active.throwIfAborted();
+ // Use one socket and no redirect, retry, or pooled transport. A changing file
+ // cannot put bytes beyond the signed request's verified Content-Length.
+ let task,response;
+ const accepted=new Promise((resolve,reject)=>{
+  task=request(url,{method:'PUT',agent:false,headers,signal:active},result=>{
+   response=result;
+   if(result.statusCode>=200&&result.statusCode<300)resolve();
+   else reject(new Error('Private logical recovery upload failed.'));
+  });
+  task.on('error',()=>reject(new Error('Private logical recovery upload failed.')));
+ });
+ const body=createReadStream(path,{start:0,end:size-1,signal:active});
+ try{
+  await Promise.all([pipeline(body,task,{signal:active}),accepted]);
+  active.throwIfAborted();
+  assert.equal(body.bytesRead,size,'Private logical recovery upload did not consume the expected bytes.');
+ }finally{
+  body.destroy();response?.destroy();task?.destroy();
+ }
+}
+// Recheck the exact object without opening or sending a second archive body.
+// A provider or intermediary that accepts the body first cannot qualify.
+export async function confirmLogicalPrecondition(url,size,{signal,request=httpsRequest}={}){
+ httpsOnly(url);
+ const headers={...logicalPutHeaders(size),expect:'100-continue'};
+ const active=operationSignal(15000,signal);
+ active.throwIfAborted();
+ await new Promise((resolve,reject)=>{
+  let settled=false;
+  const finish=accepted=>{
+   if(settled)return;
+   settled=true;
+   task.destroy();
+   if(accepted)resolve();
+   else reject(new Error('Recovery storage did not prove the conditional write without an archive body.'));
+  };
+  const task=request(url,{method:'PUT',agent:false,headers,signal:active},response=>{
+   response.destroy();finish(response.statusCode===412);
+  });
+  task.on('error',()=>finish(false));
+  task.once('continue',()=>finish(false));
+  task.once('information',()=>finish(false));
+  // Deliberately no write() or end(). The nonzero Content-Length prevents a
+  // complete request without the body, even if the precondition is ignored.
+  task.flushHeaders();
+ });
+ active.throwIfAborted();
 }
 export async function putReport(url,report,{signal}={}){
  httpsOnly(url);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {test} from 'node:test';
-import {applicationBackupQuery,applicationInputs,readApplicationBackup,readApplicationRecovery} from '../deployment/release/application-authority.mjs';
+import {applicationBackupQuery,applicationInputs,readApplicationBackup,readApplicationRecovery,readProtectedLogical} from '../deployment/release/application-authority.mjs';
 import {imageRepository} from '../deployment/release/image-policy.mjs';
 
 const now=()=>Date.parse('2026-12-30T10:00:00.000Z');
@@ -31,7 +31,14 @@ test('application-only dispatch is exclusive, owner-authorized, and binds a dige
  }
  const {snapshotId:oldSnapshot,volumeId:oldVolume,volumeInstanceId:oldInstance,...common}=input;
  const gabe={...common,profile:'gabe-recovery-v1'};
- assert.deepEqual(applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify(gabe)}),gabe);
+ assert.deepEqual(applicationInputs({...env,KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_APPLICATION_ONLY:JSON.stringify(gabe)}),gabe);
+ assert.throws(()=>applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify(gabe)}));
+ const promoted={...gabe,logical:{runId:'501',artifactId:'502',artifactDigest:'sha256:'+hex}};
+ assert.deepEqual(applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify(promoted)}),promoted);
+ for(const invalid of [{...promoted.logical,runId},{...promoted.logical,artifactDigest:hex}]){
+  assert.throws(()=>applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify({...promoted,logical:invalid})}));
+ }
+ assert.throws(()=>applicationInputs({...env,KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_APPLICATION_ONLY:JSON.stringify(promoted)}));
  for(const invalid of [{...input,profile:gabe.profile},{...gabe,profile:'any-auth-change'},common]){
   assert.throws(()=>applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify(invalid)}));
  }
@@ -69,6 +76,28 @@ const downloadUrl='https://test.blob.core.windows.net/immutable-receipt?sig=synt
 const repo={id:13,full_name:env.GITHUB_REPOSITORY};
 const workflowRun=(run,head_sha,conclusion)=>({id:Number(run),run_attempt:1,path:'.github/workflows/production-release.yml',event:'workflow_dispatch',
  head_branch:'release/production',head_sha,repository:repo,head_repository:repo,status:'completed',conclusion});
+test('an independent logical backup must come from a successful protected non-promoting attempt',async()=>{
+ const logical={runId:'440',artifactId:'441',artifactDigest:hash};
+ const run={...workflowRun(logical.runId,sha,'success'),actor:{login:'owner'},triggering_actor:{login:'owner'}};
+ const artifact={id:441,name:'kingdom-recovery-440-1',expired:false,digest:hash,size_in_bytes:2_950_000_000,
+  workflow_run:{id:440,head_sha:sha,head_branch:'release/production',repository_id:13,head_repository_id:13},expires_at:'2027-01-04T10:00:00Z'};
+ const job=(name,steps)=>({name,status:'completed',conclusion:'success',run_id:440,run_attempt:1,head_sha:sha,steps});
+ const jobs=[job('safety',[step('Verify protected branch, owner approval rule and successful exact-commit checks')]),job('release',[
+  step('Take and independently export the fresh Gabe logical backup'),step('Retain encrypted recovery backup before any deployment'),
+  step('Verify exact uploaded recovery receipt is visible through authenticated GitHub API'),step('Verify the independently downloaded logical backup without deploying'),
+  step('Promote a compatible application image after independent recovery and read-only checks','skipped')])];
+ const get=async(change=()=>{})=>{
+  const fixture=structuredClone({run,artifact,jobs});change(fixture);
+  return readProtectedLogical(logical,env,{now,fetcher:async url=>{
+   if(url.includes('/artifacts/'))return Response.json(fixture.artifact);
+   if(url.includes('/jobs?'))return Response.json({jobs:fixture.jobs,total_count:fixture.jobs.length});
+   return Response.json(fixture.run);
+  }});
+ };
+ assert.deepEqual(await get(),artifact);
+ for(const change of [f=>{f.run.run_attempt=2;},f=>{f.run.head_sha=baselineSha;},f=>{f.artifact.digest='sha256:'+hex;},
+  f=>{f.artifact.expires_at='2027-01-02T09:59:59Z';},f=>{f.jobs[1].steps.at(-1).conclusion='success';}])await assert.rejects(get(change));
+});
 function archiveEvidence(){
  const producer=workflowRun(receiptRunId,receiptSha,'success'),original=workflowRun(originalRunId,originalSha,'failure');
  const makeJob=(run,name,conclusion,steps=[])=>({name,conclusion,steps,run_id:run.id,run_attempt:run.run_attempt,head_sha:run.head_sha,status:'completed'});

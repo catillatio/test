@@ -1,14 +1,37 @@
 // Controller only. The private job receives scoped, short-lived object grants,
 // never bucket credentials. Use the official S3 SDK with ordinary TLS checking.
 import assert from 'node:assert/strict';
-import {S3Client,PutObjectCommand,GetObjectCommand} from '@aws-sdk/client-s3';
+import {S3Client,PutObjectCommand,GetObjectCommand,GetBucketLifecycleConfigurationCommand} from '@aws-sdk/client-s3';
 import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
-import {grantLifetimeSeconds,httpsOrigin} from './protocol.mjs';
+import {grantLifetimeSeconds,httpsOrigin,logicalObjectPrefix,logicalRecoveryRoot} from './protocol.mjs';
 export async function claimRehearsal(client,bucket,key,receipt){
  assert.match(key,/^kingdom-releases\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/promotion-claim\.json$/);
  const result=await client.send(new PutObjectCommand({Bucket:bucket,Key:key,IfNoneMatch:'*',
   ContentType:'application/json',Body:JSON.stringify(receipt)}),{abortSignal:AbortSignal.timeout(15000)});
  assert.ok(result.$metadata.httpStatusCode>=200&&result.$metadata.httpStatusCode<300,'Rehearsal claim was not accepted.');
+}
+export async function checkLogicalRetention(client,bucket){
+ const {Rules:rules}=await client.send(new GetBucketLifecycleConfigurationCommand({Bucket:bucket}),{abortSignal:AbortSignal.timeout(15000)});
+ assert.ok(Array.isArray(rules),'Storage did not return lifecycle rules.');
+ const applicable=[];
+ for(const rule of rules){
+  if(rule.Status==='Disabled')continue;
+  assert.equal(rule.Status,'Enabled');
+  const filter=rule.Filter;
+  assert.ok(filter===undefined||Object.keys(filter).length===1&&Object.hasOwn(filter,'Prefix'),'An enabled lifecycle rule has ambiguous scope.');
+  assert.ok(rule.Prefix===undefined||filter===undefined);
+  const prefix=filter?.Prefix??rule.Prefix??'';
+  assert.equal(typeof prefix,'string');
+  if(prefix.startsWith(logicalRecoveryRoot)||logicalRecoveryRoot.startsWith(prefix))applicable.push({rule,prefix});
+ }
+ assert.equal(applicable.length,1,'Logical recovery must have one dedicated lifecycle rule.');
+ const [{rule,prefix}]=applicable;
+ assert.equal(prefix,logicalRecoveryRoot,'Logical recovery must not inherit a broader lifecycle rule.');
+ assert.deepEqual(Object.keys(rule.Expiration??{}),['Days']);
+ const days=rule.Expiration.Days;
+ assert.ok(Number.isSafeInteger(days)&&days>=1&&days<=7,'Logical recovery objects must expire within seven days.');
+ assert.ok(!Object.keys(rule).some(key=>!['ID','Status','Filter','Prefix','Expiration'].includes(key)),'Logical recovery requires an expiration-only lifecycle rule.');
+ return days;
 }
 export function recoveryStore(env=process.env){
  const endpoint=httpsOrigin(env.KINGDOM_BACKUP_ENDPOINT);
@@ -22,13 +45,15 @@ export function recoveryStore(env=process.env){
   requestChecksumCalculation:'WHEN_REQUIRED',responseChecksumValidation:'WHEN_REQUIRED',maxAttempts:2});
  return {
   claimRehearsal:(key,receipt)=>claimRehearsal(client,env.KINGDOM_BACKUP_BUCKET,key,receipt),
+  checkLogicalRetention:()=>checkLogicalRetention(client,env.KINGDOM_BACKUP_BUCKET),
   async grant(key,method,scope){
-   assert.match(key,/^kingdom-releases\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/(?:realm\.dump\.age|prepare\.json|logical\.json|verify\.json)$/);
+   assert.match(key,/^(?:kingdom-releases|kingdom-logical)\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/(?:realm\.dump\.age|prepare\.json|logical\.json|verify\.json)$/);
    assert.ok(['PUT','GET'].includes(method));
-   const file=key.slice(key.lastIndexOf('/')+1);
-   assert.ok(scope==='prepare'&&(file==='prepare.json'||file==='realm.dump.age')||
-    scope==='logical'&&(file==='logical.json'||file==='realm.dump.age')||
-    scope==='verify'&&file==='verify.json'||scope==='export'&&method==='GET'&&file==='realm.dump.age');
+   const [,commit,jobId,file]=key.split('/'),logical=key.startsWith(logicalRecoveryRoot);
+   if(logical)assert.equal(key,logicalObjectPrefix(commit,jobId)+file);
+   assert.ok(!logical&&scope==='prepare'&&(file==='prepare.json'||file==='realm.dump.age')||
+    logical&&scope==='logical'&&(file==='logical.json'||file==='realm.dump.age')||
+    !logical&&scope==='verify'&&file==='verify.json'||scope==='export'&&method==='GET'&&file==='realm.dump.age');
    const command=method==='PUT'?new PutObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key,IfNoneMatch:'*'}):new GetObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key});
    return getSignedUrl(client,command,{expiresIn:grantLifetimeSeconds(scope),unhoistableHeaders:new Set(['if-none-match']),signableHeaders:new Set(['if-none-match'])});
   },

@@ -17,8 +17,8 @@ import {setTimeout,clearTimeout} from 'node:timers';
 import {createDatabase} from '../../dist/db.js';
 import {validateDeploymentEnvironment} from '../environment.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJobReport,releaseBudget,reportDeadline,restoreWindowMs} from './protocol.mjs';
-import {fileDigest,putFile,getFile,putReport} from './transfer.mjs';
+import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJobReport,logicalCiphertextLimitBytes,releaseBudget,reportDeadline,restoreWindowMs} from './protocol.mjs';
+import {fileDigest,putFile,putLogicalFile,confirmLogicalPrecondition,getFile,putReport} from './transfer.mjs';
 import {captureCopyIdentity,registerVerifiedCopy} from './retention/observation.mjs';
 import {readRehearsalEpoch,readRehearsalState,readRehearsalCopy,reconcileRehearsalCopy} from './rehearsal-state.mjs';
 let gate='configuration';
@@ -29,6 +29,8 @@ const identityLimitBytes=4096n;
 // chunk and a 64 KiB header allowance. RLIMIT_FSIZE enforces the result
 // even if a later age build needs a different amount of overhead.
 const ciphertextLimit=plainBytes=>plainBytes+((plainBytes+65535n)/65536n+1n)*16n+65536n;
+// Allow one MiB for age stream overhead within the absolute logical limit.
+const logicalPlaintextLimit=BigInt(logicalCiphertextLimitBytes)-1024n*1024n;
 async function requireScratch(folder,...newFiles){
  const {bavail,bsize}=await statfs(folder,{bigint:true});
  assert.ok(bavail>=0n&&bsize>0n,'Invalid temporary filesystem capacity.');
@@ -238,10 +240,11 @@ function pgEnvironment(target,readOnly=false){
   PGUSER:decodeURIComponent(target.url.username),PGPASSWORD:decodeURIComponent(target.url.password),
   PGCONNECT_TIMEOUT:'15',PGOPTIONS:readOnly?'-c default_transaction_read_only=on -c statement_timeout=600000':''};
 }
-async function readStatus(url){
+async function readStatus(url,logical){
  const db=createDatabase(url.href),client=await db.connect();
  try{
   await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  if(logical)await client.query("SET LOCAL statement_timeout='20s'; SET LOCAL transaction_timeout='30s'");
   const row=(await client.query(`SELECT (SELECT count(*)::int FROM accounts) AS accounts,
    (SELECT count(*)::int FROM development_bots) AS bots,
    (SELECT count(*)::int FROM development_bots WHERE active) AS active_bots,
@@ -331,7 +334,8 @@ async function verifyRealm(request,source,restore,budget){
  const tool=(executable,args,options)=>execute(executable,args,{...options,signal});
  gate='candidate-fingerprint';assert.equal(await candidateDigest(),request.candidateDigest,'The private job is not the checked candidate.');
  gate='read-only-source-status';
- const sourceStatus=await timePhase(gate,()=>readStatus(source.url));
+ const logical=request.mode==='logical';
+ const sourceStatus=await timePhase(gate,()=>readStatus(source.url,logical));
  assert.ok(!sourceStatus.erasureRecorded||process.env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1','Erasure restore guard must remain enabled.');
  assert.ok(!sourceStatus.worldRecorded||process.env.KINGDOM_GRAVEYARD_VERIFY_KEY,'Independent population verification key must remain configured.');
  const sourceClusterDigest=createHash('sha256').update(sourceStatus.clusterId).digest('hex');
@@ -343,7 +347,6 @@ async function verifyRealm(request,source,restore,budget){
   await timePhase(gate,async()=>{checkJobReport(report,request);await putReport(request.urls.reportPut,report,{signal});});
   return;
  }
- const logical=request.mode==='logical';
  if(logical)assert.equal(sourceClusterDigest,request.expectedSourceClusterDigest,'Live cluster differs from the independently restored backup.');
  const readSourceState=async()=>{
   const db=createDatabase(source.url.href);
@@ -371,8 +374,9 @@ async function verifyRealm(request,source,restore,budget){
   gate=logical?'logical-storage-capacity':'independent-verification-storage-capacity';
   // Source size chooses a ceiling for this compressed dump, not an estimate
   // of its size. The kernel refuses writes beyond the ceiling.
-  const dumpLimit=BigInt(sourceStatus.sourceBytes);
-  assert.ok(dumpLimit>100000n&&dumpLimit<=BigInt(Number.MAX_SAFE_INTEGER),'Invalid source size for temporary verification.');
+  const sourceBytes=BigInt(sourceStatus.sourceBytes);
+  assert.ok(sourceBytes>100000n&&sourceBytes<=BigInt(Number.MAX_SAFE_INTEGER),'Invalid source size for temporary verification.');
+  const dumpLimit=logical&&sourceBytes>logicalPlaintextLimit?logicalPlaintextLimit:sourceBytes;
   await requireScratch(folder,dumpLimit,ciphertextLimit(dumpLimit),identityLimitBytes);
   const dump=join(folder,'realm.dump'),encrypted=join(folder,'realm.dump.age'),downloaded=join(folder,'downloaded.dump.age'),restored=join(folder,'restored.dump'),identity=join(folder,'restore.agekey');
   gate='read-only-backup';
@@ -387,12 +391,12 @@ async function verifyRealm(request,source,restore,budget){
   if(logical)report.logical=await timePhase(gate,()=>dumpLogicalSnapshot(source,request,dumpArchive));
   else await timePhase(gate,dumpArchive);
   const issuedAt=Date.parse(request.createdAt);
-  budget.phase(releaseBudget.preparationMs,{start:issuedAt});
   if(logical){
    gate='logical-source-epoch-check';
    await timePhase(gate,async()=>assert.equal(await readSourceState(),report.logical.sourceState,'Live recovery epoch changed during backup.'));
    gate='read-only-backup';
   }
+  budget.phase(releaseBudget.preparationMs,{start:issuedAt});
   const plain=await timePhase('plaintext-archive-validation',async()=>{
    const listing=await tool('pg_restore',['--list',dump]);
    if(logical)checkLogicalArchiveList(listing);
@@ -401,6 +405,7 @@ async function verifyRealm(request,source,restore,budget){
    return archive;
   });
   const plainBytes=BigInt(plain.bytes),cipherLimit=ciphertextLimit(plainBytes);
+  if(logical)assert.ok(cipherLimit<=BigInt(logicalCiphertextLimitBytes),'Logical encryption cannot exceed its cost envelope.');
   gate='backup-encryption';
   await timePhase(gate,async()=>{
    await requireScratch(folder,cipherLimit,identityLimitBytes);
@@ -416,13 +421,14 @@ async function verifyRealm(request,source,restore,budget){
    assert.ok(Number.isSafeInteger(archive.bytes)&&archive.bytes>100000&&BigInt(archive.bytes)<=cipherLimit);
    return archive;
   });
-  await timePhase(gate,()=>putFile(request.urls.backupPut,encrypted,{signal}));
-  // Exercise the provider's actual precondition enforcement. Re-sending the
-  // identical ciphertext cannot damage recovery if a provider ignores it,
-  // but any response other than Precondition Failed stops this release.
+  await timePhase(gate,()=>logical?putLogicalFile(request.urls.backupPut,encrypted,{signal}):putFile(request.urls.backupPut,encrypted,{signal}));
+  // Exercise exact-object precondition enforcement. Existing full rehearsals
+  // re-send the identical ciphertext. The bounded logical path sends headers
+  // only and stops unless it sees a final 412 before sending a body.
   gate='conditional-write-enforcement';
   await timePhase(gate,async()=>{
-   await putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal});
+   if(logical)await confirmLogicalPrecondition(request.urls.backupPut,cipher.bytes,{signal});
+   else await putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal});
    await unlink(encrypted);
   });
   gate='encrypted-export-round-trip';

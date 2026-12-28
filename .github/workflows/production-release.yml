@@ -6,7 +6,7 @@ on:
       operation:
         description: 'Source or image release, read-only archive verification, or isolated registrar configuration.'
         type: choice
-        options: [release, image-prepare, image-release, archive-verify, archive-authenticate, registrar-config-inspect, registrar-config-commit]
+        options: [release, image-prepare, image-release, image-code-rollback, archive-verify, archive-authenticate, registrar-config-inspect, registrar-config-commit]
         default: release
         required: true
       promote:
@@ -59,7 +59,11 @@ on:
         type: boolean
         default: false
       application_only:
-        description: 'Compatible image promotion only. JSON binds the rollback baseline, live schema and authenticated restore. Select native snapshot IDs or the exact gabe-recovery-v1 logical profile.'
+        description: 'Compatible image release. The Gabe profile takes one non-promoting logical backup. A separate promotion binds its protected run and artifact.'
+        type: string
+        default: ''
+      rollback_from:
+        description: 'Code rollback only. Exact successful Gabe deployment ID. Confirm that reset link issuance and redemption are quiescent before owner approval.'
         type: string
         default: ''
 permissions:
@@ -105,7 +109,7 @@ jobs:
           KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS: ${{ inputs.image_install_registry_credentials }}
           KINGDOM_IMAGE_EXCLUSIVE_WINDOW: ${{ inputs.image_exclusive_window }}
       - name: Validate image request shape before protected authorization
-        if: startsWith(inputs.operation, 'image-')
+        if: startsWith(inputs.operation, 'image-') && inputs.operation != 'image-code-rollback'
         run: node knights-reforged/deployment/release/image.mjs validate-request-shape
         env:
           KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
@@ -115,6 +119,26 @@ jobs:
           KINGDOM_IMAGE_RUN_ID: ${{ inputs.image_run_id }}
           KINGDOM_IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
           KINGDOM_IMAGE_MANIFEST_DIGEST: ${{ inputs.image_manifest_digest }}
+          REGISTRAR_CONFIG_PATCH_ID: ${{ inputs.registrar_patch_id }}
+          REGISTRAR_CONFIG_APPROVAL_TOKEN: ${{ inputs.registrar_approval_token }}
+          REGISTRAR_CONFIG_EXCLUSIVE_WINDOW: ${{ inputs.registrar_exclusive_window }}
+      - name: Validate separate code-only rollback request shape
+        if: inputs.operation == 'image-code-rollback' || inputs.rollback_from != ''
+        run: node knights-reforged/deployment/release/code-rollback.mjs validate
+        env:
+          KINGDOM_ROLLBACK_FROM: ${{ inputs.rollback_from }}
+          KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
+          KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
+          KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
+          KINGDOM_IMAGE_EXCLUSIVE_WINDOW: ${{ inputs.image_exclusive_window }}
+          KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS: ${{ inputs.image_install_registry_credentials }}
+          KINGDOM_IMAGE_RUN_ID: ${{ inputs.image_run_id }}
+          KINGDOM_IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
+          KINGDOM_IMAGE_MANIFEST_DIGEST: ${{ inputs.image_manifest_digest }}
+          KINGDOM_REHEARSAL: ${{ inputs.rehearsal }}
+          KINGDOM_RECORD_REHEARSAL: ${{ inputs.record_rehearsal }}
+          KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
+          KINGDOM_APPLICATION_ONLY: ${{ inputs.application_only }}
           REGISTRAR_CONFIG_PATCH_ID: ${{ inputs.registrar_patch_id }}
           REGISTRAR_CONFIG_APPROVAL_TOKEN: ${{ inputs.registrar_approval_token }}
           REGISTRAR_CONFIG_EXCLUSIVE_WINDOW: ${{ inputs.registrar_exclusive_window }}
@@ -465,7 +489,7 @@ jobs:
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
         run: node knights-reforged/deployment/release/run.mjs prepare
       - name: Take and independently export the fresh Gabe logical backup
-        if: inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'
+        if: "!inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'"
         timeout-minutes: 40
         env:
           GH_TOKEN: ${{ github.token }}
@@ -477,7 +501,7 @@ jobs:
         run: node knights-reforged/deployment/release/run.mjs logical
       - name: Retain encrypted recovery backup before any deployment
         id: backup
-        if: inputs.rehearsal == '' && (inputs.application_only == '' || fromJSON(inputs.application_only).profile == 'gabe-recovery-v1')
+        if: inputs.rehearsal == '' && (inputs.application_only == '' || (!inputs.promote && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'))
         timeout-minutes: 6
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -490,7 +514,7 @@ jobs:
           retention-days: 90
           if-no-files-found: error
       - name: Verify exact uploaded recovery receipt is visible through authenticated GitHub API
-        if: inputs.rehearsal == '' && (inputs.application_only == '' || fromJSON(inputs.application_only).profile == 'gabe-recovery-v1')
+        if: steps.backup.outputs.artifact-id != ''
         timeout-minutes: 2
         run: node knights-reforged/deployment/release/wait-recovery-artifact.mjs
         env:
@@ -498,7 +522,7 @@ jobs:
           KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
           KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
       - name: Independently download and verify retained recovery artifact
-        if: inputs.rehearsal == '' && (inputs.application_only == '' || fromJSON(inputs.application_only).profile == 'gabe-recovery-v1')
+        if: steps.backup.outputs.artifact-id != ''
         timeout-minutes: 6
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -508,6 +532,16 @@ jobs:
           run-id: ${{ github.run_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/verified-backup
+      - name: Verify the independently downloaded logical backup without deploying
+        if: inputs.application_only != '' && !inputs.promote
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
+          KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
+        run: node knights-reforged/deployment/release/run.mjs logical-check
       - name: Verify retained ciphertext even for a backup-only rehearsal
         if: inputs.rehearsal == '' && !inputs.record_rehearsal && inputs.application_only == ''
         timeout-minutes: 3
@@ -585,6 +619,33 @@ jobs:
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
         run: node knights-reforged/deployment/release/run.mjs promote
+      - name: Select the separate protected logical backup
+        id: logical
+        if: inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'JS'
+          import {appendFile} from 'node:fs/promises';
+          import {applicationInputs,readProtectedLogical} from './knights-reforged/deployment/release/application-authority.mjs';
+          try {
+            const {logical}=applicationInputs(process.env);
+            await readProtectedLogical(logical,process.env);
+            await appendFile(process.env.GITHUB_OUTPUT,'run-id='+logical.runId+'\nartifact-id='+logical.artifactId+'\n');
+          } catch { console.error('PROTECTED_LOGICAL_BACKUP: FAIL'); process.exitCode=1; }
+          JS
+      - name: Fetch the immutable logical backup for the separate production approval
+        if: steps.logical.outputs.artifact-id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        timeout-minutes: 6
+        with:
+          artifact-ids: ${{ steps.logical.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.logical.outputs.run-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified-backup
       - name: Promote a compatible application image after independent recovery and read-only checks
         if: inputs.promote && inputs.application_only != ''
         timeout-minutes: 20
@@ -598,7 +659,7 @@ jobs:
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
         run: node knights-reforged/deployment/release/run.mjs application
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && inputs.application_only == ''
         timeout-minutes: 6
         with:
           name: kingdom-release-verification-${{ github.run_id }}-${{ github.run_attempt }}
@@ -608,3 +669,59 @@ jobs:
             .release-artifacts/post-deploy.json
           retention-days: 90
           if-no-files-found: warn
+      - name: Retain application-only deployment health evidence
+        if: inputs.promote && inputs.application_only != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        timeout-minutes: 2
+        with:
+          name: kingdom-release-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .release-artifacts/post-deploy.json
+          retention-days: 90
+          if-no-files-found: error
+  code-rollback:
+    needs: safety
+    if: inputs.operation == 'image-code-rollback'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 3
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        timeout-minutes: 2
+        with: {node-version: '24.22.0'}
+      - name: Reauthorize and verify the existing immutable rollback image
+        timeout-minutes: 10
+        run: node knights-reforged/deployment/release/code-rollback.mjs execute
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_RELEASE_ENABLED: ${{ vars.KINGDOM_RELEASE_ENABLED }}
+          KINGDOM_RAILWAY_AUTODEPLOY_DISABLED: ${{ vars.KINGDOM_RAILWAY_AUTODEPLOY_DISABLED }}
+          KINGDOM_RELEASE_TRANSPORT: ${{ vars.KINGDOM_RELEASE_TRANSPORT }}
+          KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
+          KINGDOM_GAME_TRANSPORT: oci-image-v1
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
+          KINGDOM_GAME_IMAGE_REGISTRY_READY: ${{ vars.KINGDOM_GAME_IMAGE_REGISTRY_READY }}
+          KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
+          KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
+          KINGDOM_IMAGE_EXCLUSIVE_WINDOW: ${{ inputs.image_exclusive_window }}
+          KINGDOM_ROLLBACK_FROM: ${{ inputs.rollback_from }}
+          KINGDOM_PRODUCTION_ORIGIN: ${{ vars.KINGDOM_PRODUCTION_ORIGIN }}
+          KINGDOM_BACKUP_RECIPIENT: ${{ vars.KINGDOM_BACKUP_RECIPIENT }}
+          KINGDOM_DATABASE_HOST: ${{ vars.KINGDOM_DATABASE_HOST }}
+          KINGDOM_DATABASE_NAME: ${{ vars.KINGDOM_DATABASE_NAME }}
+          KINGDOM_RESTORE_DATABASE_HOST: ${{ vars.KINGDOM_RESTORE_DATABASE_HOST }}
+          KINGDOM_RELEASE_VERIFY_KEY: ${{ vars.KINGDOM_RELEASE_VERIFY_KEY }}
+          RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+          RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          RAILWAY_GAME_SERVICE_ID: ${{ vars.RAILWAY_GAME_SERVICE_ID }}
+          RAILWAY_PG_SERVICE_ID: ${{ vars.RAILWAY_PG_SERVICE_ID }}
+          RAILWAY_RELEASE_WORKER_SERVICE_ID: ${{ vars.RAILWAY_RELEASE_WORKER_SERVICE_ID }}
+          RAILWAY_VERIFY_PG_SERVICE_ID: ${{ vars.RAILWAY_VERIFY_PG_SERVICE_ID }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
+          KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}

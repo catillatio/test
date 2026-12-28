@@ -103,8 +103,8 @@ async function dockerAccess(token,operation,{run=command}={}){
   return await operation(folder);
  }finally{await rm(folder,{recursive:true,force:true});}
 }
-export async function authenticateImage(approval,env,{run=command,fetcher=globalThis.fetch}={}){
- const definition=checkImageCandidate(approval.candidate,{sourceSha:env.GITHUB_SHA,candidate:await candidateDigest()});
+export async function authenticateImage(approval,env,{run=command,fetcher=globalThis.fetch,expectedCandidate}={}){
+ const definition=checkImageCandidate(approval.candidate,{sourceSha:env.GITHUB_SHA,candidate:expectedCandidate??await candidateDigest()});
  const registry=registryClient(env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN,{fetcher,requireReadOnly:imageRegistrySetup(env)==='install-read-only'});await registry.privatePackage();
  const {raw,value}=await registry.manifest(definition.manifestDigest);assert.equal(value.config.digest,definition.configDigest);
  await dockerAccess(env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN,async folder=>{
@@ -126,7 +126,7 @@ export function checkArtifactMetadata(run,artifact,jobs,env){
  const prepare=jobs.jobs.filter(j=>j.name==='image-prepare');assert.equal(prepare.length,1);assert.equal(prepare[0].status,'completed');assert.equal(prepare[0].conclusion,'success');
  return {prepareRunId:String(run.id),prepareRunAttempt:String(run.run_attempt)};
 }
-export async function readImageArtifact(env,{fetcher=globalThis.fetch,runCommand=command}={}){
+export async function readImageArtifact(env,{fetcher=globalThis.fetch,runCommand=command,expectedCandidate}={}){
  checkImageRequest({...env,KINGDOM_IMAGE_OPERATION:'image-release'});
  const get=path=>githubJson(path,env.GH_TOKEN,fetcher),run=await get('/actions/runs/'+env.KINGDOM_IMAGE_RUN_ID),artifact=await get('/actions/artifacts/'+env.KINGDOM_IMAGE_ARTIFACT_ID),jobs=await get('/actions/runs/'+env.KINGDOM_IMAGE_RUN_ID+'/jobs?per_page=100');
  const provenance=checkArtifactMetadata(run,artifact,jobs,env);
@@ -141,7 +141,7 @@ export async function readImageArtifact(env,{fetcher=globalThis.fetch,runCommand
   const path=join(folder,'candidate.zip');await writeFile(path,zip,{mode:0o600});
   const entries=(await runCommand('unzip',['-Z1',path])).split(/\r?\n/);assert.deepEqual(entries.slice().sort(),['candidate.json','manifest.json']);
   const candidate=JSON.parse(await runCommand('unzip',['-p',path,'candidate.json'])),raw=Buffer.from(await runCommand('unzip',['-p',path,'manifest.json'],{trim:false}));
-  checkImageCandidate(candidate,{sourceSha:env.GITHUB_SHA,candidate:await candidateDigest()});assert.deepEqual({prepareRunId:candidate.prepareRunId,prepareRunAttempt:candidate.prepareRunAttempt},provenance);
+  checkImageCandidate(candidate,{sourceSha:env.GITHUB_SHA,candidate:expectedCandidate??await candidateDigest()});assert.deepEqual({prepareRunId:candidate.prepareRunId,prepareRunAttempt:candidate.prepareRunAttempt},provenance);
   assert.equal(candidate.manifestDigest,env.KINGDOM_IMAGE_MANIFEST_DIGEST);checkRegistryManifest(raw,candidate.manifestDigest,candidate.manifestDigest,candidate.configDigest);
   return {candidate,artifactId:String(artifact.id),artifactDigest:artifact.digest,definitionDigest:definitionDigest(candidate)};
  }finally{await rm(folder,{recursive:true,force:true});}

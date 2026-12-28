@@ -28,6 +28,7 @@ export {verifyQuery as imageReceiptQuery};
 const statusQuery='query KingdomImageWorkflow($workflowId:String!){workflowStatus(workflowId:$workflowId){status error}}';
 const imageIdentityQuery=`query KingdomImageDeployment($id:String!){deployment(id:$id){${identity} meta}}`;
 export const imageReleaseKeys=['KINGDOM_AUTOMATED_RELEASES','KINGDOM_RELEASE_SHA','KINGDOM_RESTORE_TEST_DATABASE','KINGDOM_RELEASE_BACKUP_PROOF','KINGDOM_RELEASE_ARTIFACT_KIND','KINGDOM_RELEASE_IMAGE_REFERENCE','KINGDOM_RELEASE_IMAGE_DIGEST'];
+const defaultPreDeploy=['node deployment/migrate.mjs'];
 const keys=(value,wanted)=>assert.deepEqual(Object.keys(value??{}).sort(),wanted.slice().sort());
 
 // Optional observation runs before each existing assertion. It cannot approve or
@@ -68,7 +69,7 @@ async function noPending(data,target,api,observe){
  if(checked.pending?.id===p.id)check('pending.receipt.pendingBinding','EXACT_MATCH',canonical(checked.pending)===canonical(p),()=>assert.equal(canonical(checked.pending),canonical(p)));
  else emptyImagePatch(checked.pending,target.environmentId,observe);
 }
-function gameSnapshot(data,target,observe){
+function gameSnapshot(data,target,observe,preDeploy=defaultPreDeploy){
  const check=(field,expected,value,fn)=>observed(observe,field,expected,value,fn);
  check('project.id','TARGET_MATCH',data.project?.id===target.projectId,()=>assert.equal(data.project?.id,target.projectId));
  check('project.name','EXPECTED_NAME',data.project.name==='merry-patience',()=>assert.equal(data.project.name,'merry-patience'));
@@ -87,7 +88,7 @@ function gameSnapshot(data,target,observe){
  check('game.serviceId','TARGET_MATCH',game?.serviceId===target.serviceId,()=>assert.equal(game?.serviceId,target.serviceId));
  check('game.environmentId','TARGET_MATCH',game.environmentId===target.environmentId,()=>assert.equal(game.environmentId,target.environmentId));
  check('game.startCommand','EXPECTED_START',game.startCommand==='node deployment/start.mjs',()=>assert.equal(game.startCommand,'node deployment/start.mjs'));
- check('game.preDeployCommand','EXPECTED_MIGRATION',canonical(game.preDeployCommand)===canonical(['node deployment/migrate.mjs']),()=>assert.deepEqual(game.preDeployCommand,['node deployment/migrate.mjs']));
+ check('game.preDeployCommand','EXPECTED_PREDEPLOY',canonical(game.preDeployCommand)===canonical(preDeploy),()=>assert.deepEqual(game.preDeployCommand,preDeploy));
  check('game.healthcheckPath','EXPECTED_HEALTH_PATH',game.healthcheckPath==='/healthz',()=>assert.equal(game.healthcheckPath,'/healthz'));
  // Null is Railway's unset service setting, with a documented 300s startup
  // deadline. It does not disable the required /healthz readiness gate and is
@@ -156,6 +157,9 @@ function gameSnapshot(data,target,observe){
  // Source changes are intentional; running deployment/config identity is not.
  const deployment=d=>({...Object.fromEntries(['id','projectId','environmentId','serviceId','status','createdAt','updatedAt','deploymentStopped'].map(k=>[k,d[k]])),instances:d.instances.map(({id,status})=>({id,status}))});
  const snapshot=Object.fromEntries(['serviceId','environmentId','startCommand','preDeployCommand','healthcheckPath','healthcheckTimeout','numReplicas','restartPolicyType','rootDirectory'].map(k=>[k,game[k]]));
+ // A separately approved rollback may install one audited read-only command.
+ // Its exact value is checked above. Other running-target fields must match.
+ snapshot.preDeployCommand=defaultPreDeploy;
  // Only non-secret, selected config enters the digest, never environment vars.
  return canonical({...snapshot,environmentScope:{projectId:onlyEnvironment.projectId,environmentId:onlyEnvironment.id},regionalReplicas,latestDeployment:deployment(latest),activeDeployments:[deployment(active)]});
 }
@@ -205,7 +209,7 @@ export function appliedImageVariables(data,target){
  const variables=data.environment?.config?.services?.[target.serviceId]?.variables;
  return Object.fromEntries(imageReleaseKeys.filter(name=>Object.hasOwn(variables??{},name)).map(name=>[name,structuredClone(variables[name])]));
 }
-function checkImagePatchScope(p,target,reference,values,credentials,requireAllChanged,configurationOnly=false,appliedCredentials){
+function checkImagePatchScope(p,target,reference,values,credentials,requireAllChanged,configurationOnly=false,appliedCredentials,preDeploy){
  handoffCheck('PATCH_ID',()=>assert.match(p?.id??'',uuid));
  handoffCheck('PATCH_ENVIRONMENT',()=>assert.equal(p.environmentId,target.environmentId));
  handoffCheck('PATCH_STATUS',()=>assert.equal(p.status,'STAGED'));
@@ -216,7 +220,11 @@ function checkImagePatchScope(p,target,reference,values,credentials,requireAllCh
  handoffCheck('PATCH_SERVICE_SCOPE',()=>keys(p.patch.services,[target.serviceId]));
  const service=p.patch.services[target.serviceId];
  const hasDeploy=Object.hasOwn(service??{},'deploy');
- handoffCheck('PATCH_SERVICE_KEYS',()=>keys(service,[...(configurationOnly?[]:['source']),'variables',...(credentials&&(!configurationOnly||hasDeploy)?['deploy']:[])]));
+ handoffCheck('PATCH_SERVICE_KEYS',()=>keys(service,[...(configurationOnly?[]:['source']),'variables',...(preDeploy||credentials&&(!configurationOnly||hasDeploy)?['deploy']:[])]));
+ if(preDeploy)handoffCheck('SIGNED_ROLLBACK_COMMAND',()=>{
+  assert.equal(configurationOnly,true);assert.equal(credentials,undefined);
+  keys(service.deploy,['preDeployCommand']);assert.deepEqual(service.deploy.preDeployCommand,preDeploy);
+ });
  if(credentials){
   handoffCheck('REGISTRY_CREDENTIAL_INPUT',()=>checkCredentials(credentials));
   if(hasDeploy)handoffCheck('REGISTRY_CREDENTIAL_SCOPE',()=>keys(service.deploy,['registryCredentials']));
@@ -253,8 +261,8 @@ export function inspectLegacyImagePatchScope(p,target,reference,credentials){
  try{checkImagePatchScope(p,target,reference,Object.fromEntries(imageReleaseKeys.map(name=>[name,''])),credentials,true);return null;}
  catch(error){return imageHandoffFailure(error);}
 }
-export function checkImagePatch(p,target,reference,values,credentials,{appliedVariables,requireAllChanged=false,configurationOnly=false,appliedCredentials}={}){
- const service=checkImagePatchScope(p,target,reference,values,credentials,requireAllChanged,configurationOnly,appliedCredentials);
+export function checkImagePatch(p,target,reference,values,credentials,{appliedVariables,requireAllChanged=false,configurationOnly=false,appliedCredentials,preDeploy}={}){
+ const service=checkImagePatchScope(p,target,reference,values,credentials,requireAllChanged,configurationOnly,appliedCredentials,preDeploy);
  for(const name of imageReleaseKeys){
   // A provider delta is not a full desired config. Missing entries must be
   // proven from the authenticated APPLIED service config, never assumed.
@@ -292,12 +300,13 @@ function checkSourceConfigured(data,target,reference,priorSource){
   if(hadRoot){assert.equal(source.rootDirectory,priorSource.rootDirectory);assert.equal(source.rootDirectory,data.game.rootDirectory);}
  });
 }
-function checkCommittedConfiguration(data,target,configuration,values,credentials,{sourceUpdated=false,source}={}){
+function checkCommittedConfiguration(data,target,configuration,values,credentials,{sourceUpdated=false,source,preDeploy}={}){
  checkAppliedImageValues(data,target,values);
  if(credentials)handoffCheck('APPLIED_REGISTRY_CREDENTIALS',()=>{
   const applied=data.environment.config?.services?.[target.serviceId]?.deploy?.registryCredentials;
   keys(applied,['username','password']);assert.equal(applied.username,credentials.username);assert.equal(applied.password,credentials.password);
  });
+ if(preDeploy)handoffCheck('APPLIED_ROLLBACK_COMMAND',()=>assert.deepEqual(data.environment.config.services[target.serviceId].deploy.preDeployCommand,preDeploy));
  if(sourceUpdated)checkSourceConfigured(data,target,values.KINGDOM_RELEASE_IMAGE_REFERENCE,configuration.services[target.serviceId].source);
  else handoffCheck('SOURCE_UNCHANGED_DURING_CONFIG_COMMIT',()=>assert.deepEqual(data.game.source,source));
  handoffCheck('UNRELATED_CONFIGURATION_DRIFT',()=>{
@@ -308,6 +317,7 @@ function checkCommittedConfiguration(data,target,configuration,values,credential
    for(const name of imageReleaseKeys)delete service.variables?.[name];
    if(service.variables&&Object.keys(service.variables).length===0)delete service.variables;
    if(credentials){delete service.deploy?.registryCredentials;if(service.deploy&&Object.keys(service.deploy).length===0)delete service.deploy;}
+   if(preDeploy){delete service.deploy?.preDeployCommand;if(service.deploy&&Object.keys(service.deploy).length===0)delete service.deploy;}
    if(sourceUpdated)delete service.source;
    return canonical(copy);
   };
@@ -320,12 +330,18 @@ export async function verifyImageDeployment(deploymentId,target,reference,{api}=
  assert.ok(d.meta&&typeof d.meta==='object'&&!Array.isArray(d.meta));assert.equal(d.meta.image,reference);
  assert.ok(['WAITING','QUEUED','INITIALIZING','BUILDING','DEPLOYING','SUCCESS'].includes(d.status));return d;
 }
-export async function deployImage(settings,approval,values,{token,api=railwayClient(token),wait=delay,log=()=>{},now=Date.now,credentials,verifyProtectedHead,verifyBeforeMutation}={}){
+export async function deployImage(settings,approval,values,{token,api=railwayClient(token),wait=delay,log=()=>{},now=Date.now,credentials,verifyProtectedHead,verifyBeforeMutation,rollbackCommand}={}){
  const definition=checkImageCandidate(approval.candidate,{sourceSha:settings.sha});
  assert.equal(credentials!==undefined,(settings.registrySetup??'preconfigured')==='install-read-only');if(credentials)checkCredentials(credentials);
  const target={projectId:settings.projectId,environmentId:settings.environmentId,serviceId:settings.gameServiceId};for(const id of Object.values(target))assert.match(id,uuid);
  keys(values,imageReleaseKeys);assert.equal(values.KINGDOM_AUTOMATED_RELEASES,'1');assert.equal(values.KINGDOM_RELEASE_SHA,settings.sha);assert.equal(values.KINGDOM_RELEASE_ARTIFACT_KIND,'oci-image-v1');
  assert.equal(values.KINGDOM_RELEASE_IMAGE_REFERENCE,definition.reference);assert.equal(values.KINGDOM_RELEASE_IMAGE_DIGEST,definition.manifestDigest);assert.ok(values.KINGDOM_RELEASE_BACKUP_PROOF);
+ const preDeploy=rollbackCommand===undefined?undefined:[rollbackCommand];
+ if(preDeploy){
+  assert.ok(typeof rollbackCommand==='string'&&rollbackCommand.startsWith('node ')&&Buffer.byteLength(rollbackCommand)<24_000&&!/[\r\n\0]/.test(rollbackCommand));
+  assert.equal(credentials,undefined);assert.equal(values.KINGDOM_RESTORE_TEST_DATABASE,'');
+  assert.ok(settings.rehearsalAdmissionDeadline!==undefined&&typeof verifyBeforeMutation==='function');
+ }
  const {baseline,source,releaseVariables,configuration}=await preflightImageTarget(settings,approval,{api});
  assert.match(settings.imageTargetDigest??'',/^[a-f0-9]{64}$/);assert.equal(createHash('sha256').update(baseline).digest('hex'),settings.imageTargetDigest);
  if(settings.rollbackSourceDigest!==undefined)assert.equal(createHash('sha256').update(canonical(source)).digest('hex'),settings.rollbackSourceDigest,'Rollback image or source changed.');
@@ -337,12 +353,13 @@ export async function deployImage(settings,approval,values,{token,api=railwayCli
  };
  if(verifyBeforeMutation)await verifyBeforeMutation();
  checkFreshness();
- const patchValue={services:{[target.serviceId]:{...(credentials?{deploy:{registryCredentials:credentials}}:{}),variables:Object.fromEntries(imageReleaseKeys.map(k=>[k,{value:values[k]}]))}}};
+ const deploy=preDeploy?{preDeployCommand:preDeploy}:credentials?{registryCredentials:credentials}:undefined;
+ const patchValue={services:{[target.serviceId]:{...(deploy?{deploy}:{}),variables:Object.fromEntries(imageReleaseKeys.map(k=>[k,{value:values[k]}]))}}};
  // Merge preserves any competing edit; the strict post-stage scope check then
  // rejects it instead of silently discarding another editor's pending work.
- const staged=checkImagePatch((await api(imageStageMutation,{environmentId:target.environmentId,input:patchValue,merge:true})).environmentStageChanges,target,definition.reference,values,credentials,{appliedVariables:releaseVariables,configurationOnly:true,appliedCredentials:configuration.services[target.serviceId].deploy?.registryCredentials});log('PATCH_STAGED');
+ const staged=checkImagePatch((await api(imageStageMutation,{environmentId:target.environmentId,input:patchValue,merge:true})).environmentStageChanges,target,definition.reference,values,credentials,{appliedVariables:releaseVariables,configurationOnly:true,appliedCredentials:configuration.services[target.serviceId].deploy?.registryCredentials,preDeploy});log('PATCH_STAGED');
  const fresh=await api(imageInspectQuery,target);assert.equal(gameSnapshot(fresh,target),baseline);assert.deepEqual(fresh.game.source,source);
- checkImagePatch(fresh.pending,target,definition.reference,values,credentials,{appliedVariables:appliedImageVariables(fresh,target),configurationOnly:true,appliedCredentials:fresh.environment.config.services[target.serviceId].deploy?.registryCredentials});assert.equal(fresh.pending.id,staged.id);assert.equal(fresh.pending.updatedAt,staged.updatedAt);assert.equal(canonical(fresh.pending.patch),canonical(staged.patch));
+ checkImagePatch(fresh.pending,target,definition.reference,values,credentials,{appliedVariables:appliedImageVariables(fresh,target),configurationOnly:true,appliedCredentials:fresh.environment.config.services[target.serviceId].deploy?.registryCredentials,preDeploy});assert.equal(fresh.pending.id,staged.id);assert.equal(fresh.pending.updatedAt,staged.updatedAt);assert.equal(canonical(fresh.pending.patch),canonical(staged.patch));
  handoffCheck('PRECOMMIT_CONFIGURATION_DRIFT',()=>assert.equal(canonical(fresh.environment.config),canonical(configuration)));
  let workflowId;
  // Exactly one mutation; a lost reply is uncertain and never retried.
@@ -352,28 +369,30 @@ export async function deployImage(settings,approval,values,{token,api=railwayCli
  const deadline=now()+60000;let committed=false;
  for(let n=0;n<30;n++){
   const state=(await api(statusQuery,{workflowId})).workflowStatus;assert.equal(state?.error,null);assert.ok(['Running','Complete'].includes(state.status));
-  const after=await api(verifyQuery,{...target,patchId:staged.id});assert.equal(gameSnapshot(after,target),baseline);
+  const after=await api(verifyQuery,{...target,patchId:staged.id});
+  const commandApplied=preDeploy&&canonical(after.game?.preDeployCommand)===canonical(preDeploy);
+  assert.equal(gameSnapshot(after,target,undefined,state.status==='Complete'||commandApplied?preDeploy:undefined),baseline);
   handoffCheck('SOURCE_UNCHANGED_DURING_CONFIG_COMMIT',()=>assert.deepEqual(after.game.source,source));
   if(state.status==='Complete'){
-   checkClearedPatch(after,staged,target);checkCommittedConfiguration(after,target,configuration,values,credentials,{source});committed=true;break;
+   checkClearedPatch(after,staged,target);checkCommittedConfiguration(after,target,configuration,values,credentials,{source,preDeploy});committed=true;break;
   }
   assert.ok(now()<deadline);await wait(2000);
  }
  assert.ok(committed);log('CONFIG_COMMITTED_NO_DEPLOY');
  // Authenticate a fresh complete receipt, configuration and one-environment
  // scope immediately before the typed setter. No source patch/implicit deploy.
- const presource=await api(verifyQuery,{...target,patchId:staged.id});assert.equal(gameSnapshot(presource,target),baseline);checkClearedPatch(presource,staged,target);
- checkCommittedConfiguration(presource,target,configuration,values,credentials,{source});
+ const presource=await api(verifyQuery,{...target,patchId:staged.id});assert.equal(gameSnapshot(presource,target,undefined,preDeploy),baseline);checkClearedPatch(presource,staged,target);
+ checkCommittedConfiguration(presource,target,configuration,values,credentials,{source,preDeploy});
  checkFreshness();
  log('SOURCE_UPDATE_REQUESTED');
  const updated=await api(imageSourceMutation,{environmentId:target.environmentId,serviceId:target.serviceId,input:{source:{image:definition.reference,repo:null}}});
  handoffCheck('SOURCE_UPDATE_ACKNOWLEDGMENT',()=>{keys(updated,['serviceInstanceUpdate']);assert.equal(updated.serviceInstanceUpdate,true);});
- const sourced=await api(verifyQuery,{...target,patchId:staged.id});assert.equal(gameSnapshot(sourced,target),baseline);checkClearedPatch(sourced,staged,target);
- checkCommittedConfiguration(sourced,target,configuration,values,credentials,{sourceUpdated:true});log('SOURCE_VERIFIED_NO_DEPLOY');
- const predeploy=await api(verifyQuery,{...target,patchId:staged.id});assert.equal(gameSnapshot(predeploy,target),baseline);checkClearedPatch(predeploy,staged,target);
+ const sourced=await api(verifyQuery,{...target,patchId:staged.id});assert.equal(gameSnapshot(sourced,target,undefined,preDeploy),baseline);checkClearedPatch(sourced,staged,target);
+ checkCommittedConfiguration(sourced,target,configuration,values,credentials,{sourceUpdated:true,preDeploy});log('SOURCE_VERIFIED_NO_DEPLOY');
+ const predeploy=await api(verifyQuery,{...target,patchId:staged.id});assert.equal(gameSnapshot(predeploy,target,undefined,preDeploy),baseline);checkClearedPatch(predeploy,staged,target);
  if(settings.rehearsalAdmissionDeadline!==undefined)await verifyProtectedHead();
  checkFreshness();
- checkCommittedConfiguration(predeploy,target,configuration,values,credentials,{sourceUpdated:true});
+ checkCommittedConfiguration(predeploy,target,configuration,values,credentials,{sourceUpdated:true,preDeploy});
  const deploymentId=(await api(imageDeployMutation,{environmentId:target.environmentId,serviceId:target.serviceId})).serviceInstanceDeployV2;assert.match(deploymentId??'',uuid);
  await verifyImageDeployment(deploymentId,target,definition.reference,{api});log('DEPLOYMENT_QUEUED');return deploymentId;
 }

@@ -54,7 +54,7 @@ test('a latest-issued request fits its worker grants and controller export needs
 
 test('protected GitHub step and job caps retain explicit headroom around the recovery clock',async()=>{
  const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
- const release=workflow.slice(workflow.indexOf('\n  release:\n'));
+ const release=workflow.slice(workflow.indexOf('\n  release:\n'),workflow.indexOf('\n  code-rollback:\n'));
  const job=/^    timeout-minutes: (\d+)$/m.exec(release);
  const steps=release.split(/(?=^      - )/m).slice(1);
  const stepMinutes=steps.map(step=>Number(/^        timeout-minutes: (\d+)$/m.exec(step)?.[1]));
@@ -65,14 +65,15 @@ test('protected GitHub step and job caps retain explicit headroom around the rec
  assert.equal(stepMinutes[prepare]*60000-criticalPathMs,210000);
  const ceiling=list=>list.reduce((sum,step)=>sum+Number(/^        timeout-minutes: (\d+)$/m.exec(step)[1]),0);
  const application=steps.filter(step=>step.includes('run.mjs application'));
- const logical=steps.filter(step=>step.includes('run.mjs logical'));
+ const logical=steps.filter(step=>/^        run: .*run\.mjs logical$/m.test(step));
  assert.equal(application.length,1);
  assert.equal(logical.length,1);
  assert.match(application[0],/^        if: inputs\.promote && inputs\.application_only != ''$/m);
- assert.match(logical[0],/^        if: inputs\.application_only != '' && fromJSON\(inputs\.application_only\)\.profile == 'gabe-recovery-v1'$/m);
- const full=steps.filter(step=>!application.includes(step)&&!logical.includes(step));
- const legacy=full.filter(step=>!/^        if: .*(!inputs\.promote|inputs\.rehearsal != '')/m.test(step));
- const reuse=full.filter(step=>!/^        if: .*inputs\.rehearsal == ''/m.test(step));
+ assert.match(logical[0],/^        if: "!inputs\.promote && inputs\.application_only != '' && fromJSON\(inputs\.application_only\)\.profile == 'gabe-recovery-v1'"$/m);
+ const full=steps.filter(step=>!application.includes(step)&&!logical.includes(step)&&
+  !/logical-check|Select the separate protected logical backup|Fetch the immutable logical backup|Retain application-only deployment health/.test(step));
+ const legacy=full.filter(step=>!/^        if: (?:inputs\.record_rehearsal|inputs\.rehearsal != ''|inputs\.promote && inputs\.rehearsal != '')/m.test(step));
+ const reuse=full.filter(step=>!/^        if: .*(?:inputs\.rehearsal == ''|steps\.backup\.outputs\.artifact-id != '')/m.test(step));
  assert.equal(Number(job[1])-ceiling(legacy),9);
  assert.ok(Number(job[1])-ceiling(reuse)>=9);
  const applicationPath=steps.filter(step=>!/^(?:        if: )[^\n]*(?:inputs\.application_only == ''$|inputs\.rehearsal != ''|inputs\.record_rehearsal)/m.test(step));

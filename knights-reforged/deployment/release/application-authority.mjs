@@ -31,7 +31,7 @@ export function applicationInputs(env){
  assert.equal(typeof raw,'string');assert.ok(raw.length<=4096);
  assert.equal(env.GITHUB_REPOSITORY,repository);assert.equal(env.GITHUB_REF,'refs/heads/'+branch);
  assert.equal(env.GITHUB_EVENT_NAME,'workflow_dispatch');assert.equal(env.GITHUB_RUN_ATTEMPT,'1');
- assert.equal(env.KINGDOM_IMAGE_OPERATION,'image-release');assert.equal(env.KINGDOM_IMAGE_PROMOTE,'true');
+ assert.equal(env.KINGDOM_IMAGE_OPERATION,'image-release');assert.ok(['true','false'].includes(env.KINGDOM_IMAGE_PROMOTE));
  assert.equal(env.KINGDOM_IMAGE_EXCLUSIVE_WINDOW,'true');assert.ok(!env.KINGDOM_REHEARSAL);
  assert.ok(!env.KINGDOM_EXPECTED_RECIPIENT);
  for(const flag of [env.KINGDOM_RECORD_REHEARSAL,env.KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS])assert.ok([undefined,'','false'].includes(flag));
@@ -40,8 +40,19 @@ export function applicationInputs(env){
  assert.equal(env.GITHUB_ACTOR?.toLowerCase(),owner);assert.equal(env.GITHUB_TRIGGERING_ACTOR?.toLowerCase(),owner);
  const input=JSON.parse(raw);
  const common=['baselineSha','baselineImage','schemaDigest','receiptRunId','receiptArtifactId'];
- if(input.profile===gabeRecoveryProfile)keys(input,[...common,'profile']);
- else keys(input,[...common,'snapshotId','volumeId','volumeInstanceId']);
+ const promoting=env.KINGDOM_IMAGE_PROMOTE==='true';
+ if(input.profile===gabeRecoveryProfile){
+  keys(input,[...common,'profile',...(promoting?['logical']:[])]);
+  if(promoting){
+   keys(input.logical,['runId','artifactId','artifactDigest']);
+   assert.ok(matchesId(input.logical.runId)&&matchesId(input.logical.artifactId));
+   assert.notEqual(input.logical.runId,env.GITHUB_RUN_ID);
+   assert.match(input.logical.artifactDigest??'',imageDigest);
+  }
+ }else{
+  assert.ok(promoting,'A non-promoting application dispatch is only for the isolated logical backup.');
+  keys(input,[...common,'snapshotId','volumeId','volumeInstanceId']);
+ }
  assert.match(input.baselineSha,sha);assert.match(input.schemaDigest,digest);
  const prefix=imageRepository+'@';
  assert.equal(typeof input.baselineImage,'string');assert.ok(input.baselineImage.startsWith(prefix));
@@ -183,4 +194,49 @@ export async function readApplicationRecovery(input,settings,env,{fetcher=global
  assert.equal(original.recovery.bytes,authentication.zipBytes);
  assert.ok(timestamp(original.artifact.expires_at)>now());
  return receipt;
+}
+
+export async function readProtectedLogical(input,env,{fetcher=globalThis.fetch,now=Date.now}={}){
+ const path='/actions/runs/'+input.runId;
+ const get=path=>githubJson(env,path,fetcher);
+ const [run,attempt,artifact,jobs]=await Promise.all([get(path),get(path+'/attempts/1'),
+  get('/actions/artifacts/'+input.artifactId),get(path+'/attempts/1/jobs?per_page=100')]);
+ const owner=env.KINGDOM_RELEASE_OWNER?.toLowerCase(),repositoryId=run.repository?.id;
+ assert.ok(owner&&Number.isSafeInteger(repositoryId)&&repositoryId>0);
+ for(const item of [run,attempt]){
+  assert.equal(String(item.id),input.runId);assert.equal(item.run_attempt,1);
+  assert.equal(item.event,'workflow_dispatch');assert.equal(item.path,'.github/workflows/production-release.yml');
+  assert.equal(item.head_branch,branch);assert.equal(item.head_sha,env.GITHUB_SHA);
+  assert.equal(item.status,'completed');assert.equal(item.conclusion,'success');
+  for(const actor of [item.actor,item.triggering_actor])assert.equal(actor?.login?.toLowerCase(),owner);
+  for(const repo of [item.repository,item.head_repository]){
+   assert.equal(repo?.id,repositoryId);assert.equal(repo.full_name,repository);
+  }
+ }
+ assert.equal(jobs.total_count,jobs.jobs.length);
+ function job(name){
+  const selected=jobs.jobs.filter(item=>item.name===name);
+  assert.equal(selected.length,1);
+  const [item]=selected;
+  assert.equal(item.status,'completed');assert.equal(item.conclusion,'success');
+  assert.equal(item.run_id,run.id);assert.equal(item.run_attempt,1);assert.equal(item.head_sha,env.GITHUB_SHA);
+  return item;
+ }
+ function step(item,name,conclusion){
+  const selected=item.steps.filter(value=>value.name===name);
+  assert.equal(selected.length,1);assert.equal(selected[0].status,'completed');assert.equal(selected[0].conclusion,conclusion);
+ }
+ step(job('safety'),'Verify protected branch, owner approval rule and successful exact-commit checks','success');
+ const release=job('release');
+ for(const name of ['Take and independently export the fresh Gabe logical backup','Retain encrypted recovery backup before any deployment',
+  'Verify exact uploaded recovery receipt is visible through authenticated GitHub API','Verify the independently downloaded logical backup without deploying'])step(release,name,'success');
+ step(release,'Promote a compatible application image after independent recovery and read-only checks','skipped');
+ assert.equal(String(artifact.id),input.artifactId);assert.equal(artifact.name,'kingdom-recovery-'+input.runId+'-1');
+ assert.equal(artifact.expired,false);assert.equal(artifact.digest,input.artifactDigest);
+ assert.ok(Number.isSafeInteger(artifact.size_in_bytes)&&artifact.size_in_bytes>0&&artifact.size_in_bytes<=3_000_000_000);
+ assert.equal(artifact.workflow_run?.id,run.id);assert.equal(artifact.workflow_run.head_sha,env.GITHUB_SHA);
+ assert.equal(artifact.workflow_run.head_branch,branch);assert.equal(artifact.workflow_run.repository_id,repositoryId);
+ assert.equal(artifact.workflow_run.head_repository_id,repositoryId);
+ assert.ok(timestamp(artifact.expires_at)>=now()+snapshotMinRemainingMs);
+ return artifact;
 }

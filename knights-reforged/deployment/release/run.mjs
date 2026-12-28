@@ -7,7 +7,7 @@ import {join,dirname} from 'node:path';
 import {spawn} from 'node:child_process';
 import {releaseInputs} from './guard.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {backupDumpWindowMs,checkRequest,checkJobReport,checkGrantExpiry,copyName,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
+import {backupDumpWindowMs,checkRequest,checkJobReport,checkGrantExpiry,copyName,logicalCiphertextLimitBytes,logicalObjectPrefix,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
 import {getFile,getReport,fileDigest} from './transfer.mjs';
 import {recoveryStore} from './store.mjs';
 import {readSignedProof,signProof} from './proof.mjs';
@@ -18,9 +18,10 @@ import {authenticateImage,command as imageCommand,registryClient} from './image.
 import {deployImage,preflightImageTarget,verifyImageDeployment} from './image-deploy.mjs';
 import {railwayClient} from './registrar-config.mjs';
 import {currentProtectedHead,loadRehearsal,readinessWindowMs,recordsRehearsal,reuseInputs} from './rehearsal.mjs';
-import {applicationInputs,readApplicationBackup,readApplicationRecovery} from './application-authority.mjs';
+import {applicationInputs,readApplicationBackup,readApplicationRecovery,readProtectedLogical} from './application-authority.mjs';
 import {applicationAdmissionMs,applicationProofProtocol,checkApplicationDiff,checkApplicationProof,checkGabeTree,gabeProductPaths,gabeRecoveryProfile,recoveryMaxAgeMs,snapshotMaxAgeMs} from './application-policy.mjs';
 import {waitForRecoveryArtifact} from './wait-recovery-artifact.mjs';
+import {checkLogicalCost} from './logical-cost.mjs';
 
 const base=new URL('../../',import.meta.url).pathname;
 const failureCategories=new WeakMap();
@@ -48,19 +49,20 @@ function command(executable,args,{cwd=base}={}){
 async function main(){
  const startedAt=Date.now();
  process.umask(0o077);
- const mode=process.argv[2];assert.ok(['prepare','promote','application','logical'].includes(mode));
+ const mode=process.argv[2];assert.ok(['prepare','promote','application','logical','logical-check'].includes(mode));
  const settings=releaseInputs(process.env);
  const reuse=reuseInputs(process.env);
  const record=recordsRehearsal(process.env);
  const application=applicationInputs(process.env);
- assert.equal(Boolean(application),mode==='application'||mode==='logical');
+ assert.equal(Boolean(application),['application','logical','logical-check'].includes(mode));
  const gabe=application?.profile===gabeRecoveryProfile;
- if(mode==='logical')assert.ok(gabe);
+ const logicalOnly=mode==='logical'||mode==='logical-check';
+ if(logicalOnly)assert.ok(gabe&&!application.logical);
  assert.ok(!reuse||(mode==='promote'&&settings.gameTransport==='oci-image-v1'));
  assert.ok(!record||(mode==='prepare'&&settings.gameTransport==='oci-image-v1'));
  assert.ok(process.env.RAILWAY_TOKEN&&!process.env.RAILWAY_API_TOKEN,'Use the dedicated project/environment token.');
  let privateKey;
- if(mode!=='logical'){
+ if(!logicalOnly){
   privateKey=createPrivateKey(process.env.KINGDOM_RELEASE_SIGNING_KEY);
   assert.equal(privateKey.asymmetricKeyType,'ed25519');
   assert.deepEqual(createPublicKey(privateKey).export({type:'spki',format:'der'}),createPublicKey(process.env.KINGDOM_RELEASE_VERIFY_KEY).export({type:'spki',format:'der'}),'Release signing and verification keys differ.');
@@ -79,7 +81,7 @@ async function main(){
   assert.match(target.runningTargetDigest,/^[a-f0-9]{64}$/);imageTargetDigest=target.runningTargetDigest;
   if(mode==='prepare')assert.ok(target.expiresAt>Date.now());
   else{
-   if(mode!=='logical')await authenticateImage(approval,process.env);
+   if(!logicalOnly)await authenticateImage(approval,process.env);
    // The original preflight identifies the unchanged baseline. A long recovery
    // may outlive its lease. Authenticate the same target again before signing;
    // deployImage still re-reads and compares it at the mutation boundary.
@@ -103,7 +105,8 @@ async function main(){
   await during(service===settings.workerServiceId?'WORKER_VARIABLE_STAGING':'GAME_VARIABLE_STAGING',apply);
  };
  async function requestJob(jobMode,expectedRecovery){
-  const jobId=settings.id+'_'+randomBytes(16).toString('hex'),prefix='kingdom-releases/'+settings.sha+'/'+jobId+'/';
+  const jobId=settings.id+'_'+randomBytes(16).toString('hex');
+  const prefix=jobMode==='logical'?logicalObjectPrefix(settings.sha,jobId):'kingdom-releases/'+settings.sha+'/'+jobId+'/';
   const reportKey=prefix+jobMode+'.json',backupKey=prefix+'realm.dump.age';
   const reportPut=await store.grant(reportKey,'PUT',jobMode),reportGet=await store.grant(reportKey,'GET',jobMode);
   const exporting=jobMode==='prepare'||jobMode==='logical';
@@ -133,7 +136,7 @@ async function main(){
   try{
    for(const path of ['package.json','package-lock.json','tsconfig.json','src','public','views','migrations','rulesets',
     'deployment/privacy/journal-server.mjs','deployment/privacy/initialize-journal.mjs','deployment/privacy/fulfill.mjs','deployment/privacy/release-window.mjs','deployment/start.mjs','deployment/migrate.mjs','deployment/check-upgrade.mjs','deployment/environment.mjs',
-    ...['worker','transfer','candidate','protocol','proof','image-policy','rehearsal-state','application-policy','application-state'].map(name=>'deployment/release/'+name+'.mjs'),
+    ...['worker','transfer','candidate','protocol','proof','image-policy','rehearsal-state','application-policy','application-state','application-catalog'].map(name=>'deployment/release/'+name+'.mjs'),
     ...['observation.mjs','observations.sql','register-verified.mjs','inspect-registrar.mjs'].map(name=>'deployment/release/retention/'+name)]){
     await mkdir(dirname(join(bundle,path)),{recursive:true});await cp(join(base,path),join(bundle,path),{recursive:true,errorOnExist:true,force:false});
    }
@@ -184,26 +187,42 @@ async function main(){
   return readApplicationRecovery(application,settings,process.env);
  }
  async function retainedLogical(){
-  const artifact=await waitForRecoveryArtifact(process.env);
+  const input=application.logical;
+  const artifact=input?await readProtectedLogical(input,process.env):await waitForRecoveryArtifact(process.env);
   const folder=process.env.RUNNER_TEMP+'/verified-backup';
   const retained=await readFile(folder+'/backup-manifest.json');
-  assert.ok(retained.equals(await readFile(out+'/backup-manifest.json')),'Retained logical backup manifest differs from the independently exported report.');
-  const {request,report,backupKey}=JSON.parse(retained);
-  assert.equal(request.mode,'logical');assert.ok(request.jobId.startsWith(settings.id+'_'));
+  assert.ok(retained.length>0&&retained.length<=65536);
+  if(!input)assert.ok(retained.equals(await readFile(out+'/backup-manifest.json')),'Retained logical backup manifest differs from the independently exported report.');
+  const {request,report,backupKey,applicationBinding}=JSON.parse(retained);
+  assert.deepEqual(applicationBinding,logicalBinding(),'The backup belongs to a different approved game state or recovery receipt.');
+  assert.equal(request.mode,'logical');assert.ok(request.jobId.startsWith((input?'gh_'+input.runId+'_1':settings.id)+'_'));
   for(const key of ['sha','projectId','environmentId','gameServiceId','workerServiceId','sourceHost','sourceDatabase','restoreHost','origin'])assert.equal(request[key],settings[key]);
   assert.equal(Object.hasOwn(request,'urls'),false);
   assert.equal(request.candidateDigest,await candidateDigest());
   assert.equal(request.backupRecipient,process.env.KINGDOM_BACKUP_RECIPIENT);
-  assert.equal(backupKey,'kingdom-releases/'+settings.sha+'/'+request.jobId+'/realm.dump.age');
+  assert.equal(backupKey,logicalObjectPrefix(settings.sha,request.jobId)+'realm.dump.age');
   checkJobReport(report,request);
+  assert.ok(report.backup.encryptedBytes<=logicalCiphertextLimitBytes);
   assert.deepEqual(await fileDigest(folder+'/realm.dump.age'),{sha256:report.backup.encryptedSha256,bytes:report.backup.encryptedBytes});
   return {backupArtifactId:String(artifact.id),backupArtifactDigest:artifact.digest,jobId:request.jobId,expiresAt:new Date(artifact.expires_at).toISOString(),
    capturedAt:report.logical.capturedAt,sourceState:report.logical.sourceState,sourceClusterDigest:report.sourceClusterDigest,recipient:report.backup.recipient,
    plaintextSha256:report.backup.sha256,ciphertextSha256:report.backup.encryptedSha256,plaintextBytes:report.backup.bytes,ciphertextBytes:report.backup.encryptedBytes};
  }
+ function logicalBinding(){
+  const {logical,...approved}=application;
+  return {...approved,imageArtifactId:image.artifactId,imageDefinitionDigest:image.definitionDigest,runningTargetDigest:imageTargetDigest};
+ }
  try{
+  if(mode==='logical-check'){
+   await during('BACKUP_RESTORE_VERIFICATION',retainedLogical);
+   console.log('Independent retained logical backup verified without deployment.');
+   return;
+  }
   if(mode==='prepare'||mode==='logical'){
    const evidence=mode==='logical'?await during('RECOVERY_PROOF_PREPARATION',applicationRecovery):undefined;
+   if(evidence)await during('BACKUP_RESTORE_VERIFICATION',async()=>{
+    await checkLogicalCost(settings,process.env,await store.checkLogicalRetention());
+   });
    const {request,report,backupKey}=await requestJob(mode,evidence?.recovery);
    await during('BACKUP_RESTORE_VERIFICATION',async()=>{
     const deadline=Date.now()+releaseBudget.controllerExportMs,signal=AbortSignal.timeout(releaseBudget.controllerExportMs);
@@ -215,7 +234,8 @@ async function main(){
     signal.throwIfAborted();
     assert.ok(Date.now()<deadline,'Controller evidence handoff deadline reached.');
     const {urls,...publicRequest}=request;
-    await writeFile(out+'/backup-manifest.json',JSON.stringify({request:publicRequest,report,backupKey},null,2),{signal});
+    await writeFile(out+'/backup-manifest.json',JSON.stringify({request:publicRequest,report,backupKey,
+     ...(mode==='logical'?{applicationBinding:logicalBinding()}:{})},null,2),{signal});
     assert.ok(Date.now()<deadline,'Controller evidence handoff deadline reached.');
    });
    console.log(mode==='logical'?'Fresh logical backup independently exported and verified.':'Encrypted recovery independently exported and verified; isolated restored-copy migration/replay passed.');
@@ -275,7 +295,7 @@ async function main(){
    const verifyEvidence=async()=>{
     await currentProtectedHead(process.env);
     if(logical){
-     const artifact=await waitForRecoveryArtifact(process.env);
+     const artifact=await readProtectedLogical(application.logical,process.env);
      assert.equal(String(artifact.id),logical.backupArtifactId);assert.equal(artifact.digest,logical.backupArtifactDigest);
      assert.equal(new Date(artifact.expires_at).toISOString(),logical.expiresAt);
     }else if(application)assert.deepEqual(await readApplicationBackup(application,settings,process.env),checkedSnapshot,'Native snapshot changed before deployment.');

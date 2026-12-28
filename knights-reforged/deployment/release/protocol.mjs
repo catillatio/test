@@ -6,6 +6,13 @@ export const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}
 export const digest=/^[a-f0-9]{64}$/;
 export const sha=/^[a-f0-9]{40}$/;
 export const protocol='kingdom-release-job-v2';
+export const logicalCiphertextLimitBytes=2_950_000_000;
+export const logicalRecoveryRoot='kingdom-logical/';
+export function logicalObjectPrefix(commit,jobId){
+ assert.match(commit,sha);
+ assert.match(jobId,/^gh_[1-9][0-9]{0,15}_1_[a-f0-9]{32}$/);
+ return logicalRecoveryRoot+commit+'/'+jobId+'/';
+}
 export const releaseBudget=Object.freeze({
  // Allow six minutes for archive validation, encryption and verified export
  // after startup and the dump have used their share of preparation.
@@ -93,6 +100,12 @@ export function checkRequest(request,{now=Date.now()}={}){
  for(const key of keys){
   const url=new URL(request.urls[key]);assert.equal(url.origin,request.backupOrigin);
   assert.equal(url.protocol,'https:');assert.ok(!url.username&&!url.password&&!url.hash);
+  if(request.mode==='logical'){
+   const name=key==='reportPut'?'logical.json':'realm.dump.age';
+   const path='/'+logicalObjectPrefix(request.sha,request.jobId)+name;
+   const bucketPath=/^\/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](?=\/)/;
+   assert.ok(url.pathname===path||url.pathname.replace(bucketPath,'')===path,'Logical recovery grant has the wrong object key.');
+  }
   assert.equal(url.searchParams.get('X-Amz-Algorithm'),'AWS4-HMAC-SHA256');
   checkGrantExpiry(url,expiresAt,request.mode);
   assert.match(url.searchParams.get('X-Amz-Signature')??'',digest);
@@ -137,6 +150,7 @@ export function checkJobReport(report,expected){
   assert.equal(backup.recipient,expected.backupRecipient);assert.equal(backup.conditionalWriteVerified,true);assert.equal(backup.exportRoundTripVerified,true);
  }
  if(expected.mode==='logical'){
+  assert.ok(report.backup.bytes<report.backup.encryptedBytes&&report.backup.encryptedBytes<=logicalCiphertextLimitBytes,'Logical archive exceeds its cost envelope.');
   assert.deepEqual(Object.keys(report.logical??{}).sort(),['capturedAt','sourceState']);
   assert.match(expected.expectedSourceState??'',digest);assert.equal(report.logical.sourceState,expected.expectedSourceState);
   assert.match(expected.expectedSourceClusterDigest??'',digest);assert.equal(report.sourceClusterDigest,expected.expectedSourceClusterDigest);

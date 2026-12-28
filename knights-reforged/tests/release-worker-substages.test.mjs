@@ -7,12 +7,12 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {spawn,spawnSync} from 'node:child_process';
-import {backupDumpWindowMs,copyName,protocol,releaseBudget,grantLifetimeSeconds,requestLifetimeMs} from '../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,copyName,logicalObjectPrefix,protocol,releaseBudget,grantLifetimeSeconds,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 
 const folder=mkdtempSync(join(tmpdir(),'worker-substages-'));after(()=>rmSync(folder,{recursive:true,force:true}));
 const worker=new URL('../deployment/release/worker.mjs',import.meta.url),preload=fileURLToPath(new URL('./fixtures/release-worker.mjs',import.meta.url));
 const ids=Array.from({length:5},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
-const grant=(now,mode)=>{const url=new URL('https://recovery.fixture.invalid/object');for(const [key,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':String(grantLifetimeSeconds(mode)),'X-Amz-Date':new Date(now).toISOString().replace(/[-:]|[.]\d{3}/g,''),'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(key,value);return url.href;};
+const grant=(now,mode,key='object')=>{const url=new URL('https://recovery.fixture.invalid/'+key);for(const [name,value]of Object.entries({'X-Amz-Algorithm':'AWS4-HMAC-SHA256','X-Amz-Expires':String(grantLifetimeSeconds(mode)),'X-Amz-Date':new Date(now).toISOString().replace(/[-:]|[.]\d{3}/g,''),'X-Amz-Signature':'b'.repeat(64),'X-Amz-SignedHeaders':'host;if-none-match'}))url.searchParams.set(name,value);return url.href;};
 const env={PATH:process.env.PATH,NODE_ENV:'production',KINGDOM_PRIVATE_ALPHA:'1',KINGDOM_RELEASE_WORKER:'1',
  RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[3],RAILWAY_DEPLOYMENT_ID:ids[4],
  APP_ORIGIN:'https://realm.fixture.invalid',KINGDOM_BACKUP_ORIGIN:'https://recovery.fixture.invalid',
@@ -22,10 +22,13 @@ const logicalExpected={expectedSourceClusterDigest:hash('1234567890'),expectedSo
  state:{cluster:'1234567890',migrations:[{name:'054_account_erasure.sql'}]},population:null}))};
 let number=0;
 function run(mode,{jobMode='prepare',overrides={},requestAgeMs=0,lifetimeMs=requestLifetimeMs(jobMode),reusable=false,logicalOverrides={}}={}){
- const jobId='gh_123_1_'+'a'.repeat(32),created=Date.now()-requestAgeMs;
- const request={protocol,mode:jobMode,jobId,sha:'c'.repeat(40),candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+lifetimeMs).toISOString(),
+ const jobId='gh_123_1_'+'a'.repeat(32),created=Date.now()-requestAgeMs,sha='c'.repeat(40);
+ const scope=jobMode==='logical'?logicalObjectPrefix(sha,jobId):'';
+ const backup=grant(created,jobMode,scope?scope+'realm.dump.age':undefined);
+ const preparedReport=grant(created,jobMode,scope?scope+'logical.json':undefined);
+ const request={protocol,mode:jobMode,jobId,sha,candidateDigest:'d'.repeat(64),createdAt:new Date(created).toISOString(),expiresAt:new Date(created+lifetimeMs).toISOString(),
   projectId:ids[0],environmentId:ids[1],gameServiceId:ids[2],workerServiceId:ids[3],sourceHost:'game-db.railway.internal',sourceDatabase:'railway',restoreHost:'verify-db.railway.internal',
-  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:grant(created,jobMode),backupGet:grant(created,jobMode),reportPut:grant(created,jobMode)},
+  origin:env.APP_ORIGIN,backupOrigin:env.KINGDOM_BACKUP_ORIGIN,backupRecipient:'age1'+'a'.repeat(58),copy:copyName(jobId),urls:{backupPut:backup,backupGet:backup,reportPut:preparedReport},
   ...(reusable?{reusable:true}:{}),...(jobMode==='logical'?{...logicalExpected,...logicalOverrides}:{})};
  const trace=join(folder,'trace-'+number++),forbidden=trace+'-forbidden';writeFileSync(trace,'');
  const result=spawnSync(process.execPath,['--import',preload,fileURLToPath(worker)],{env:{...env,FIXTURE_MODE:mode,FIXTURE_WORKER_URL:worker.href,FIXTURE_TRACE:trace,FIXTURE_FORBIDDEN:forbidden,
@@ -72,13 +75,24 @@ const logicalEpochTrace=['source-pool','source-connect','source-read-only','sour
  'source-recovery-epoch','source-epoch-population','source-rollback','source-release','source-close'];
 test('logical backup verifies readback from its exact snapshot without using any restored copy',()=>{
  const result=run('success',{jobMode:'logical',overrides:{KINGDOM_COPY_REGISTRATION_ENABLED:'1'}});
- assert.equal(result.status,0);assert.equal(result.stderr,'');
- assert.deepEqual(result.trace,[...source,'temporary-directory','storage-check',...logicalDumpTrace,...logicalEpochTrace,
+ assert.equal(result.status,0,result.stderr);assert.equal(result.stderr,'');
+ assert.deepEqual(result.trace,[...source.slice(0,3),'source-logical-status-deadlines',...source.slice(3),'temporary-directory','storage-check',...logicalDumpTrace,...logicalEpochTrace,
   'archive-list','plain-digest','encryption-space-check','ephemeral-key','ephemeral-recipient','encrypt','remove-plaintext',
-  'cipher-digest','encrypted-upload','conditional-upload','remove-ciphertext','download-space-check','encrypted-download',
+  'cipher-digest','encrypted-upload','conditional-headers-only','remove-ciphertext','download-space-check','encrypted-download',
   'decryption-space-check','decrypt','restored-digest','archive-list','remove-downloaded-ciphertext','remove-restored-plaintext',
   'temporary-cleanup','report-upload']);
  assert.ok(requestLifetimeMs('logical')<requestLifetimeMs('prepare'));
+});
+
+test('logical backup applies a source-independent file cap and stops on a failed no-body precondition',()=>{
+ const capped=run('logical_source_larger_than_cap',{jobMode:'logical'});
+ assert.equal(capped.status,0,capped.stderr);
+ assert.equal(capped.trace.filter(step=>step==='encrypted-upload').length,1);
+ const failure=run('logical_conditional_rejected',{jobMode:'logical'});
+ assert.equal(failure.status,1);
+ assert.equal(failure.trace.filter(step=>step==='encrypted-upload').length,1);
+ assert.ok(failure.trace.includes('conditional-headers-only'));
+ assert.ok(!failure.trace.includes('encrypted-download')&&!failure.trace.includes('report-upload'));
 });
 
 test('logical backup rejects an incompatible source, busy maintenance or epoch drift without publishing evidence',()=>{
