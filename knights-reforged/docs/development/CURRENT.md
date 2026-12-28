@@ -1,10 +1,35 @@
 # Kingdoms Restored — current authority index
 
+### Protected application-only release admission — 2026-12-28 UTC
+
+The reviewed `application_only` path admits changes to existing presentation
+stylesheets relative to the exact signed running and rollback image. It binds a
+completed Railway snapshot of the live PostgreSQL volume and the durable
+independent archive authentication artifact. The snapshot must be at most one
+hour old with at least 72 hours of retention, and independent restore evidence is
+limited to 30 days from the original restore request. Archive re-authentication
+does not refresh restore age. The release creates or removes no snapshots.
+
+A distinct signed approval chooses a PostgreSQL read-only pre-deploy transaction.
+It checks the approved live-role catalog, exact installed migrations, rulesets,
+privileges, privacy, milestone readiness and original recovery epoch. A baseline
+catalog digest has to come from a separately reviewed read-only observation of the
+actual game role and cluster. The archive copy is insufficient for live ACLs.
+Unknown changes and source, authentication, gameplay, schema or policy changes
+stay in full review. Bootstrap and rollback procedure qualification remain
+separate from routine admission. The canonical handoff records current recovery
+point, budget and rollback eligibility.
+
 ### Protected native archive verification — 2026-12-28 UTC
 
-The protected release workflow has a read-only archive verifier for a successful
-non-promoting rehearsal. It checks the exact GitHub ZIP, signed receipt and archive
-with [native PostgreSQL 18 tooling](../../deployment/release/verify-backup.py).
+The protected workflow separates `archive-authenticate` from `archive-verify`.
+Both check the exact GitHub ZIP and archive with
+[native PostgreSQL 18 tooling](../../deployment/release/verify-backup.py).
+Archive authentication retains a separate small receipt after reading the immutable archive and authenticated step records
+from the exact protected rehearsal attempt. A sealing failure or expired
+promotion window can still leave a valid recovery archive. The archive-only
+result cannot satisfy promotion. `archive-verify` still requires a successful
+rehearsal, its signed receipt and the original freshness window.
 The verification job needs a temporary Production environment identity secret.
 Before rotating the configured recipient, dispatch `archive-verify` with only
 the proposed public `expected_recipient` and both release switches off. It compares

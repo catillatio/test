@@ -8,15 +8,27 @@ import assert from 'node:assert/strict';
 if(process.env.KINGDOM_RELEASE_WORKER)throw new Error('A private verification job cannot migrate the source database.');
 validateDeploymentEnvironment();
 // A signed, current, exact-candidate approval precedes every production pool.
-// It can be minted only by the owner-approved release job after independently
-// downloading the encrypted recovery artifact. No SSH or public DB access.
+// It can be minted only by the owner-approved release job after checking
+// independent recovery evidence. No SSH or public DB access.
 // An OCI image's static identity cannot be downgraded by omitting a variable.
 // Source images retain their existing opt-in behavior inside this guard.
 const {requireReleaseProof}=await import('./release/proof.mjs');
 const approval=await requireReleaseProof();
 const config=loadConfig(); // Validate private Railway target before connecting.
-let recoveryLock,db,safetyTimer;
-try {
+if(approval?.application){
+  const {assertApplicationState}=await import('./release/application-state.mjs');
+  const db=createDatabase(config.databaseUrl);
+  try{
+    await assertApplicationState(db,process.env,{schemaDigest:approval.application.schemaDigest,sourceState:approval.application.recovery.sourceState});
+    assert.ok(Date.now()<Date.parse(approval.expiresAt),'The application-only approval expired during inspection.');
+    console.log('Read-only application release checks passed.');
+  }catch{throw new Error('Application-only database admission failed.');}
+  finally{await db.end();}
+}else await applyMigrations();
+
+async function applyMigrations(){
+ let recoveryLock,db,safetyTimer;
+ try {
   const rehearsal=approval?.rehearsal;
   let readRehearsalState;
   if(rehearsal){
@@ -59,8 +71,8 @@ try {
   }
   await migrate(db);
   console.log('Database migrations and the provisional ruleset are installed.');
-
-} finally {
+ } finally {
   clearTimeout(safetyTimer);
   try{await db?.end();}finally{await recoveryLock?.close();}
+ }
 }

@@ -44,9 +44,13 @@ export function reuseInputs(env){
 }
 
 function rehearsalInputs(env,extras=[]){
+ return evidenceInputs(env,['receiptId'],extras);
+}
+
+function evidenceInputs(env,additionalIds,extras=[]){
  assert.ok(env.KINGDOM_REHEARSAL.length<=4096);
  const input=JSON.parse(env.KINGDOM_REHEARSAL);
- const ids=['runId','attempt','artifactId','receiptId'];
+ const ids=['runId','attempt','artifactId',...additionalIds];
  exactKeys(input,[...ids,...extras]);
  for(const key of ids)id(input[key]);
  assert.notEqual(input.runId,env.GITHUB_RUN_ID);
@@ -54,11 +58,11 @@ function rehearsalInputs(env,extras=[]){
  return input;
 }
 
-function archiveDispatch(env){
+function archiveDispatch(env,operation='archive-verify'){
  assert.equal(env.GITHUB_EVENT_NAME,'workflow_dispatch');
  assert.equal(env.GITHUB_REF,'refs/heads/'+branch);
  assert.equal(env.GITHUB_RUN_ATTEMPT,'1');
- assert.equal(env.KINGDOM_IMAGE_OPERATION,'archive-verify');
+ assert.equal(env.KINGDOM_IMAGE_OPERATION,operation);
  assert.equal(env.KINGDOM_IMAGE_PROMOTE,'false');
  assert.equal(env.KINGDOM_RECORD_REHEARSAL,'false');
 }
@@ -67,6 +71,14 @@ export function archiveInputs(env){
  archiveDispatch(env);
  assert.ok(!env.KINGDOM_EXPECTED_RECIPIENT,'An archive verification needs exact rehearsal evidence.');
  return rehearsalInputs(env);
+}
+
+export function recoveryArchiveInputs(env){
+ archiveDispatch(env,'archive-authenticate');
+ assert.ok(!env.KINGDOM_EXPECTED_RECIPIENT);
+ const input=evidenceInputs(env,[],['sourceSha']);
+ assert.match(input.sourceSha??'',/^[a-f0-9]{40}$/);
+ return input;
 }
 
 export function recipientInputs(env){
@@ -122,18 +134,62 @@ async function selectEvidence(env,input,fetcher){
   github(env,'/actions/artifacts/'+input.artifactId,fetcher),
   github(env,'/actions/artifacts/'+input.receiptId,fetcher)
  ]);
- for(const item of [run,attempt]){
-  assert.equal(String(item.id),input.runId);assert.equal(String(item.run_attempt),input.attempt);
-  assert.equal(item.path,'.github/workflows/production-release.yml');assert.equal(item.event,'workflow_dispatch');
-  assert.equal(item.head_branch,branch);assert.equal(item.head_sha,env.GITHUB_SHA);
-  assert.equal(item.repository?.full_name,repository);assert.equal(item.head_repository?.full_name,repository);
-  assert.equal(item.head_repository.id,item.repository.id);
-  assert.equal(item.status,'completed');assert.equal(item.conclusion,'success');
- }
+ checkOrigin(run,attempt,input,env.GITHUB_SHA,'success');
  const suffix=input.runId+'-'+input.attempt;
  const recovery=artifactRecord(artifact,'kingdom-recovery-'+suffix,input.artifactId,input.runId,env.GITHUB_SHA,run.repository.id);
  const eligibility=artifactRecord(receipt,'kingdom-rehearsal-'+suffix,input.receiptId,input.runId,env.GITHUB_SHA,run.repository.id);
  return {recovery,eligibility,artifact,run};
+}
+
+function checkOrigin(run,attempt,input,sourceSha,conclusion){
+ for(const item of [run,attempt]){
+  assert.equal(String(item.id),input.runId);assert.equal(String(item.run_attempt),input.attempt);
+  assert.equal(item.path,'.github/workflows/production-release.yml');assert.equal(item.event,'workflow_dispatch');
+  assert.equal(item.head_branch,branch);assert.equal(item.head_sha,sourceSha);
+  assert.equal(item.repository?.full_name,repository);assert.equal(item.head_repository?.full_name,repository);
+  assert.equal(item.head_repository.id,item.repository.id);
+  assert.equal(item.status,'completed');assert.equal(item.conclusion,conclusion);
+ }
+}
+
+export async function selectRecoveryArchive(env,fetcher=fetch){
+ const input=recoveryArchiveInputs(env);
+ await currentProtectedHead(env,fetcher);
+ const origin='/actions/runs/'+input.runId;
+ const attemptPath=origin+'/attempts/'+input.attempt;
+ const [run,attempt,artifact,jobs]=await Promise.all([
+  github(env,origin,fetcher),github(env,attemptPath,fetcher),
+  github(env,'/actions/artifacts/'+input.artifactId,fetcher),github(env,attemptPath+'/jobs?per_page=100',fetcher)
+ ]);
+ assert.ok(['success','failure'].includes(run.conclusion));
+ checkOrigin(run,attempt,input,input.sourceSha,run.conclusion);
+ assert.ok(Array.isArray(jobs.jobs)&&jobs.total_count===jobs.jobs.length);
+ const exactJob=(name,conclusion)=>{
+  const matches=jobs.jobs.filter(job=>job.name===name);assert.equal(matches.length,1);
+  const [job]=matches;
+  assert.equal(String(job.run_id),input.runId);assert.equal(String(job.run_attempt),input.attempt);
+  assert.equal(job.head_sha,input.sourceSha);assert.equal(job.status,'completed');assert.equal(job.conclusion,conclusion);
+  return job.steps;
+ };
+ const safety=exactJob('safety','success');
+ const steps=exactJob('release',run.conclusion);
+ const expectStep=(list,name,conclusion)=>{
+  const matches=list.filter(step=>step.name===name);assert.equal(matches.length,1);
+  assert.equal(matches[0].status,'completed');assert.equal(matches[0].conclusion,conclusion);
+ };
+ expectStep(safety,'Verify protected branch, owner approval rule and successful exact-commit checks','success');
+ expectStep(safety,'Validate owner rehearsal reuse intent','success');
+ for(const name of ['Authorize image release inside the protected production environment',
+  'Authenticate retained exact-image candidate and registry before recovery','Verify game target and empty staging before recovery without signing credentials',
+  'Run private backup and isolated restored-copy job; independently export encrypted recovery','Retain encrypted recovery backup before any deployment',
+  'Verify exact uploaded recovery receipt is visible through authenticated GitHub API','Independently download and verify retained recovery artifact'])expectStep(steps,name,'success');
+ expectStep(steps,'Seal successful image rehearsal eligibility',run.conclusion);
+ expectStep(steps,'Retain signed image rehearsal eligibility receipt',run.conclusion==='success'?'success':'skipped');
+ for(const name of ['Promote only after every backup gate; verify health and saved realm',
+  'Promote the exact image from the separately approved rehearsal'])expectStep(steps,name,'skipped');
+ if(run.conclusion==='failure')assert.equal(steps.filter(step=>step.conclusion==='failure').length,1);
+ const recovery=artifactRecord(artifact,'kingdom-recovery-'+input.runId+'-'+input.attempt,input.artifactId,input.runId,input.sourceSha,run.repository.id);
+ return {artifact,run,recovery};
 }
 
 export function archiveVerificationDeadline(encoded,pem,{input,recovery},source,now=Date.now()){
@@ -158,30 +214,35 @@ export async function archiveDownloadURL(env,artifactId,fetcher=fetch){
 }
 
 async function prepareArchiveVerification(env,folder){
- const input=archiveInputs(env);
- const {artifact,run,recovery,eligibility}=await selectEvidence(env,input,fetch);
- assert.ok(recovery.bytes<=maxArchiveBytes&&eligibility.bytes<=65536);
+ const recoveryOnly=env.KINGDOM_IMAGE_OPERATION==='archive-authenticate';
+ const selected=recoveryOnly?await selectRecoveryArchive(env):await selectEvidence(env,archiveInputs(env),fetch);
+ const {artifact,run,recovery,eligibility}=selected;
+ assert.ok(recovery.bytes<=maxArchiveBytes&&(!eligibility||eligibility.bytes<=65536));
  const {bavail,bsize}=await statfs(env.RUNNER_TEMP);
  assert.ok(bavail*bsize>recovery.bytes+1024**3,'Insufficient verifier scratch for the exact encrypted ZIP.');
  await mkdir(folder,{mode:0o700});
  await writeFile(join(folder,'archive.json'),JSON.stringify(artifact),{flag:'wx',mode:0o600});
  await writeFile(join(folder,'run.json'),JSON.stringify(run),{flag:'wx',mode:0o600});
- await appendFile(env.GITHUB_OUTPUT,'run_id='+input.runId+'\nreceipt_id='+input.receiptId+'\n');
+ await appendFile(env.GITHUB_OUTPUT,'run_id='+run.id+'\nsource_sha='+run.head_sha+'\n'+(eligibility?'receipt_id='+eligibility.id+'\n':''));
 }
 
 async function downloadArchiveForVerification(env,folder){
- const input=archiveInputs(env);
+ const recoveryOnly=env.KINGDOM_IMAGE_OPERATION==='archive-authenticate';
+ const input=recoveryOnly?recoveryArchiveInputs(env):archiveInputs(env);
  const artifact=JSON.parse(await readFile(join(folder,'archive.json'),'utf8'));
- const recovery=artifactRecord(artifact,'kingdom-recovery-'+input.runId+'-'+input.attempt,input.artifactId,input.runId,env.GITHUB_SHA);
- const encoded=(await readFile(join(folder,receiptFile),'utf8')).trim();
- const {cutoff}=archiveVerificationDeadline(encoded,env.KINGDOM_RELEASE_VERIFY_KEY,{input,recovery},env.GITHUB_SHA);
+ const recovery=artifactRecord(artifact,'kingdom-recovery-'+input.runId+'-'+input.attempt,input.artifactId,input.runId,input.sourceSha??env.GITHUB_SHA);
+ let cutoff=Date.now()+9*60_000;
+ if(!recoveryOnly){
+  const encoded=(await readFile(join(folder,receiptFile),'utf8')).trim();
+  cutoff=archiveVerificationDeadline(encoded,env.KINGDOM_RELEASE_VERIFY_KEY,{input,recovery},env.GITHUB_SHA).cutoff;
+ }
  await currentProtectedHead(env);
  const url=await archiveDownloadURL(env,recovery.id);
  // The temporary storage URL is used without the GitHub token and may not redirect.
  const remaining=cutoff-Date.now();assert.ok(remaining>0);
  await getFile(url,join(folder,'archive.zip'),{bytes:recovery.bytes,sha256:recovery.digest.slice(7)},{signal:AbortSignal.timeout(remaining)});
  await currentProtectedHead(env);
- await writeFile(join(folder,'public.pem'),env.KINGDOM_RELEASE_VERIFY_KEY,{flag:'wx',mode:0o600});
+ if(!recoveryOnly)await writeFile(join(folder,'public.pem'),env.KINGDOM_RELEASE_VERIFY_KEY,{flag:'wx',mode:0o600});
 }
 
 const imageBinding=image=>({artifactId:image.artifactId,artifactDigest:image.artifactDigest,definitionDigest:image.definitionDigest,
@@ -283,7 +344,8 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
    const {input}=await selectRehearsal(env);
    await appendFile(env.GITHUB_OUTPUT,'run_id='+input.runId+'\narchive_id='+input.artifactId+'\nreceipt_id='+input.receiptId+'\n');
   }else if(process.argv[2]==='validate-archive'){
-   if(env.KINGDOM_EXPECTED_RECIPIENT)recipientInputs(env);
+   if(env.KINGDOM_IMAGE_OPERATION==='archive-authenticate')recoveryArchiveInputs(env);
+   else if(env.KINGDOM_EXPECTED_RECIPIENT)recipientInputs(env);
    else archiveInputs(env);
   }
   else if(process.argv[2]==='select-archive'){await prepareArchiveVerification(env,join(env.RUNNER_TEMP,'native-rehearsal'));}

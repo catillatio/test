@@ -10,14 +10,16 @@ import {candidateDigest} from './candidate.mjs';
 import {backupDumpWindowMs,checkRequest,checkJobReport,checkGrantExpiry,copyName,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
 import {getFile,getReport,fileDigest} from './transfer.mjs';
 import {recoveryStore} from './store.mjs';
-import {signProof} from './proof.mjs';
+import {readSignedProof,signProof} from './proof.mjs';
 import {verifyQueuedDeployment,waitForWorkerCompletion} from './deployment.mjs';
 import {uploadSource} from './upload.mjs';
 import {canonical,checkImageApproval,imageRegistrySetup,imageRegistryCredentials} from './image-policy.mjs';
-import {authenticateImage} from './image.mjs';
+import {authenticateImage,command as imageCommand,registryClient} from './image.mjs';
 import {deployImage,preflightImageTarget,verifyImageDeployment} from './image-deploy.mjs';
 import {railwayClient} from './registrar-config.mjs';
 import {currentProtectedHead,loadRehearsal,readinessWindowMs,recordsRehearsal,reuseInputs} from './rehearsal.mjs';
+import {applicationInputs,readApplicationBackup,readApplicationRecovery} from './application-authority.mjs';
+import {applicationAdmissionMs,applicationProofProtocol,checkApplicationDiff,checkApplicationProof,recoveryMaxAgeMs,snapshotMaxAgeMs} from './application-policy.mjs';
 
 const base=new URL('../../',import.meta.url).pathname;
 const failureCategories=new WeakMap();
@@ -45,17 +47,19 @@ function command(executable,args,{cwd=base}={}){
 async function main(){
  const startedAt=Date.now();
  process.umask(0o077);
- const mode=process.argv[2];assert.ok(['prepare','promote'].includes(mode));
+ const mode=process.argv[2];assert.ok(['prepare','promote','application'].includes(mode));
  const settings=releaseInputs(process.env);
  const reuse=reuseInputs(process.env);
  const record=recordsRehearsal(process.env);
+ const application=applicationInputs(process.env);
+ assert.equal(Boolean(application),mode==='application');
  assert.ok(!reuse||(mode==='promote'&&settings.gameTransport==='oci-image-v1'));
  assert.ok(!record||(mode==='prepare'&&settings.gameTransport==='oci-image-v1'));
  assert.ok(process.env.RAILWAY_TOKEN&&!process.env.RAILWAY_API_TOKEN,'Use the dedicated project/environment token.');
  const privateKey=createPrivateKey(process.env.KINGDOM_RELEASE_SIGNING_KEY);
  assert.equal(privateKey.asymmetricKeyType,'ed25519');
  assert.deepEqual(createPublicKey(privateKey).export({type:'spki',format:'der'}),createPublicKey(process.env.KINGDOM_RELEASE_VERIFY_KEY).export({type:'spki',format:'der'}),'Release signing and verification keys differ.');
- let image,imageTargetDigest,registrySetup,imageTarget;
+ let image,imageTargetDigest,registrySetup,imageTarget,baseline;
  if(settings.gameTransport==='oci-image-v1')image=await during('IMAGE_CANDIDATE_VERIFICATION',async()=>{
   const approval=JSON.parse(await readFile(join(process.env.RUNNER_TEMP,'verified-image-candidate.json'),'utf8'));
   checkImageApproval(approval,{sourceSha:settings.sha,candidate:await candidateDigest(),reference:approval.candidate.reference,digest:approval.candidate.manifestDigest,identity:approval.candidate.identity});
@@ -73,13 +77,13 @@ async function main(){
    // The original preflight identifies the unchanged baseline. A long recovery
    // may outlive its lease. Authenticate the same target again before signing;
    // deployImage still re-reads and compares it at the mutation boundary.
-   const {baseline,source}=await preflightImageTarget({...settings,registrySetup},approval,{token:process.env.RAILWAY_TOKEN});
-   assert.equal(createHash('sha256').update(baseline).digest('hex'),imageTargetDigest);
-   if(reuse)assert.equal(createHash('sha256').update(canonical(source)).digest('hex'),target.rollbackSourceDigest);
+   baseline=await preflightImageTarget({...settings,registrySetup},approval,{token:process.env.RAILWAY_TOKEN});
+   assert.equal(createHash('sha256').update(baseline.baseline).digest('hex'),imageTargetDigest);
+   if(reuse||application)assert.equal(createHash('sha256').update(canonical(baseline.source)).digest('hex'),target.rollbackSourceDigest);
   }
   return approval;
  });
- const store=recoveryStore(),out=process.env.GITHUB_WORKSPACE+'/.release-artifacts';
+ const store=application?undefined:recoveryStore(),out=process.env.GITHUB_WORKSPACE+'/.release-artifacts';
  await mkdir(out,{recursive:true,mode:0o700});
  const railwayArgs=['--project',settings.projectId,'--environment',settings.environmentId];
  const deploy=async(service,root=process.env.GITHUB_WORKSPACE)=>{
@@ -121,7 +125,7 @@ async function main(){
   try{
    for(const path of ['package.json','package-lock.json','tsconfig.json','src','public','views','migrations','rulesets',
     'deployment/privacy/journal-server.mjs','deployment/privacy/initialize-journal.mjs','deployment/privacy/fulfill.mjs','deployment/privacy/release-window.mjs','deployment/start.mjs','deployment/migrate.mjs','deployment/check-upgrade.mjs','deployment/environment.mjs',
-    ...['worker','transfer','candidate','protocol','proof','image-policy','rehearsal-state'].map(name=>'deployment/release/'+name+'.mjs'),
+    ...['worker','transfer','candidate','protocol','proof','image-policy','rehearsal-state','application-policy','application-state'].map(name=>'deployment/release/'+name+'.mjs'),
     ...['observation.mjs','observations.sql','register-verified.mjs','inspect-registrar.mjs'].map(name=>'deployment/release/retention/'+name)]){
     await mkdir(dirname(join(bundle,path)),{recursive:true});await cp(join(base,path),join(bundle,path),{recursive:true,errorOnExist:true,force:false});
    }
@@ -161,7 +165,44 @@ async function main(){
    console.log('Encrypted recovery independently exported and verified; isolated restored-copy migration/replay passed.');
    return;
   }
+  let checkedSnapshot;
   const {request,report,proof,rehearsalAdmissionDeadline}=await during('RECOVERY_PROOF_PREPARATION',async()=>{
+   if(application){
+    assert.equal(registrySetup,'preconfigured');
+    assert.equal(baseline.source.image,application.baselineImage);
+    const variable=name=>baseline.releaseVariables[name]?.value;
+    assert.equal(variable('KINGDOM_RELEASE_SHA'),application.baselineSha);
+    assert.equal(variable('KINGDOM_RELEASE_IMAGE_REFERENCE'),application.baselineImage);
+    // A historical signature identifies the rollback image. Only the new
+    // proof authorizes this release and must pass current freshness checks.
+    const previous=readSignedProof(variable('KINGDOM_RELEASE_BACKUP_PROOF'),process.env.KINGDOM_RELEASE_VERIFY_KEY);
+    assert.ok(['kingdom-release-proof-v3',applicationProofProtocol].includes(previous.protocol));
+    assert.equal(previous.sha,application.baselineSha);
+    const priorImage=previous.image.candidate;
+    checkImageApproval(previous.image,{sourceSha:application.baselineSha,candidate:previous.candidateDigest,
+     reference:application.baselineImage,digest:priorImage.manifestDigest,identity:priorImage.identity});
+    const rollbackManifest=await registryClient(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN).manifest(priorImage.manifestDigest);
+    assert.equal(rollbackManifest.value.config.digest,priorImage.configDigest);
+    for(const key of ['projectId','environmentId','gameServiceId','sourceHost','sourceDatabase'])assert.equal(previous[key],settings[key]);
+    const health=await fetch(settings.origin+'/healthz',{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)});
+    assert.equal(health.status,200);const status=await health.json();assert.equal(status.status,'ready');assert.equal(status.commit,application.baselineSha);
+    await imageCommand('git',['merge-base','--is-ancestor',application.baselineSha,settings.sha]);
+    checkApplicationDiff(await imageCommand('git',['diff','--name-status','-z','--no-renames',application.baselineSha,settings.sha,'--'],{trim:false}));
+    await currentProtectedHead(process.env);
+    const recovered=await readApplicationRecovery(application,settings,process.env);
+    checkedSnapshot=await readApplicationBackup(application,settings,process.env);
+    const issued=Date.now();
+    const expires=Math.min(issued+applicationAdmissionMs,Date.parse(checkedSnapshot.createdAt)+snapshotMaxAgeMs,
+     Date.parse(recovered.recovery.createdAt)+recoveryMaxAgeMs);
+    const authorization={protocol:applicationProofProtocol,image,repository:'catillatio/test',branch:'release/production',approvalEnvironment:'production',
+     ...Object.fromEntries(['sha','projectId','environmentId','gameServiceId','sourceHost','sourceDatabase','origin'].map(key=>[key,settings[key]])),
+     candidateDigest:await candidateDigest(),issuedAt:new Date(issued).toISOString(),expiresAt:new Date(expires).toISOString(),
+     application:{baselineSha:application.baselineSha,baselineImage:application.baselineImage,schemaDigest:application.schemaDigest,snapshot:checkedSnapshot,
+      recovery:{...Object.fromEntries(['createdAt','sourceState','sourceClusterDigest','preservationSha256'].map(key=>[key,recovered.recovery[key]])),
+       archiveId:recovered.artifactId,authenticationArtifactId:application.receiptArtifactId,archiveZipSha256:recovered.authentication.artifactZipSha256}}};
+    checkApplicationProof(authorization,{KINGDOM_RELEASE_IMAGE_REFERENCE:image.candidate.reference},Date.now());
+    return {proof:signProof(authorization,privateKey),rehearsalAdmissionDeadline:expires};
+   }
    assert.equal(process.env.KINGDOM_BACKUP_KEY_VERIFIED,'true','Verify owner-key decryption during a rehearsal before promotion.');
    const artifactId=reuse?.artifactId??process.env.KINGDOM_RECOVERY_ARTIFACT_ID;
    assert.match(artifactId??'',/^[1-9][0-9]{0,24}$/);
@@ -190,18 +231,21 @@ async function main(){
     issuedAt:new Date(issued).toISOString(),expiresAt:new Date(expires).toISOString()},privateKey);
    return {request,report,proof,rehearsalAdmissionDeadline:rehearsal?expires-readinessWindowMs:undefined};
   });
-  const values={KINGDOM_AUTOMATED_RELEASES:'1',KINGDOM_RELEASE_SHA:settings.sha,KINGDOM_RESTORE_TEST_DATABASE:request.copy,KINGDOM_RELEASE_BACKUP_PROOF:proof};
+  const values={KINGDOM_AUTOMATED_RELEASES:'1',KINGDOM_RELEASE_SHA:settings.sha,KINGDOM_RESTORE_TEST_DATABASE:request?.copy??'',KINGDOM_RELEASE_BACKUP_PROOF:proof};
   let deploymentId;
   if(image){
    Object.assign(values,{KINGDOM_RELEASE_ARTIFACT_KIND:'oci-image-v1',KINGDOM_RELEASE_IMAGE_REFERENCE:image.candidate.reference,KINGDOM_RELEASE_IMAGE_DIGEST:image.candidate.manifestDigest});
    deploymentId=await during('GAME_IMAGE_DEPLOYMENT',()=>deployImage({...settings,imageTargetDigest,registrySetup,rehearsalAdmissionDeadline,
-    ...(reuse?{rollbackSourceDigest:imageTarget.rollbackSourceDigest}:{})},image,values,{credentials:imageRegistryCredentials(process.env),token:process.env.RAILWAY_TOKEN,
-     ...(reuse?{verifyProtectedHead:()=>currentProtectedHead(process.env)}:{}),log:code=>console.log('IMAGE_RELEASE: '+code)}));
+    ...(reuse||application?{rollbackSourceDigest:imageTarget.rollbackSourceDigest}:{})},image,values,{credentials:imageRegistryCredentials(process.env),token:process.env.RAILWAY_TOKEN,
+     ...(reuse||application?{verifyProtectedHead:async()=>{
+      await currentProtectedHead(process.env);
+      if(application)assert.deepEqual(await readApplicationBackup(application,settings,process.env),checkedSnapshot,'Native snapshot changed before deployment.');
+     }}:{}),log:code=>console.log('IMAGE_RELEASE: '+code)}));
   }else{
    await stage(settings.gameServiceId,values);deploymentId=await deploy(settings.gameServiceId);
   }
   let healthy=false;
-  const readinessDeadline=reuse?Date.now()+readinessWindowMs:Infinity;
+  const readinessDeadline=application?rehearsalAdmissionDeadline:reuse?Date.now()+readinessWindowMs:Infinity;
   for(let attempt=0;attempt<(reuse?Infinity:120)&&Date.now()<readinessDeadline;attempt++){
    const recent=JSON.parse(await command('railway',['deployment','list',...railwayArgs,'--service',settings.gameServiceId,'--json','--limit','10']));
    const deployment=recent.find(item=>item.id===deploymentId);
@@ -218,14 +262,15 @@ async function main(){
    const d=await verifyImageDeployment(deploymentId,{projectId:settings.projectId,environmentId:settings.environmentId,serviceId:settings.gameServiceId},image.candidate.reference,{api:railwayClient(process.env.RAILWAY_TOKEN)});
    assert.equal(d.status,'SUCCESS');
   });
-  const post=await requestJob('verify');
-  await during('BACKUP_RESTORE_VERIFICATION',()=>{assert.ok(post.report.accounts>=report.accounts);assert.equal(post.report.sourceClusterDigest,report.sourceClusterDigest);});
+  const post=application?undefined:await requestJob('verify');
+  if(post)await during('BACKUP_RESTORE_VERIFICATION',()=>{assert.ok(post.report.accounts>=report.accounts);assert.equal(post.report.sourceClusterDigest,report.sourceClusterDigest);});
   const login=await fetch(settings.origin+'/login',{redirect:'error',signal:AbortSignal.timeout(8000)});
   assert.equal(login.status,200);assert.ok((await login.text()).includes('Enter the realm'));
-  await writeFile(out+'/post-deploy.json',JSON.stringify({passed:true,sha:settings.sha,deploymentId,health:'ready',privateStatus:post.report,anonymousLogin:200,
+  await writeFile(out+'/post-deploy.json',JSON.stringify({passed:true,sha:settings.sha,deploymentId,health:'ready',
+   ...(application?{applicationOnly:true,snapshotId:checkedSnapshot.id,recoveryAuthenticationArtifactId:application.receiptArtifactId}:{privateStatus:post.report}),anonymousLogin:200,
    ...(image?{artifactKind:'oci-image-v1',registrySetup,imageReference:image.candidate.reference,imageManifestDigest:image.candidate.manifestDigest,imageConfigDigest:image.candidate.configDigest,imageCandidateArtifactId:image.artifactId,imageCandidateArtifactDigest:image.artifactDigest}:{})},null,2));
   console.log('Exact-release health, signed pre-deploy guard, saved realm and login verified. No provisioning ran.');
- }finally{store.close();}
+ }finally{store?.close();}
 }
 main().catch(error=>{
  console.error((failureCategories.get(error)??'RELEASE_SAFETY')+': FAIL');

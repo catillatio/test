@@ -7,11 +7,12 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {approval,ids,proof,runtimeEnv,workflowEnv} from './fixtures/release-image.mjs';
-import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recipientInputs,recordsRehearsal,reuseInputs,selectRehearsal} from '../deployment/release/rehearsal.mjs';
+import {archiveDownloadURL,archiveInputs,archiveVerificationDeadline,checkRehearsal,makeReceipt,readRehearsalArchive,readinessWindowMs,recipientInputs,recordsRehearsal,recoveryArchiveInputs,reuseInputs,selectRehearsal,selectRecoveryArchive} from '../deployment/release/rehearsal.mjs';
 import {candidateDigest} from '../deployment/release/candidate.mjs';
 import {rehearsalDeadline,signProof,verifyProof} from '../deployment/release/proof.mjs';
 import {claimRehearsal} from '../deployment/release/store.mjs';
 import {protocol} from '../deployment/release/protocol.mjs';
+import {applicationProofProtocol,checkApplicationDiff} from '../deployment/release/application-policy.mjs';
 
 const now=Date.parse('2026-12-27T22:30:00Z');
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
@@ -58,6 +59,30 @@ test('one approved image rehearsal binds the owner archive, original time and ex
  assert.throws(()=>verifyProof(signProof(long,privateKey),pem,runtimeEnv(),f.p.candidateDigest,{now,imageIdentity:f.image.candidate.identity}),/stale/);
  long.expiresAt=new Date(now+3600000).toISOString();
  assert.deepEqual(verifyProof(signProof(long,privateKey),pem,runtimeEnv(),f.p.candidateDigest,{now,imageIdentity:f.image.candidate.identity}).rehearsal,result.proof);
+});
+
+test('application admission only allows existing CSS and a fresh signed exact-image database read',()=>{
+ const css='M\0knights-reforged/public/styles.css\0';
+ checkApplicationDiff(css);
+ for(const diff of ['',css+'M\0knights-reforged/src/auth.ts\0',css+'M\0knights-reforged/src/commands.ts\0',
+  'T\0knights-reforged/public/styles.css\0',css+'M\0knights-reforged/deployment/migrate.mjs\0',css+'A\0knights-reforged/migrations/056.sql\0'])assert.throws(()=>checkApplicationDiff(diff));
+ const p=proof(),env={...runtimeEnv(),KINGDOM_RESTORE_TEST_DATABASE:''},baselineSha='c'.repeat(40);
+ const stamp=ms=>new Date(now+ms).toISOString();
+ const release={...p,protocol:applicationProofProtocol,issuedAt:stamp(0),expiresAt:stamp(20000),
+  application:{baselineSha,baselineImage:p.image.candidate.reference.replace(p.image.candidate.manifestDigest,'sha256:'+'e'.repeat(64)),schemaDigest:'7'.repeat(64),
+   snapshot:{id:ids[0],volumeId:ids[1],volumeInstanceId:ids[2],serviceId:ids[3],createdAt:stamp(-30000),expiresAt:stamp(4*24*3600_000)},
+   recovery:{createdAt:stamp(-120000),sourceState:'4'.repeat(64),sourceClusterDigest:'5'.repeat(64),preservationSha256:'6'.repeat(64),
+    archiveZipSha256:'8'.repeat(64),archiveId:'31',authenticationArtifactId:'32'}}};
+ const verify=(value,target=env,at=now)=>verifyProof(signProof(value,privateKey),pem,target,p.candidateDigest,{now:at,imageIdentity:p.image.candidate.identity});
+ assert.equal(verify(release).application.schemaDigest,'7'.repeat(64));
+ assert.throws(()=>verify(release,{...env,KINGDOM_RESTORE_TEST_DATABASE:p.copy}));
+ assert.throws(()=>verify(release,env,now+20000));
+ for(const change of [x=>{x.image.candidate.manifestDigest='sha256:'+'9'.repeat(64);},
+  x=>{x.application.snapshot.createdAt=stamp(-60*60000);},x=>{x.application.snapshot.expiresAt=stamp(3600_000);},
+  x=>{x.application.recovery.createdAt=stamp(-31*24*3600_000);},x=>{x.application.baselineImage=x.image.candidate.reference;},
+  x=>{x.application.schemaDigest='incorrect';},x=>{x.rehearsal={};}]){
+  const changed=structuredClone(release);change(changed);assert.throws(()=>verify(changed));
+ }
 });
 
 test('image, rollback, source and owner archive drift each reject a signed rehearsal',()=>{
@@ -126,6 +151,59 @@ test('the native verifier accepts selectors only for a separate read-only protec
  }
 });
 
+test('recovery archive authentication accepts a historical seal-only failure and cannot select promotion',async()=>{
+ const {env:base,input,p}=fixture();
+ const {runId,attempt,artifactId}=input, sourceSha=p.sha, verifierSha='b'.repeat(40);
+ const selectors={runId,attempt,artifactId,sourceSha};
+ const env={...base,GITHUB_SHA:verifierSha,KINGDOM_IMAGE_OPERATION:'archive-authenticate',KINGDOM_IMAGE_PROMOTE:'false',
+  KINGDOM_RECORD_REHEARSAL:'false',KINGDOM_REHEARSAL:JSON.stringify(selectors)};
+ assert.deepEqual(recoveryArchiveInputs(env),selectors);
+ assert.throws(()=>archiveInputs(env));
+ assert.throws(()=>reuseInputs({...env,KINGDOM_IMAGE_OPERATION:'image-release',KINGDOM_IMAGE_PROMOTE:'true'}));
+ for(const changes of [{KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_RECORD_REHEARSAL:'true'},{KINGDOM_EXPECTED_RECIPIENT:'age1'+'q'.repeat(58)},
+  {KINGDOM_REHEARSAL:JSON.stringify({...selectors,receiptId:input.receiptId})}])assert.throws(()=>recoveryArchiveInputs({...env,...changes}));
+
+ const steps=(names,conclusion)=>names.map(name=>({name,conclusion,status:'completed'}));
+ const safetyChecks=['Verify protected branch, owner approval rule and successful exact-commit checks','Validate owner rehearsal reuse intent'];
+ const recoveryChecks=['Authorize image release inside the protected production environment',
+  'Authenticate retained exact-image candidate and registry before recovery','Verify game target and empty staging before recovery without signing credentials',
+  'Run private backup and isolated restored-copy job; independently export encrypted recovery','Retain encrypted recovery backup before any deployment',
+  'Verify exact uploaded recovery receipt is visible through authenticated GitHub API','Independently download and verify retained recovery artifact'];
+ const seal='Seal successful image rehearsal eligibility';
+ const promotion=['Promote only after every backup gate; verify health and saved realm','Promote the exact image from the separately approved rehearsal'];
+ const skipped=['Retain signed image rehearsal eligibility receipt',...promotion];
+ function provider(change=()=>{}){
+  const repo={id:1422842538,full_name:'catillatio/test'};
+  const run={id:123,run_attempt:1,path:'.github/workflows/production-release.yml',event:'workflow_dispatch',
+   head_branch:'release/production',head_sha:sourceSha,repository:repo,head_repository:repo,status:'completed',conclusion:'failure'};
+  const executions={head_sha:sourceSha,status:'completed',run_attempt:1,run_id:123};
+  const release={...executions,name:'release',conclusion:'failure',steps:[...steps(recoveryChecks,'success'),...steps([seal],'failure'),...steps(skipped,'skipped')]};
+  const jobs={total_count:2,jobs:[{...executions,name:'safety',conclusion:'success',steps:steps(safetyChecks,'success')},release]};
+  const artifact={id:1234,name:'kingdom-recovery-123-1',expired:false,digest:'sha256:'+'7'.repeat(64),size_in_bytes:121000,
+   workflow_run:{id:123,head_sha:sourceSha,repository_id:repo.id,head_repository_id:repo.id}};
+  const head={protected:true,commit:{sha:verifierSha}};
+  const attemptRun=structuredClone(run);
+  change({head,run,attemptRun,jobs,release,artifact});
+  return async url=>{
+   const path=new URL(url).pathname;
+   if(path.endsWith('/jobs'))return Response.json(jobs);
+   if(path.endsWith('/attempts/1'))return Response.json(attemptRun);
+   if(path.endsWith('/runs/123'))return Response.json(run);
+   if(path.endsWith('/artifacts/1234'))return Response.json(artifact);
+   if(path.includes('/branches/'))return Response.json(head);
+   assert.fail('Unexpected provenance endpoint');
+  };
+ }
+ assert.equal((await selectRecoveryArchive(env,provider())).recovery.id,artifactId);
+ for(const change of [
+  ({head})=>{head.commit.sha=sourceSha;},({attemptRun})=>{attemptRun.head_sha=verifierSha;},
+  ({release})=>{release.run_attempt=2;},({release})=>{release.steps.find(step=>step.name===recoveryChecks.at(-1)).conclusion='failure';},
+  ({release})=>{release.steps.find(step=>step.name===promotion[0]).conclusion='success';},
+  ({artifact})=>{artifact.expired=true;},({artifact})=>{artifact.workflow_run.head_repository_id=99;},
+  ({artifact})=>{artifact.digest='0'.repeat(64);},({run})=>{run.path='.github/workflows/other.yml';}
+ ])await assert.rejects(selectRecoveryArchive(env,provider(change)));
+});
+
 test('a replacement recipient can be checked before rotation only in a separate protected read-only run',()=>{
  const f=fixture(), proposed='age1'+'q'.repeat(58);
  const env={...f.env,KINGDOM_IMAGE_OPERATION:'archive-verify',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_RECORD_REHEARSAL:'false',KINGDOM_REHEARSAL:'',
@@ -171,20 +249,24 @@ test('raw ZIP retrieval follows only a trusted authenticated storage redirect wi
 test('only the read-only Production verifier step receives the temporary recovery key',async()=>{
  const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
  const [,job]=workflow.split(/\n  archive-verify:\n|\n  registrar-config:\n/);
- assert.match(job,/if: inputs\.operation == 'archive-verify' && !inputs\.promote && !inputs\.record_rehearsal/);
+ assert.match(job,/if: \(inputs\.operation == 'archive-verify' \|\| inputs\.operation == 'archive-authenticate'\) && !inputs\.promote && !inputs\.record_rehearsal/);
  assert.match(job,/environment: production/);
  assert.match(job,/permissions:\n      contents: read\n      actions: read\n    env:/);
  assert.deepEqual(workflow.match(/secrets\.KINGDOM_OWNER_AGE_IDENTITY/g),['secrets.KINGDOM_OWNER_AGE_IDENTITY']);
- assert.doesNotMatch(job,/RAILWAY_TOKEN|KINGDOM_.*(?:SIGNING_KEY|ACCESS_KEY|REGISTRY_READ_TOKEN)|upload-artifact|run\.mjs (?:prepare|promote)/);
+ assert.doesNotMatch(job,/RAILWAY_TOKEN|KINGDOM_.*(?:SIGNING_KEY|ACCESS_KEY|REGISTRY_READ_TOKEN)|run\.mjs (?:prepare|promote|application)/);
+ assert.equal(job.match(/uses: actions\/upload-artifact@/g)?.length,1);
+ assert.match(job,/Retain independent recovery authentication receipt\n        if: inputs\.operation == 'archive-authenticate'/);
+ assert.match(job,/path: \$\{\{ runner\.temp \}\}\/native-rehearsal\/recovery-authentication\.json/);
  const verify=job.split('      - name: Check the proposed recipient or verify the exact archive with PostgreSQL 18')[1].split('\n      - name:')[0];
  assert.match(verify,/^          KINGDOM_OWNER_AGE_IDENTITY: \$\{\{ secrets\.KINGDOM_OWNER_AGE_IDENTITY \}\}$/m);
  assert.match(verify,/\/usr\/lib\/postgresql\/18\/bin\/pg_restore/);
  assert.doesNotMatch(verify,/GH_TOKEN|github\.token/);
  assert.match(verify,/--recipient-only "\$KINGDOM_EXPECTED_RECIPIENT"/);
- for(const name of ['Select the exact successful rehearsal and check runner scratch','Download only the signed rehearsal eligibility receipt',
-  'Authenticate the signed eligibility and download the exact raw ZIP']){
+ for(const name of ['Select the exact protected recovery evidence and check runner scratch','Download the authenticated exact raw ZIP']){
   assert.ok(job.includes(`      - name: ${name}\n        if: inputs.expected_recipient == ''`));
  }
+ assert.match(job,/Download only the signed rehearsal eligibility receipt\n        if: inputs\.operation == 'archive-verify' && inputs\.expected_recipient == ''/);
+ assert.match(verify,/\bproof=\(--recovery-only\)/);
 });
 
 test('the recipient verifier accepts identity-file framing and reports only nonsecret failure labels',async t=>{
@@ -228,7 +310,11 @@ test('only an explicit protected non-promoting image rehearsal seals independent
  const f=fixture(),root=await mkdtemp(join(tmpdir(),'rehearsal-seal-'));
  t.after(()=>rm(root,{recursive:true,force:true}));
  const folder=join(root,'verified-backup');await mkdir(folder);
+ const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
+ const seal=workflow.split('      - name: Seal successful image rehearsal eligibility\n')[1].split('\n      - name:')[0];
+ const imageFlagBound=/^          KINGDOM_GAME_IMAGE_ENABLED: \$\{\{ vars\.KINGDOM_GAME_IMAGE_ENABLED \}\}$/m.test(seal);
  const env={...f.env,RUNNER_TEMP:root,GITHUB_RUN_ID:'123',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_REHEARSAL:'',KINGDOM_RECORD_REHEARSAL:'true',
+  KINGDOM_GAME_IMAGE_ENABLED:imageFlagBound?f.env.KINGDOM_GAME_IMAGE_ENABLED:undefined,
   KINGDOM_RELEASE_ENABLED:'true',KINGDOM_RAILWAY_AUTODEPLOY_DISABLED:'true',KINGDOM_RELEASE_TRANSPORT:'private-job-v2',
   KINGDOM_PRODUCTION_ORIGIN:f.settings.origin,KINGDOM_DATABASE_HOST:f.settings.sourceHost,KINGDOM_DATABASE_NAME:f.settings.sourceDatabase,
   KINGDOM_RESTORE_DATABASE_HOST:f.settings.restoreHost,KINGDOM_RECOVERY_ARTIFACT_ID:f.input.artifactId,KINGDOM_RECOVERY_ARTIFACT_DIGEST:f.receipt.archive.digest,
@@ -249,6 +335,7 @@ test('only an explicit protected non-promoting image rehearsal seals independent
  const receipt=await makeReceipt(env,{fetcher,now:()=>now});
  assert.deepEqual(receipt.archive,f.receipt.archive);
  assert.equal(receipt.manifestDigest,hash(JSON.stringify(f.archive.saved)));
+ await assert.rejects(makeReceipt({...env,KINGDOM_GAME_IMAGE_ENABLED:'false'},{fetcher,now:()=>now}),{code:'ERR_ASSERTION',actual:'false',expected:'true'});
  await assert.rejects(makeReceipt(env,{fetcher,now:()=>rehearsalDeadline(receipt.createdAt)-readinessWindowMs}));
 });
 
@@ -273,4 +360,17 @@ test('reuse cannot run prepare, retains the separate protected approval and uses
  assert.match(release,/artifact-ids: \$\{\{ steps.reuse.outputs.archive_id \}\}/);
  assert.match(release,/run-id: \$\{\{ steps.reuse.outputs.run_id \}\}/);
  assert.match(release,/Promote the exact image from the separately approved rehearsal\n        if: inputs.promote && inputs.rehearsal != ''\n(?:        #[^\n]*\n)*        timeout-minutes: 65/);
+});
+
+test('the protected workflow separates application promotion from every restore route',async()=>{
+ const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
+ const release=workflow.split('\n  release:\n')[1];
+ assert.match(release,/^    environment: production$/m);
+ assert.match(release,/id: prepare\n        if: inputs\.rehearsal == '' && inputs\.application_only == ''/);
+ assert.match(release,/Promote only after every backup gate; verify health and saved realm\n        if: inputs\.promote && inputs\.rehearsal == '' && inputs\.application_only == ''/);
+ const application=release.split('      - name: Promote a compatible application image')[1].split('\n      - ')[0];
+ for(const key of ['GH_TOKEN','KINGDOM_GAME_IMAGE_ENABLED','RAILWAY_TOKEN','KINGDOM_RELEASE_SIGNING_KEY','KINGDOM_IMAGE_REGISTRY_READ_TOKEN'])assert.match(application,new RegExp('^          '+key+':','m'));
+ assert.doesNotMatch(application,/KINGDOM_BACKUP_(?:ACCESS_KEY|SECRET_ACCESS_KEY)|KINGDOM_OWNER_AGE_IDENTITY/);
+ assert.match(application,/run\.mjs application/);
+ assert.match(workflow,/Validate owner application-only promotion intent\n        if: inputs\.application_only != ''/);
 });

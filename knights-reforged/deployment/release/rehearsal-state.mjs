@@ -8,11 +8,7 @@ import {privateDatabase} from './protocol.mjs';
 
 // Hash only the migration and privacy/population registries. Normal gameplay
 // can continue. A changed recovery epoch cannot use an older rehearsal.
-export async function readRehearsalState(db){
- const client=await db.connect();
- try{
-  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-  await client.query("SET LOCAL statement_timeout='5s'; SET LOCAL search_path=public,pg_catalog; SET LOCAL TIME ZONE 'UTC'");
+export async function readRehearsalEpoch(client){
   const state=(await client.query(`SELECT
    (SELECT system_identifier::text FROM pg_control_system()) AS cluster,
    (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.name) FROM schema_migrations m) AS migrations,
@@ -25,6 +21,14 @@ export async function readRehearsalState(db){
   assert.ok(state.cluster&&state.migrations);
   const population=await populationEvidence(client);
   return createHash('sha256').update(JSON.stringify({state,population})).digest('hex');
+}
+
+export async function readRehearsalState(db){
+ const client=await db.connect();
+ try{
+  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  await client.query("SET LOCAL statement_timeout='5s'; SET LOCAL search_path=public,pg_catalog; SET LOCAL TIME ZONE 'UTC'");
+  return await readRehearsalEpoch(client);
  }finally{try{await client.query('ROLLBACK');}finally{client.release();}}
 }
 

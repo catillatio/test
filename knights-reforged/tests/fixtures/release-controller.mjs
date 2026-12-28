@@ -54,6 +54,7 @@ function saved(){
 }
 let request,workerCompleted=false,completionReads=0;
 const fixture={
+ applicationOnlyOperation:block,
  store:()=>({
   grant:async(key,method,scope)=>{
    if(mode==='controller_export_short_grant'&&workerCompleted&&scope==='export'&&method==='GET'&&key.endsWith('/realm.dump.age')){
@@ -205,8 +206,8 @@ const mocks={
  'node:fs/promises':['readFile','writeFile','mkdir','mkdtemp','cp','rm'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n'),
  './store.mjs':'export const recoveryStore=()=>globalThis.releaseFixture.store();',
  './candidate.mjs':'export const candidateDigest=(...args)=>globalThis.releaseFixture.candidateDigest(...args);',
- './proof.mjs':'export const signProof=(...args)=>globalThis.releaseFixture.signProof(...args);',
- './image.mjs':'export const authenticateImage=(...args)=>globalThis.releaseFixture.authenticateImage(...args);',
+ './proof.mjs':'export const signProof=(...args)=>globalThis.releaseFixture.signProof(...args);export const readSignedProof=()=>globalThis.releaseFixture.applicationOnlyOperation();',
+ './image.mjs':'export const authenticateImage=(...args)=>globalThis.releaseFixture.authenticateImage(...args);export const command=()=>globalThis.releaseFixture.applicationOnlyOperation();export const registryClient=()=>globalThis.releaseFixture.applicationOnlyOperation();',
  './image-deploy.mjs':'export const deployImage=(...args)=>globalThis.releaseFixture.deployImage(...args);export const verifyImageDeployment=(...args)=>globalThis.releaseFixture.verifyImageDeployment(...args);export const preflightImageTarget=(...args)=>globalThis.releaseFixture.preflightImageTarget(...args);',
  './transfer.mjs':['getFile','getReport','fileDigest'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n')
 };

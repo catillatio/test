@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check one exact protected rehearsal on Linux. Only the receipt goes to stdout."""
+"""Authenticate a protected recovery archive. Only the result goes to stdout."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -26,24 +26,17 @@ RECIPIENT = re.compile(r"age1[a-z0-9]{58}")
 IDENTITY = re.compile(r"AGE-SECRET-KEY-1[A-Z0-9]{58}")
 NATIVE_ENV = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"}
 
-# Use the release's existing signature, worker report and freshness checks.
-CHECK_RECEIPT = """
+# Both modes validate the original worker report. Only promotion-compatible
+# verification evaluates the separate signed eligibility receipt and deadline.
+CHECK_MANIFEST = """
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const [root,keyFile]=process.argv.slice(1);
-const {archiveVerificationDeadline}=await import(pathToFileURL(join(root,'deployment/release/rehearsal.mjs')));
 const {checkJobReport}=await import(pathToFileURL(join(root,'deployment/release/protocol.mjs')));
-const {encoded,manifest,manifestDigest,artifact,run,source,recipient}=JSON.parse(readFileSync(0,'utf8'));
-const {signed,cutoff}=archiveVerificationDeadline(encoded,readFileSync(keyFile,'utf8'),{
- input:{runId:String(run.id),attempt:String(run.run_attempt)},
- recovery:{id:String(artifact.id),digest:artifact.digest,bytes:artifact.size_in_bytes}
-},source);
+const {recoveryOnly,encoded,manifest,manifestDigest,artifact,run,source,recipient}=JSON.parse(readFileSync(0,'utf8'));
 const {request,report,backupKey}=manifest;
-assert.equal(signed.manifestDigest,manifestDigest);
-assert.equal(signed.createdAt,request.createdAt);
-assert.equal(signed.jobId,request.jobId);
 assert.equal(request.mode,'prepare');
 assert.equal(request.reusable,true);
 assert.equal(request.sha,source);
@@ -52,7 +45,17 @@ assert.ok(request.jobId.startsWith('gh_'+run.id+'_'+run.run_attempt+'_'));
 assert.equal(backupKey,'kingdom-releases/'+source+'/'+request.jobId+'/realm.dump.age');
 assert.equal(Object.hasOwn(request,'urls'),false);
 checkJobReport(report,request);
-process.stdout.write(String(cutoff));
+if(!recoveryOnly){
+ const {archiveVerificationDeadline}=await import(pathToFileURL(join(root,'deployment/release/rehearsal.mjs')));
+ const {signed,cutoff}=archiveVerificationDeadline(encoded,readFileSync(keyFile,'utf8'),{
+  input:{runId:String(run.id),attempt:String(run.run_attempt)},
+  recovery:{id:String(artifact.id),digest:artifact.digest,bytes:artifact.size_in_bytes}
+ },source);
+ assert.equal(signed.manifestDigest,manifestDigest);
+ assert.equal(signed.createdAt,request.createdAt);
+ assert.equal(signed.jobId,request.jobId);
+ process.stdout.write(String(cutoff));
+}
 """
 
 
@@ -68,13 +71,14 @@ def read_small(path, limit=100_000):
     return data
 
 
-def github_bindings(artifact, run, source):
+def github_bindings(artifact, run, source, recovery_only):
     require(re.fullmatch(r"[0-9a-f]{40}", source) is not None)
     require(type(artifact["id"]) is int and artifact["id"] > 0)
     require(type(run["id"]) is int and run["id"] > 0)
     require(type(run["run_attempt"]) is int and run["run_attempt"] > 0)
     require(run["path"] == ".github/workflows/production-release.yml")
-    require(run["status"] == "completed" and run["conclusion"] == "success")
+    conclusions = ("success", "failure") if recovery_only else ("success",)
+    require(run["status"] == "completed" and run["conclusion"] in conclusions)
     require(run["event"] == "workflow_dispatch" and run["head_branch"] == BRANCH)
     require(run["head_sha"] == source)
     for repository in (run["repository"], run["head_repository"]):
@@ -119,14 +123,18 @@ def release_inputs(archive, artifact, run, args):
     require(0 < backup["bytes"] < backup["encryptedBytes"] <= MAX_ARCHIVE)
     require(archive.getinfo(dump_name).file_size == backup["encryptedBytes"])
     require(RECIPIENT.fullmatch(args.recipient) is not None)
-    payload = dict(encoded=read_small(args.signed_receipt, 24_001).decode().strip(),
+    payload = dict(recoveryOnly=args.recovery_only,
+                   encoded=None if args.recovery_only else read_small(args.signed_receipt, 24_001).decode().strip(),
                    manifest=manifest, manifestDigest=hashlib.sha256(raw).hexdigest(),
                    run=run, artifact=artifact, source=args.source_sha, recipient=args.recipient)
     response = subprocess.run(
-        [args.node, "--input-type=module", "-e", CHECK_RECEIPT, "--", args.release_root, args.verify_key],
+        [args.node, "--input-type=module", "-e", CHECK_MANIFEST, "--", args.release_root, args.verify_key or ""],
         input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env=NATIVE_ENV, timeout=15, check=True,
     ).stdout
+    if args.recovery_only:
+        require(response == b"")
+        return dump_name, manifest, None
     require(re.fullmatch(rb"[0-9]{13}", response) is not None)
     return dump_name, manifest, int(response) / 1000
 
@@ -320,9 +328,11 @@ def main():
     if sys.argv[1:2] == ["--recipient-only"]:
         return verify_recipient()
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("archive", "artifact-metadata", "run-metadata", "signed-receipt",
-                 "verify-key", "release-root", "source-sha", "recipient"):
+    for name in ("archive", "artifact-metadata", "run-metadata", "release-root", "source-sha", "recipient"):
         p.add_argument("--" + name, required=True)
+    p.add_argument("--recovery-only", action="store_true")
+    p.add_argument("--signed-receipt")
+    p.add_argument("--verify-key")
     for name in ("age", "age-keygen", "pg-restore", "node"):
         p.add_argument("--" + name, default=name)
     p.set_defaults(pg_restore="pg_restore")
@@ -330,9 +340,11 @@ def main():
     deadline = time.monotonic() + 15 * 60
     stage = "TRUSTED_ARTIFACT"
     try:
+        require((args.signed_receipt is None and args.verify_key is None) if args.recovery_only
+                else bool(args.signed_receipt and args.verify_key))
         artifact = json.loads(read_small(args.artifact_metadata))
         run = json.loads(read_small(args.run_metadata))
-        github_bindings(artifact, run, args.source_sha)
+        github_bindings(artifact, run, args.source_sha, args.recovery_only)
         with Path(args.archive).open("rb") as source:
             file = os.fstat(source.fileno())
             require(stat.S_ISREG(file.st_mode) and file.st_size == artifact["size_in_bytes"])
@@ -341,7 +353,8 @@ def main():
             source.seek(0)
             with zipfile.ZipFile(source) as archive:
                 dump, manifest, cutoff = release_inputs(archive, artifact, run, args)
-                deadline = min(deadline, time.monotonic() + cutoff - time.time())
+                if cutoff is not None:
+                    deadline = min(deadline, time.monotonic() + cutoff - time.time())
                 require(deadline > time.monotonic())
                 stage = "POSTGRESQL_18"
                 version = pg_version(args.pg_restore)
@@ -354,13 +367,24 @@ def main():
                 finally:
                     os.close(fd)
         request = manifest["request"]
-        print(json.dumps(dict(
+        result = dict(
             artifactZipSha256=zip_hash, zipBytes=artifact["size_in_bytes"],
             sourceSha=request["sha"], jobId=request["jobId"],
             ciphertextSha256=backup["encryptedSha256"], ciphertextBytes=backup["encryptedBytes"],
             plaintextSha256=plain_hash, plaintextBytes=backup["bytes"],
             recipient=request["backupRecipient"], pgRestore=version,
-        ), separators=(",", ":")))
+        )
+        if args.recovery_only:
+            recovery = {key: request[key] for key in ("createdAt", "projectId", "environmentId",
+                        "gameServiceId", "sourceHost", "sourceDatabase")}
+            report = manifest["report"]
+            recovery.update(sourceClusterDigest=report["sourceClusterDigest"],
+                            sourceState=report["rehearsal"]["sourceState"],
+                            preservationSha256=report["restoredCopy"]["sha256"])
+            result = dict(protocol="kingdom-recovery-archive-authentication-v1",
+                          runId=str(run["id"]), attempt=str(run["run_attempt"]),
+                          artifactId=str(artifact["id"]), authentication=result, recovery=recovery)
+        print(json.dumps(result, separators=(",", ":")))
         return 0
     except IdentityVerificationError as failure:
         print("VERIFICATION_FAILED " + failure.label, file=sys.stderr)
