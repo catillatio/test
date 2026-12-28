@@ -23,6 +23,7 @@ MAX_ARCHIVE = 40 * 1024**3
 CHUNK = 1024**2
 HEX = re.compile(r"[0-9a-f]{64}")
 RECIPIENT = re.compile(r"age1[a-z0-9]{58}")
+IDENTITY = re.compile(r"AGE-SECRET-KEY-1[A-Z0-9]{58}")
 NATIVE_ENV = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"}
 
 # Use the release's existing signature, worker report and freshness checks.
@@ -138,26 +139,60 @@ def pg_version(program):
     return matched[1].decode()
 
 
-def open_identity(args):
-    secret = os.environ.pop(KEY_ENV, None)
-    require(secret is not None and len(secret) <= 4096)
+class IdentityVerificationError(Exception):
+    def __init__(self, label):
+        self.label = label
+
+
+def identity_line(secret):
+    if not secret or not secret.strip():
+        raise IdentityVerificationError("IDENTITY_NOT_BOUND")
+    if len(secret) > 4096:
+        raise IdentityVerificationError("IDENTITY_FORMAT_INVALID")
+    secret = secret.removeprefix("\ufeff")
     lines = [line.strip() for line in secret.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    require(len(lines) == 1 and re.fullmatch(r"AGE-SECRET-KEY-1[A-Z0-9]{20,120}", lines[0]) is not None)
-    fd = os.memfd_create("age-verification-identity", os.MFD_CLOEXEC)
+    if len(lines) == 1 and RECIPIENT.fullmatch(lines[0]):
+        raise IdentityVerificationError("IDENTITY_IS_PUBLIC_RECIPIENT")
+    if any(r"\n" in line or r"\r" in line for line in lines):
+        raise IdentityVerificationError("IDENTITY_LITERAL_NEWLINE")
+    if len(lines) != 1 or not IDENTITY.fullmatch(lines[0]):
+        raise IdentityVerificationError("IDENTITY_FORMAT_INVALID")
+    return (lines[0] + "\n").encode("ascii")
+
+
+def open_identity(args):
+    key = identity_line(os.environ.pop(KEY_ENV, None))
     try:
-        key = (lines[0] + "\n").encode("ascii")
-        require(os.write(fd, key) == len(key))
+        fd = os.memfd_create("age-verification-identity", os.MFD_CLOEXEC)
+    except OSError:
+        raise IdentityVerificationError("IDENTITY_DESCRIPTOR_ERROR") from None
+    try:
+        if os.write(fd, key) != len(key):
+            raise IdentityVerificationError("IDENTITY_DESCRIPTOR_ERROR")
         os.lseek(fd, 0, os.SEEK_SET)
         path = f"/proc/self/fd/{fd}"
-        actual = subprocess.run(
-            [args.age_keygen, "-y", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=NATIVE_ENV, pass_fds=(fd,), check=True, timeout=5,
-        ).stdout.decode().strip()
-        require(actual == args.recipient)
+        try:
+            native = subprocess.run(
+                [args.age_keygen, "-y", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=NATIVE_ENV, pass_fds=(fd,), check=False, timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            raise IdentityVerificationError("NATIVE_AGE_TIMEOUT") from None
+        except OSError:
+            raise IdentityVerificationError("NATIVE_AGE_UNAVAILABLE") from None
+        if native.returncode != 0:
+            raise IdentityVerificationError("NATIVE_AGE_REJECTED")
+        actual = native.stdout.decode("ascii", errors="replace").strip()
+        if not RECIPIENT.fullmatch(actual):
+            raise IdentityVerificationError("NATIVE_AGE_OUTPUT_INVALID")
+        if actual != args.recipient:
+            raise IdentityVerificationError("RECIPIENT_MISMATCH")
         os.lseek(fd, 0, os.SEEK_SET)
         return fd, path
-    except BaseException:
+    except BaseException as error:
         os.close(fd)
+        if isinstance(error, OSError):
+            raise IdentityVerificationError("IDENTITY_DESCRIPTOR_ERROR") from None
         raise
 
 
@@ -266,13 +301,17 @@ def verify_recipient():
     parser.add_argument("--age-keygen", default="age-keygen")
     args = parser.parse_args()
     try:
-        require(RECIPIENT.fullmatch(args.recipient) is not None)
+        if not RECIPIENT.fullmatch(args.recipient):
+            raise IdentityVerificationError("RECIPIENT_FORMAT_INVALID")
         fd, _ = open_identity(args)
         os.close(fd)
         print(args.recipient)
         return 0
+    except IdentityVerificationError as failure:
+        print("VERIFICATION_FAILED " + failure.label, file=sys.stderr)
+        return 1
     except (Exception, KeyboardInterrupt):
-        print("VERIFICATION_FAILED KEY_BINDING_OR_RECIPIENT", file=sys.stderr)
+        print("VERIFICATION_FAILED IDENTITY_CHECK", file=sys.stderr)
         return 1
 
 
@@ -306,7 +345,7 @@ def main():
                 require(deadline > time.monotonic())
                 stage = "POSTGRESQL_18"
                 version = pg_version(args.pg_restore)
-                stage = "KEY_BINDING_OR_RECIPIENT"
+                stage = "IDENTITY_CHECK"
                 fd, identity = open_identity(args)
                 try:
                     stage = "AUTHENTICATED_ARCHIVE_AND_NATIVE_TOC"
@@ -323,6 +362,9 @@ def main():
             recipient=request["backupRecipient"], pgRestore=version,
         ), separators=(",", ":")))
         return 0
+    except IdentityVerificationError as failure:
+        print("VERIFICATION_FAILED " + failure.label, file=sys.stderr)
+        return 1
     except (Exception, KeyboardInterrupt):
         print("VERIFICATION_FAILED " + stage, file=sys.stderr)
         return 1
