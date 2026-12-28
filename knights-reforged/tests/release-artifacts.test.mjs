@@ -16,7 +16,7 @@ const preload=fileURLToPath(new URL('./fixtures/release-artifacts.mjs',import.me
 const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
 const workflow=readFileSync(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
 const uploads=workflow.split(/(?=^      - )/m).filter(block=>/uses: actions\/upload-artifact@/.test(block));
-const recovery=uploads.find(block=>block.includes('name: kingdom-recovery-')),verification=uploads.find(block=>block.includes('name: kingdom-release-verification-'));
+const recovery=uploads.find(block=>block.includes('name: kingdom-recovery-${{')),verification=uploads.find(block=>block.includes('name: kingdom-release-verification-'));
 const recoveryPaths=['.release-artifacts/realm.dump.age','.release-artifacts/backup-manifest.json'];
 function paths(block){
  const match=/^          path: \|\n((?:^            .*(?:\n|$))+)/m.exec(block);assert.ok(match,'Artifact selection must use an explicit file allowlist.');
@@ -55,14 +55,18 @@ function check(retention,sha='a'.repeat(40)){
 }
 
 test('recovery, image and rehearsal uploads retain their exact file allowlists and policy',()=>{
- assert.equal(uploads.length,4);
+ assert.equal(uploads.length,5);
  const image=uploads.find(block=>block.includes('name: kingdom-image-'));
  const rehearsal=uploads.find(block=>block.includes('name: kingdom-rehearsal-'));
+ const authentication=uploads.find(block=>block.includes('name: kingdom-recovery-authentication-'));
  assert.deepEqual(paths(image),['.image-candidate/candidate.json','.image-candidate/manifest.json']);
  assert.match(image,/^          include-hidden-files: true$/m);assert.match(image,/^          if-no-files-found: error$/m);
  assert.match(rehearsal,/^        if: inputs\.record_rehearsal && !inputs\.promote && inputs\.rehearsal == ''$/m);
  assert.deepEqual(rehearsal.match(/^          path: .+$/gm),['          path: ${{ runner.temp }}/receipt.txt']);
  assert.match(rehearsal,/^          if-no-files-found: error$/m);
+ assert.match(authentication,/^        if: inputs\.operation == 'archive-authenticate'$/m);
+ assert.deepEqual(authentication.match(/^          path: .+$/gm),['          path: ${{ runner.temp }}/native-rehearsal/recovery-authentication.json']);
+ assert.match(authentication,/^          if-no-files-found: error$/m);
  for(const block of uploads){
   assert.match(block,/uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);assert.match(block,/^          retention-days: 90$/m);
   const hidden=/^          include-hidden-files: (.+)$/m.exec(block);if(hidden)assert.equal(hidden[1],block===image?'true':'false');
