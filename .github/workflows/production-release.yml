@@ -459,6 +459,7 @@ jobs:
         timeout-minutes: 2
         run: node knights-reforged/deployment/release/rehearsal.mjs seal
         env:
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
           GH_TOKEN: ${{ github.token }}
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
           KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}

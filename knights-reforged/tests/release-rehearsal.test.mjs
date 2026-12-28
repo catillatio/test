@@ -228,7 +228,11 @@ test('only an explicit protected non-promoting image rehearsal seals independent
  const f=fixture(),root=await mkdtemp(join(tmpdir(),'rehearsal-seal-'));
  t.after(()=>rm(root,{recursive:true,force:true}));
  const folder=join(root,'verified-backup');await mkdir(folder);
+ const workflow=await readFile(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
+ const seal=workflow.split('      - name: Seal successful image rehearsal eligibility\n')[1].split('\n      - name:')[0];
+ const imageFlagBound=/^          KINGDOM_GAME_IMAGE_ENABLED: \$\{\{ vars\.KINGDOM_GAME_IMAGE_ENABLED \}\}$/m.test(seal);
  const env={...f.env,RUNNER_TEMP:root,GITHUB_RUN_ID:'123',KINGDOM_IMAGE_PROMOTE:'false',KINGDOM_REHEARSAL:'',KINGDOM_RECORD_REHEARSAL:'true',
+  KINGDOM_GAME_IMAGE_ENABLED:imageFlagBound?f.env.KINGDOM_GAME_IMAGE_ENABLED:undefined,
   KINGDOM_RELEASE_ENABLED:'true',KINGDOM_RAILWAY_AUTODEPLOY_DISABLED:'true',KINGDOM_RELEASE_TRANSPORT:'private-job-v2',
   KINGDOM_PRODUCTION_ORIGIN:f.settings.origin,KINGDOM_DATABASE_HOST:f.settings.sourceHost,KINGDOM_DATABASE_NAME:f.settings.sourceDatabase,
   KINGDOM_RESTORE_DATABASE_HOST:f.settings.restoreHost,KINGDOM_RECOVERY_ARTIFACT_ID:f.input.artifactId,KINGDOM_RECOVERY_ARTIFACT_DIGEST:f.receipt.archive.digest,
@@ -249,6 +253,7 @@ test('only an explicit protected non-promoting image rehearsal seals independent
  const receipt=await makeReceipt(env,{fetcher,now:()=>now});
  assert.deepEqual(receipt.archive,f.receipt.archive);
  assert.equal(receipt.manifestDigest,hash(JSON.stringify(f.archive.saved)));
+ await assert.rejects(makeReceipt({...env,KINGDOM_GAME_IMAGE_ENABLED:'false'},{fetcher,now:()=>now}),{code:'ERR_ASSERTION',actual:'false',expected:'true'});
  await assert.rejects(makeReceipt(env,{fetcher,now:()=>rehearsalDeadline(receipt.createdAt)-readinessWindowMs}));
 });
 
