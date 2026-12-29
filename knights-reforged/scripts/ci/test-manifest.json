@@ -286,6 +286,11 @@
       "weight": 1
     },
     {
+      "file": "tests/land-idle-settlement.test.ts",
+      "lane": "database",
+      "weight": 1
+    },
+    {
       "file": "tests/land-rules.test.ts",
       "lane": "unit",
       "weight": 1
