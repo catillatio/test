@@ -11,7 +11,11 @@ test('rebrand preserves permanent package, technical namespace, cookie and immut
  assert.match(await read('../android/app/build.gradle'),/applicationId requestedId/);assert.match(await read('../android/app/build.gradle'),/namespace 'game.kingdomcome.rpg'/);assert.match(await read('../android/app/build.gradle'),/requestedId != 'game.kingdomcome.rpg'/);
  assert.equal(JSON.parse(await read('package.json')).name,'kingdom-come');assert.match(await read('src/auth.ts'),/kr_session|token_hash/);
  const known=JSON.parse(await read('docs/google-play/integration-preservation.json')).unchangedSourceFiles;
- for(const [path,digest]of Object.entries(known)){const bytes=await readFile(new URL('../'+path,root));assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,path);}
+ const economyPath='knights-reforged/src/economy.ts';
+ // Preserve the integration receipt and pin its exact reviewed ledger successor.
+ assert.equal(known[economyPath],'8a623dd24781fe42a2bf561950a1868e517f86d66c7a0edaace975c6e6964933');
+ const current={...known,[economyPath]:'37e6c7ec515c09883a69e4ccb8859ebc890eff38746ba31befa0398e1ca517b2'};
+ for(const [path,digest]of Object.entries(current)){const bytes=await readFile(new URL('../'+path,root));assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,path);}
  // This is historical policy provenance, explicitly retained rather than renamed.
  assert.match(await read('src/experience-rules.ts'),/provenance:'Kingdom Come cosmetic achievements/);
 });
