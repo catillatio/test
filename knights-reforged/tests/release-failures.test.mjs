@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {inspectApplicationChange} from '../deployment/release/application-change.mjs';
-import {compatibleApplicationProfile} from '../deployment/release/application-policy.mjs';
+import {compatibleApplicationProfile,riskBasedApplicationProfile} from '../deployment/release/application-policy.mjs';
 import {imageRepository} from '../deployment/release/image-policy.mjs';
 
 const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
@@ -155,6 +155,26 @@ test('routine controller cannot launch or start recovery work if evidence change
   assert.ok(result.trace.includes('proof')&&result.trace.includes('scheduled_snapshot'));
   assert.ok(!result.trace.some(event=>['image_launched','game_login','stage','bundle','download','store_close'].includes(event)));
  }
+});
+
+
+test('v2 promotion reuses a detached logical point without backup I/O and fails closed on epoch mismatch',()=>{
+ const inputs=routineEnvironment();
+ const selection=JSON.parse(inputs.KINGDOM_APPLICATION_ONLY);
+ delete selection.snapshotId;delete selection.volumeId;delete selection.volumeInstanceId;
+ selection.profile=riskBasedApplicationProfile;
+ selection.point={runId:'309',receiptArtifactId:'311',receiptArtifactDigest:'sha256:'+'7'.repeat(64)};
+ const values={...inputs,KINGDOM_APPLICATION_ONLY:JSON.stringify(selection),KINGDOM_BACKUP_KEY_VERIFIED:'true',
+  KINGDOM_RELEASE_BOOTSTRAP_SHA:'a'.repeat(40)};
+ const accepted=run('image_routine_logical_success','application',values);
+ assert.equal(accepted.status,0,accepted.stderr);
+ assert.ok(accepted.trace.includes('image_launched'));
+ assert.equal(accepted.trace.filter(event=>event==='logical_point').length,3);
+ assert.ok(!accepted.trace.some(event=>['scheduled_snapshot','worker_completion','stage','bundle','upload','download','store_close'].includes(event)));
+ const rejected=run('image_routine_logical_drift','application',values);
+ assert.equal(rejected.status,1,rejected.stderr);
+ assert.ok(rejected.trace.includes('logical_point'));
+ assert.ok(!rejected.trace.some(event=>['proof','image_deploy','image_staged','worker_completion','upload'].includes(event)));
 });
 
 

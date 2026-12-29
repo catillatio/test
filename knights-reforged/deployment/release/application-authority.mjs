@@ -3,18 +3,26 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {digest,sha,uuid} from './protocol.mjs';
+import {digest,logicalCiphertextLimitBytes,sha,uuid} from './protocol.mjs';
 import {imageDigest,imageRepository} from './image-policy.mjs';
 import {boundedBody,command} from './image.mjs';
 import {archiveDownloadURL,selectRecoveryArchive} from './rehearsal.mjs';
 import {railwayClient} from './registrar-config.mjs';
-import {applicationAdmissionMs,compatibleApplicationProfile,gabeRecoveryProfile,recoveryAgeFor,snapshotAgeFor,snapshotMinRemainingMs} from './application-policy.mjs';
+import {applicationAdmissionMs,applicationBootstrapProfile,bootstrapReverseReserveMs,compatibleApplicationProfile,gabeRecoveryProfile,isCompatibleApplication,recoveryAgeFor,recoveryPointProfile,snapshotAgeFor,snapshotMinRemainingMs} from './application-policy.mjs';
 
 const repository='catillatio/test',branch='release/production';
 const artifactLimit=65536,receiptEntry='recovery-authentication.json';
 const id=/^[1-9][0-9]{0,15}$/;
 const keys=(value,expected)=>assert.deepEqual(Object.keys(value??{}).sort(),expected.slice().sort());
 const matchesId=value=>typeof value==='string'&&id.test(value)&&Number.isSafeInteger(Number(value));
+
+export function checkRecoveryPointSelector(input,currentRun){
+ keys(input,['receiptArtifactDigest','receiptArtifactId','runId']);
+ assert.ok(matchesId(input.runId)&&matchesId(input.receiptArtifactId));
+ assert.notEqual(input.runId,currentRun);
+ assert.match(input.receiptArtifactDigest??'',imageDigest);
+ return input;
+}
 
 function timestamp(value){
  assert.equal(typeof value,'string');
@@ -50,9 +58,15 @@ export function applicationInputs(env){
    assert.notEqual(input.logical.runId,env.GITHUB_RUN_ID);
    assert.match(input.logical.artifactDigest??'',imageDigest);
   }
- }else if(input.profile===compatibleApplicationProfile){
+ }else if(input.profile===recoveryPointProfile){
+  assert.ok(!promoting,'Recovery point capture cannot promote an image.');
+  keys(input,[...common,'profile','baselineDeploymentId']);
+  assert.match(input.baselineDeploymentId??'',uuid);
+ }else if(isCompatibleApplication(input.profile)){
   assert.ok(promoting,'Compatible application admission cannot create recovery points.');
-  keys(input,[...common,...snapshot,'profile','baselineDeploymentId','changeDigest','compatibilityDigest','reviewCommentId']);
+  const point=input.profile!==compatibleApplicationProfile&&Object.hasOwn(input,'point');
+  keys(input,[...common,...(point?['point']:snapshot),'profile','baselineDeploymentId','changeDigest','compatibilityDigest','reviewCommentId']);
+  if(point)checkRecoveryPointSelector(input.point,env.GITHUB_RUN_ID);
   assert.match(input.baselineDeploymentId??'',uuid);
   assert.ok(matchesId(input.reviewCommentId));
   for(const field of ['changeDigest','compatibilityDigest'])assert.match(input[field]??'',digest);
@@ -66,18 +80,19 @@ export function applicationInputs(env){
  assert.match(input.baselineImage.slice(prefix.length),imageDigest);
  assert.ok(matchesId(input.receiptRunId)&&matchesId(input.receiptArtifactId));
  assert.notEqual(input.receiptRunId,env.GITHUB_RUN_ID);
- if(input.profile!==gabeRecoveryProfile)for(const field of snapshot)assert.match(input[field],uuid);
+ if(![gabeRecoveryProfile,recoveryPointProfile].includes(input.profile)&&!input.point)for(const field of snapshot)assert.match(input[field]??'',uuid);
  return input;
 }
 
 export async function checkCompatibleChange(input,candidateSha,{runCommand=command}={}){
- assert.equal(input.profile,compatibleApplicationProfile);
- const {inspectApplicationChange}=await import('./application-change.mjs');
+ assert.ok(isCompatibleApplication(input.profile));
+ const {inspectApplicationChange,inspectBootstrapChange}=await import('./application-change.mjs');
  assert.match(candidateSha??'',sha);assert.match(input.baselineSha??'',sha);
  await runCommand('git',['merge-base','--is-ancestor',input.baselineSha,candidateSha]);
  const raw=await runCommand('git',['diff','--raw','-z','--no-abbrev','--no-renames','--no-ext-diff','--no-textconv','--no-relative','--ignore-submodules=none',input.baselineSha,candidateSha,'--'],
   {trim:false,encoding:'buffer',maxBuffer:1024*1024});
- const change=inspectApplicationChange(raw,input.baselineSha,candidateSha);
+ const inspect=input.profile===applicationBootstrapProfile?inspectBootstrapChange:inspectApplicationChange;
+ const change=inspect(raw,input.baselineSha,candidateSha);
  assert.equal(change.digest,input.changeDigest,'The owner-reviewed deployed-to-candidate diff changed.');
  return change;
 }
@@ -125,7 +140,7 @@ async function githubJson(env,path,fetcher){
 }
 
 export async function readCompatibleReview(input,change,env,{fetcher=globalThis.fetch}={}){
- assert.equal(input.profile,compatibleApplicationProfile);
+ assert.ok(isCompatibleApplication(input.profile));
  assert.ok(matchesId(input.reviewCommentId));
  const owner=env.KINGDOM_RELEASE_OWNER?.toLowerCase();assert.match(owner??'',/^[a-z0-9-]{1,39}$/);
  const comment=await githubJson(env,'/issues/comments/'+input.reviewCommentId,fetcher);
@@ -147,7 +162,8 @@ export async function readCompatibleReview(input,change,env,{fetcher=globalThis.
  assert.equal(report.schemaDigest,input.schemaDigest);assert.match(report.testReportSha256??'',digest);
  const runtimeResult=change.classification==='compatible'?'passed':'unchanged';
  assert.deepEqual(report.results,{databaseContract:'unchanged',requests:'passed',rollback:'passed',
-  bidirectionalPersistence:runtimeResult,overlap:runtimeResult});
+  bidirectionalPersistence:runtimeResult,overlap:runtimeResult,
+  ...(input.profile===applicationBootstrapProfile?{immutableGameRuntime:'identical',independentControllerReview:'passed'}:{})});
  return report;
 }
 
@@ -207,7 +223,26 @@ function checkRecoveryReceipt(receipt,settings,env,now,profile){
  for(const field of ['projectId','environmentId','gameServiceId','sourceHost','sourceDatabase'])assert.equal(recovery[field],settings[field]);
  for(const field of ['sourceClusterDigest','sourceState','preservationSha256'])assert.match(recovery[field],digest);
  const createdAt=timestamp(recovery.createdAt);
+ if(profile!==compatibleApplicationProfile&&env.KINGDOM_RECOVERY_NOT_BEFORE)
+  assert.ok(createdAt>=timestamp(env.KINGDOM_RECOVERY_NOT_BEFORE),'Independent recovery predates the material recovery boundary.');
  assert.ok(createdAt<=now&&now-createdAt<=recoveryAgeFor(profile),'Independent restore evidence is outside its original freshness window.');
+}
+
+async function readEvidenceZip(env,artifact,entry,{fetcher,runCommand}){
+ const url=await archiveDownloadURL(env,String(artifact.id),fetcher);
+ const download=await fetcher(url,{redirect:'error',signal:AbortSignal.timeout(15000)});
+ assert.equal(download.status,200);
+ const bytes=await boundedBody(download,artifactLimit);
+ assert.equal(bytes.length,artifact.size_in_bytes);
+ assert.equal('sha256:'+createHash('sha256').update(bytes).digest('hex'),artifact.digest);
+ const folder=await mkdtemp(join(tmpdir(),'kingdom-recovery-evidence-'));
+ try{
+  const path=join(folder,'receipt.zip');
+  await writeFile(path,bytes,{mode:0o600,flag:'wx'});
+  const options={maxBuffer:artifactLimit,timeout:10000};
+  assert.equal(await runCommand('unzip',['-Z1',path],options),entry);
+  return JSON.parse(await runCommand('unzip',['-p',path,entry],options));
+ }finally{await rm(folder,{recursive:true,force:true});}
 }
 
 export async function readApplicationRecovery(input,settings,env,{fetcher=globalThis.fetch,now=Date.now,runCommand=command}={}){
@@ -215,20 +250,7 @@ export async function readApplicationRecovery(input,settings,env,{fetcher=global
  const get=path=>githubJson(env,path,fetcher);
  const [run,attempt,artifact,jobs]=await Promise.all([get(path),get(attemptPath),get('/actions/artifacts/'+input.receiptArtifactId),get(attemptPath+'/jobs?per_page=100')]);
  checkReceiptProducer(input,run,attempt,artifact,jobs,now());
- const url=await archiveDownloadURL(env,input.receiptArtifactId,fetcher);
- const download=await fetcher(url,{redirect:'error',signal:AbortSignal.timeout(15000)});
- assert.equal(download.status,200);
- const bytes=await boundedBody(download,artifactLimit);
- assert.equal(bytes.length,artifact.size_in_bytes);
- assert.equal('sha256:'+createHash('sha256').update(bytes).digest('hex'),artifact.digest);
- const folder=await mkdtemp(join(tmpdir(),'kingdom-recovery-authentication-'));
- let receipt;
- try{
-  const path=join(folder,'receipt.zip');await writeFile(path,bytes,{mode:0o600,flag:'wx'});
-  const options={maxBuffer:artifactLimit,timeout:10000};
-  assert.equal(await runCommand('unzip',['-Z1',path],options),receiptEntry);
-  receipt=JSON.parse(await runCommand('unzip',['-p',path,receiptEntry],options));
- }finally{await rm(folder,{recursive:true,force:true});}
+ const receipt=await readEvidenceZip(env,artifact,receiptEntry,{fetcher,runCommand});
  checkRecoveryReceipt(receipt,settings,env,now(),input.profile);
  // Revalidate the exact original restore and immutable archive without fetching
  // the large ZIP again. Only the protected verifier vouches for its decryption.
@@ -239,17 +261,17 @@ export async function readApplicationRecovery(input,settings,env,{fetcher=global
  assert.equal(original.recovery.digest,'sha256:'+authentication.artifactZipSha256);
  assert.equal(original.recovery.bytes,authentication.zipBytes);
  assert.ok(timestamp(original.artifact.expires_at)>now());
- if(input.profile===compatibleApplicationProfile){
+ if(isCompatibleApplication(input.profile)||input.profile===recoveryPointProfile){
   // The receipt is small, but the original marked-success archive must still
   // survive the rollback window. A reissued verifier receipt cannot refresh it.
-  const keepUntil=now()+applicationAdmissionMs+snapshotMinRemainingMs;
+  const keepUntil=now()+(input.profile===applicationBootstrapProfile?bootstrapReverseReserveMs:applicationAdmissionMs)+snapshotMinRemainingMs;
   assert.ok(timestamp(original.artifact.expires_at)>=keepUntil&&timestamp(artifact.expires_at)>=keepUntil,
    'Independent recovery evidence does not cover the rollback retention window.');
  }
  return receipt;
 }
 
-export async function readProtectedLogical(input,env,{fetcher=globalThis.fetch,now=Date.now}={}){
+export async function readProtectedLogical(input,env,{fetcher=globalThis.fetch,now=Date.now,recoveryPoint=false}={}){
  const path='/actions/runs/'+input.runId;
  const get=path=>githubJson(env,path,fetcher);
  const [run,attempt,artifact,jobs]=await Promise.all([get(path),get(path+'/attempts/1'),
@@ -281,10 +303,16 @@ export async function readProtectedLogical(input,env,{fetcher=globalThis.fetch,n
  }
  step(job('safety'),'Verify protected branch, owner approval rule and successful exact-commit checks','success');
  const release=job('release');
- for(const name of ['Take and independently export the fresh Gabe logical backup','Retain encrypted recovery backup before any deployment',
+ for(const name of [recoveryPoint?'Capture a logical recovery point without deploying':'Take and independently export the fresh Gabe logical backup',
+  recoveryPoint?'Retain the bounded logical recovery point':'Retain encrypted recovery backup before any deployment',
   'Verify exact uploaded recovery receipt is visible through authenticated GitHub API','Verify the independently downloaded logical backup without deploying'])step(release,name,'success');
+ if(recoveryPoint){
+  step(release,'Retain authenticated logical recovery point receipt','success');
+  step(release,'Run private backup and isolated restored-copy job; independently export encrypted recovery','skipped');
+  step(release,'Take and independently export the fresh Gabe logical backup','skipped');
+ }
  step(release,'Promote a compatible application image after independent recovery and read-only checks','skipped');
- assert.equal(String(artifact.id),input.artifactId);assert.equal(artifact.name,'kingdom-recovery-'+input.runId+'-1');
+ assert.equal(String(artifact.id),input.artifactId);assert.equal(artifact.name,(recoveryPoint?'kingdom-logical-recovery-':'kingdom-recovery-')+input.runId+'-1');
  assert.equal(artifact.expired,false);assert.equal(artifact.digest,input.artifactDigest);
  assert.ok(Number.isSafeInteger(artifact.size_in_bytes)&&artifact.size_in_bytes>0&&artifact.size_in_bytes<=3_000_000_000);
  assert.equal(artifact.workflow_run?.id,run.id);assert.equal(artifact.workflow_run.head_sha,env.GITHUB_SHA);
@@ -292,4 +320,67 @@ export async function readProtectedLogical(input,env,{fetcher=globalThis.fetch,n
  assert.equal(artifact.workflow_run.head_repository_id,repositoryId);
  assert.ok(timestamp(artifact.expires_at)>=now()+snapshotMinRemainingMs);
  return artifact;
+}
+
+export const recoveryPointReceiptEntry='logical-recovery-point.json';
+
+export function recoveryPointReceipt(settings,runId,logical){
+ return {protocol:'kingdom-logical-recovery-point-v1',runId,sourceSha:settings.sha,
+  projectId:settings.projectId,environmentId:settings.environmentId,gameServiceId:settings.gameServiceId,
+  sourceHost:settings.sourceHost,sourceDatabase:settings.sourceDatabase,logical};
+}
+
+// Consume a small authenticated receipt from the protected backup-only
+// workflow and prove that the exact independently downloaded archive survives.
+// A routine deployment neither fetches the multi-GB ZIP nor starts a worker.
+export async function readProtectedRecoveryPoint(input,settings,env,profile,{fetcher=globalThis.fetch,now=Date.now,runCommand=command}={}){
+ checkRecoveryPointSelector(input,env.GITHUB_RUN_ID);
+ const [artifact,run]=await Promise.all([githubJson(env,'/actions/artifacts/'+input.receiptArtifactId,fetcher),
+  githubJson(env,'/actions/runs/'+input.runId,fetcher)]);
+ assert.match(run.head_sha??'',sha);
+ assert.equal(String(run.id),input.runId);assert.equal(run.head_branch,branch);
+ assert.equal(artifact.name,'kingdom-logical-point-verification-'+input.runId+'-1');
+ assert.equal(String(artifact.id),input.receiptArtifactId);assert.equal(artifact.expired,false);
+ assert.equal(artifact.digest,input.receiptArtifactDigest);
+ assert.ok(Number.isSafeInteger(artifact.size_in_bytes)&&artifact.size_in_bytes>0&&artifact.size_in_bytes<=artifactLimit);
+ assert.ok(timestamp(artifact.expires_at)>=now()+snapshotMinRemainingMs);
+ const binding=artifact.workflow_run;
+ assert.equal(binding?.id,run.id);assert.equal(binding.head_sha,run.head_sha);assert.equal(binding.head_branch,branch);
+ assert.ok(Number.isSafeInteger(run.repository?.id)&&run.repository.id>0);
+ assert.equal(binding.repository_id,run.repository.id);assert.equal(binding.head_repository_id,run.repository.id);
+ const point=await readEvidenceZip(env,artifact,recoveryPointReceiptEntry,{fetcher,runCommand});
+ keys(point,['protocol','runId','sourceSha','projectId','environmentId','gameServiceId','sourceHost','sourceDatabase','logical']);
+ assert.equal(point.protocol,'kingdom-logical-recovery-point-v1');
+ assert.equal(point.runId,input.runId);assert.equal(point.sourceSha,run.head_sha);
+ for(const key of ['projectId','environmentId','gameServiceId','sourceHost','sourceDatabase'])assert.equal(point[key],settings[key]);
+ const logical=point.logical;
+ assert.ok(matchesId(logical.backupArtifactId)&&logical.backupArtifactId!==input.receiptArtifactId);
+ assert.match(logical.backupArtifactDigest??'',imageDigest);
+ assert.ok(Number.isSafeInteger(logical.plaintextBytes)&&logical.plaintextBytes>100_000);
+ assert.ok(Number.isSafeInteger(logical.ciphertextBytes)&&logical.ciphertextBytes>logical.plaintextBytes&&logical.ciphertextBytes<=logicalCiphertextLimitBytes);
+ for(const field of ['plaintextSha256','ciphertextSha256','sourceClusterDigest','sourceState'])assert.match(logical[field]??'',digest);
+ assert.match(logical.jobId??'',new RegExp('^gh_'+input.runId+'_1_[a-f0-9]{32}$'));
+ assert.equal(logical.recipient,env.KINGDOM_BACKUP_RECIPIENT);
+ assert.equal(env.KINGDOM_BACKUP_KEY_VERIFIED,'true','Owner backup key verification is required.');
+ const capture=timestamp(logical.capturedAt),observed=now();
+ assert.ok(capture<=observed&&observed-capture<snapshotAgeFor(profile),'The logical recovery point is outside the release freshness window.');
+ const archive=await readProtectedLogical({runId:input.runId,artifactId:logical.backupArtifactId,artifactDigest:logical.backupArtifactDigest},
+  {...env,GITHUB_SHA:run.head_sha},{fetcher,now,recoveryPoint:true});
+ assert.equal(timestamp(archive.expires_at),timestamp(logical.expiresAt));
+ assert.ok(timestamp(artifact.expires_at)>=timestamp(archive.expires_at),'The receipt expires before its archive.');
+ return logical;
+}
+
+// Code-only promotions carry the prior verified restore forward. A material
+// full deployment cannot adopt older recovery coverage. The owner can record
+// a later boundary for a material infrastructure change outside Git.
+export function restoreEvidenceFloor(previous,env){
+ const date=previous.application?.recovery?.createdAt??previous.rehearsal?.createdAt??previous.issuedAt;
+ const floor=timestamp(date);
+ return new Date(Math.max(floor,env.KINGDOM_RECOVERY_NOT_BEFORE?timestamp(env.KINGDOM_RECOVERY_NOT_BEFORE):0)).toISOString();
+}
+
+export async function readApplicationPoint(input,settings,env,options={}){
+ return input.point?{logical:await readProtectedRecoveryPoint(input.point,settings,env,input.profile,options)}:
+  {snapshot:await readApplicationBackup(input,settings,env,options)};
 }

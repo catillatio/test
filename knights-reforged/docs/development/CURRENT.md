@@ -2,14 +2,14 @@
 
 ### Risk-based compatible application admission — 2026-12-29 UTC
 
-The optional `compatible-application-v1` policy binds the actual deployed and
-candidate commits, their reviewed Git delta, the owner's bidirectional behavior
-evidence, and the immutable rollback image. It uses existing daily source
-snapshots and independently verified weekly recovery evidence. The normal
-pre-deploy guard checks the live contract read-only. Routine promotion creates
-no recovery copy. The existing full and isolated Gabe routes retain their
-protection. Review the [operating and cost contract](../release-upload/COMPATIBLE_APPLICATION_RELEASES.md)
-before bootstrap or production activation.
+The local v2 policy separates protected routine code promotion, independent
+recovery maintenance and material changes. Compatible rollouts read retained
+native or authenticated logical points and never start recovery jobs. A source
+point's RPO is separate from monthly independent restore qualification. The
+old runtime is supported only by a separately reviewed, one-time bootstrap
+bridge with its original freshness and rollback safeguards. Production
+qualification and recovery cadence remain held. See the
+[release and recovery contract](../release-upload/COMPATIBLE_APPLICATION_RELEASES.md).
 
 ### Isolated password recovery and logical recovery point — 2026-12-28 UTC
 

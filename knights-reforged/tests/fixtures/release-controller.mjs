@@ -9,8 +9,8 @@ import {PassThrough} from 'node:stream';
 import {backupDumpWindowMs,checkGrantExpiry,copyName,grantLifetimeSeconds,protocol,releaseBudget,reportDeadline,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 import {getReport as readReport} from '../../deployment/release/transfer.mjs';
 import {readSignedProof,signProof as signReleaseProof,verifyProof} from '../../deployment/release/proof.mjs';
-import {applicationInputs,checkCompatibleChange,readApplicationBackup,readCompatibleReview} from '../../deployment/release/application-authority.mjs';
-import {applicationProofProtocol,compatibleApplicationProfile} from '../../deployment/release/application-policy.mjs';
+import {applicationInputs,checkCompatibleChange,readApplicationBackup,readCompatibleReview,recoveryPointReceipt,recoveryPointReceiptEntry,restoreEvidenceFloor} from '../../deployment/release/application-authority.mjs';
+import {applicationProofProtocol} from '../../deployment/release/application-policy.mjs';
 import {canonical,definitionDigest} from '../../deployment/release/image-policy.mjs';
 import {approval as imageApproval} from './release-image.mjs';
 import http from 'node:http';import https from 'node:https';
@@ -69,7 +69,15 @@ function previousImage(){
 let request,workerCompleted=false,completionReads=0;
 let reviewReads=0,recoveryReads=0,launched=false;
 const fixture={
- applicationInputs,readApplicationBackup,readCompatibleReview,
+ applicationInputs,readCompatibleReview,recoveryPointReceipt,restoreEvidenceFloor,
+ readApplicationPoint:async(...args)=>{
+  if(!args[0].point)return {snapshot:await readApplicationBackup(...args)};
+  record('logical_point');
+  return {logical:{backupArtifactId:'310',backupArtifactDigest:'sha256:'+'4'.repeat(64),capturedAt:at(now-hour),expiresAt:at(now+7*24*hour),
+   jobId:'gh_309_1_'+'d'.repeat(32),recipient:process.env.KINGDOM_BACKUP_RECIPIENT,sourceClusterDigest:'2'.repeat(64),
+   sourceState:(mode==='image_routine_logical_drift'?'9':'3').repeat(64),plaintextBytes:200000,ciphertextBytes:200500,
+   plaintextSha256:'4'.repeat(64),ciphertextSha256:'5'.repeat(64)}};
+ },
  checkCompatibleChange:(input,sha)=>checkCompatibleChange(input,sha,{runCommand:async(executable,[operation])=>{
   if(!routine||executable!=='git')return block();
   if(operation==='merge-base'){record('application_ancestry');return '';}
@@ -94,7 +102,10 @@ const fixture={
   close:()=>record('store_close')
  }),
  readSignedProof:(...args)=>routine?readSignedProof(...args):block(),
- imageCommand:block,
+ imageCommand:(executable,args)=>{
+  if(application?.point&&executable==='git'&&args[0]==='merge-base')return '';
+  return block();
+ },
  readImageArtifact:async(env,options)=>{
   if(!routine)return block();
   const previous=previousImage();
@@ -134,7 +145,8 @@ const fixture={
   record('read_retained');if(mode==='retained_missing')throw new Error(secret);return JSON.stringify(saved());
  },
  writeFile:async(path,text)=>{record('manifest');if(mode==='manifest_failure')throw new Error(secret);
-  const value=JSON.parse(text);if(mode.startsWith('image_')&&String(path).endsWith('/post-deploy.json')){if(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN&&text.includes(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN))return block();if(value.passed!==true||value.deploymentId!==gameDeploymentId)return block();if(routine){assert.equal(value.applicationProfile,compatibleApplicationProfile);assert.equal(value.snapshotId,application.snapshotId);}return;}
+  const value=JSON.parse(text);if(mode.startsWith('image_')&&String(path).endsWith('/post-deploy.json')){if(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN&&text.includes(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN))return block();if(value.passed!==true||value.deploymentId!==gameDeploymentId)return block();if(routine){assert.equal(value.applicationProfile,application.profile);assert.equal(value.snapshotId,application.snapshotId);
+    if(application.point)assert.equal(value.logicalRecoveryPointReceiptArtifactId,application.point.receiptArtifactId);}return;}
   if(value.request.urls||value.report.urls)return block();},
  mkdir:async()=>{},mkdtemp:async()=>{record('bundle');return '/fixture/worker-source';},
  cp:async()=>{
@@ -185,7 +197,7 @@ const fixture={
    return {baseline,source:previousSource,target:{projectId:ids[0],environmentId:ids[1],serviceId:ids[2]},releaseVariables:{
     KINGDOM_RELEASE_SHA:{value:previous.candidate.sha},KINGDOM_RELEASE_IMAGE_REFERENCE:{value:previous.candidate.reference},
     KINGDOM_RELEASE_BACKUP_PROOF:{value:signReleaseProof({protocol:'kingdom-release-proof-v3',image:previous,
-     sha:previous.candidate.sha,candidateDigest:previous.candidate.candidateDigest,
+     sha:previous.candidate.sha,candidateDigest:previous.candidate.candidateDigest,issuedAt:at(now-72*hour),
      ...Object.fromEntries(['projectId','environmentId','gameServiceId','sourceHost','sourceDatabase'].map(key=>[key,settings[key]]))},process.env.KINGDOM_RELEASE_SIGNING_KEY)},
    }};
   }
@@ -200,7 +212,7 @@ const fixture={
    {RAILWAY_PROJECT_ID:ids[0],RAILWAY_ENVIRONMENT_ID:ids[1],RAILWAY_SERVICE_ID:ids[2],RAILWAY_DEPLOYMENT_ID:gameDeploymentId,APP_ORIGIN:'https://realm.fixture.invalid',DATABASE_URL:'postgres://fixture:fixture@game-db.railway.internal/railway',KINGDOM_RESTORE_DATABASE_URL:'postgres://fixture:fixture@verify-db.railway.internal/railway',KINGDOM_RELEASE_SHA:values.KINGDOM_RELEASE_SHA,KINGDOM_RESTORE_TEST_DATABASE:values.KINGDOM_RESTORE_TEST_DATABASE,KINGDOM_RELEASE_ARTIFACT_KIND:'oci-image-v1',KINGDOM_RELEASE_IMAGE_REFERENCE:values.KINGDOM_RELEASE_IMAGE_REFERENCE,KINGDOM_RELEASE_IMAGE_DIGEST:values.KINGDOM_RELEASE_IMAGE_DIGEST,KINGDOM_BACKUP_RECIPIENT:process.env.KINGDOM_BACKUP_RECIPIENT},'d'.repeat(64),{imageIdentity:image.candidate.identity});
   if(p.protocol!==(routine?applicationProofProtocol:'kingdom-release-proof-v3')||p.image.definitionDigest!==imageApproval().definitionDigest||settings.imageTargetDigest!==baselineDigest)return block();
   if(routine){
-   assert.equal(values.KINGDOM_RESTORE_TEST_DATABASE,'');assert.equal(p.application.profile,compatibleApplicationProfile);
+   assert.equal(values.KINGDOM_RESTORE_TEST_DATABASE,'');assert.equal(p.application.profile,application.profile);
    assert.equal(p.application.compatibilityDigest,application.compatibilityDigest);assert.equal(p.application.rollback.artifactId,previousImage().artifactId);
    await options.verifyBeforeMutation();record('image_staged');
    await options.verifyProtectedHead();record('image_launched');launched=true;
@@ -303,8 +315,8 @@ const mocks={
  './store.mjs':'export const recoveryStore=()=>globalThis.releaseFixture.store();',
  './candidate.mjs':'export const candidateDigest=(...args)=>globalThis.releaseFixture.candidateDigest(...args);',
  './proof.mjs':['signProof','readSignedProof'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n'),
- './application-authority.mjs':['applicationInputs','checkCompatibleChange','readApplicationBackup','readApplicationRecovery','readCompatibleReview','readProtectedLogical'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n'),
- './image.mjs':['authenticateImage','registryClient','readImageArtifact'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n')+'\nexport const command=()=>globalThis.releaseFixture.imageCommand();',
+ './application-authority.mjs':['applicationInputs','checkCompatibleChange','readApplicationPoint','readApplicationRecovery','readCompatibleReview','readProtectedLogical','recoveryPointReceipt','restoreEvidenceFloor'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n')+'\nexport const recoveryPointReceiptEntry='+JSON.stringify(recoveryPointReceiptEntry)+';',
+ './image.mjs':['authenticateImage','registryClient','readImageArtifact','verifyBootstrapRuntime'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n')+'\nexport const command=(...args)=>globalThis.releaseFixture.imageCommand(...args);',
  './image-deploy.mjs':'export const deployImage=(...args)=>globalThis.releaseFixture.deployImage(...args);export const verifyImageDeployment=(...args)=>globalThis.releaseFixture.verifyImageDeployment(...args);export const preflightImageTarget=(...args)=>globalThis.releaseFixture.preflightImageTarget(...args);',
  './transfer.mjs':['getFile','getReport','fileDigest'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseFixture.'+name+'(...args);').join('\n')
 };

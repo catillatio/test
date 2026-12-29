@@ -64,3 +64,34 @@ export function inspectApplicationChange(raw,baselineSha,candidateSha){
  const digest=createHash('sha256').update(`kingdom-application-change-v1\0${baselineSha}\0${candidateSha}\0`).update(raw).digest('hex');
  return {digest,classification:tiers.has('compatible')?'compatible':'presentation',changedFiles:paths.size};
 }
+
+// A one-time controller upgrade must not also change the running product.
+// Keep this exact scope distinct from the ordinary compatible allowlist.
+const bootstrapPaths=new Set([
+ '.github/workflows/production-release.yml',
+ ...['migrate.mjs','release/application-authority.mjs','release/application-change.mjs','release/application-policy.mjs','release/application-state.mjs',
+  'release/code-rollback.mjs','release/image.mjs','release/run.mjs','release/rollback-proof.mjs','release/store.mjs',
+  'release/image-deploy.mjs','release/wait-recovery-artifact.mjs','release/logical-cost.mjs'].map(name=>'knights-reforged/deployment/'+name),
+ ...['docs/development/CURRENT.md','docs/release-upload/COMPATIBLE_APPLICATION_RELEASES.md',
+  'scripts/ci/test-manifest.json','tests/fixtures/release-controller.mjs','tests/release-application-authority.test.mjs',
+  'tests/release-application-change.test.mjs','tests/release-application-state.test.mjs','tests/release-failures.test.mjs','tests/release-image-artifacts.test.mjs',
+  'tests/release-rollback-guard.test.mjs','tests/release-recovery-policy.test.mjs'].map(name=>'knights-reforged/'+name),
+]);
+export function inspectBootstrapChange(raw,baselineSha,candidateSha){
+ assert.match(baselineSha,sha);assert.match(candidateSha,sha);assert.notEqual(baselineSha,candidateSha);
+ assert.ok(Buffer.isBuffer(raw)&&raw.length>0&&raw.length<=64*1024);
+ const fields=raw.toString('latin1').split('\0');
+ assert.equal(fields.pop(),'');assert.ok(fields.length>0&&fields.length%2===0&&fields.length<=2*bootstrapPaths.size);
+ const paths=new Set();
+ for(let i=0;i<fields.length;i+=2){
+  const [,oldMode,newMode,oldOid,newOid,kind]=/^:([0-9]{6}) ([0-9]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AM])$/.exec(fields[i])??[];
+  const path=fields[i+1];
+  assert.ok(bootstrapPaths.has(path)&&!paths.has(path),'The bootstrap may change only reviewed release machinery.');
+  assert.ok(newMode==='100644'&&newOid!==zeroOid&&oldOid!==newOid&&
+    (kind==='M'&&oldMode==='100644'&&oldOid!==zeroOid||kind==='A'&&oldMode==='000000'&&oldOid===zeroOid));
+  paths.add(path);
+ }
+ assert.ok(paths.has('.github/workflows/production-release.yml'),'The bootstrap requires the protected controller change.');
+ const digest=createHash('sha256').update(`kingdom-bootstrap-change-v1\0${baselineSha}\0${candidateSha}\0`).update(raw).digest('hex');
+ return {digest,classification:'bootstrap',changedFiles:paths.size};
+}

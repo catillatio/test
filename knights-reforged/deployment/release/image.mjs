@@ -96,6 +96,48 @@ export async function probeImage(reference,definition,{run=command,dockerConfig}
  assert.equal(value.uid,1000);assert.equal(value.arch,'x64');assert.equal(value.os,'linux');assert.equal(value.cwd,'/app');assert.equal(value.candidate,definition.candidateDigest);
  assert.deepEqual(checkImageIdentity(value.identity,definition.sha,definition.candidateDigest),definition.identity);return info;
 }
+// Run inside the already authenticated linux/amd64 image. Compare actual
+// runtime bytes and metadata, excluding only the one-time admission surface.
+async function gameRuntimeHash(fs,crypto){
+ const excluded=new Set(['deployment/image-identity.json','deployment/migrate.mjs','deployment/release/application-policy.mjs','deployment/release/application-state.mjs']);
+ const hash=crypto.createHash('sha256');
+ async function walk(path){
+  if(excluded.has(path))return;
+  const stat=await fs.lstat(path);
+  hash.update(JSON.stringify([path,stat.mode,stat.uid,stat.gid])+'\n');
+  if(stat.isDirectory()){
+   for(const name of (await fs.readdir(path)).sort())await walk(path==='.'?name:path+'/'+name);
+  }else if(stat.isSymbolicLink())hash.update(JSON.stringify(await fs.readlink(path))+'\n');
+  else{
+   if(!stat.isFile())throw new Error('Unexpected runtime file type.');
+   hash.update(String(stat.size)+'\n').update(await fs.readFile(path));
+  }
+ }
+ await walk('.');
+ return hash.digest('hex');
+}
+
+export async function verifyBootstrapRuntime(previous,candidate,{run=command}={}){
+ assert.notEqual(previous,candidate);
+ const inspect=async reference=>{
+  assert.ok(reference.startsWith(imageRepository+'@'));assert.match(reference.split('@')[1]??'',imageDigest);
+  const [info]=JSON.parse(await run('docker',['image','inspect',reference]));
+  assert.equal(info.Os,'linux');assert.equal(info.Architecture,'amd64');
+  const config=structuredClone(info.Config);
+  delete config.Labels?.['org.opencontainers.image.revision'];
+  const layers=info.RootFS?.Layers;
+  // The unchanged runtime Dockerfile adds ten COPY layers and one RUN layer.
+  const runtimeLayers=11;
+  assert.ok(Array.isArray(layers)&&layers.length>runtimeLayers&&layers.every(layer=>imageDigest.test(layer)));
+  const script='import * as fs from "node:fs/promises";import * as crypto from "node:crypto";console.log(await ('+gameRuntimeHash.toString()+')(fs,crypto));';
+  const hash=(await run('docker',['run','--pull=never','--rm','--network','none','--read-only','--cap-drop','ALL',
+   '--security-opt','no-new-privileges','--entrypoint','node',reference,'--input-type=module','-e',script],{timeout:60000})).trim();
+  assert.match(hash,/^[a-f0-9]{64}$/);
+  return {baseLayers:layers.slice(0,-runtimeLayers),config,hash};
+ };
+ assert.deepEqual(await inspect(previous),await inspect(candidate),'The one-time bootstrap changed the built game runtime.');
+}
+
 async function dockerAccess(token,operation,{run=command}={}){
  assert.ok(token&&!/[\r\n]/.test(token));const folder=await mkdtemp(join(process.env.RUNNER_TEMP,'image-registry-'));
  try{

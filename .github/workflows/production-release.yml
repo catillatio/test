@@ -59,11 +59,11 @@ on:
         type: boolean
         default: false
       application_only:
-        description: 'Application release JSON. Compatible profile binds reviewed delta, tests, and existing scheduled recovery. Gabe retains separate backup and promotion.'
+        description: 'Reviewed application admission, one-time compatibility bootstrap, or non-promoting logical recovery point. Routine deployments reuse retained evidence.'
         type: string
         default: ''
       rollback_from:
-        description: 'Code rollback only. Exact Gabe deployment ID, or compatible rollback JSON with live deployment and scheduled recovery IDs.'
+        description: 'Code rollback only. Exact Gabe deployment ID, or reviewed rollback JSON with the live deployment and retained recovery evidence.'
         type: string
         default: ''
 permissions:
@@ -171,10 +171,10 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import {applicationInputs,checkCompatibleChange,readCompatibleReview} from './knights-reforged/deployment/release/application-authority.mjs';
-          import {compatibleApplicationProfile} from './knights-reforged/deployment/release/application-policy.mjs';
+          import {isCompatibleApplication} from './knights-reforged/deployment/release/application-policy.mjs';
           try {
             const input=applicationInputs(process.env);
-            if(input.profile===compatibleApplicationProfile){
+            if(isCompatibleApplication(input.profile)){
               const change=await checkCompatibleChange(input,process.env.GITHUB_SHA);
               await readCompatibleReview(input,change,process.env);
               console.log('APPLICATION_RELEASE_REVIEW: '+JSON.stringify({...change,reviewCommentId:input.reviewCommentId,compatibilityDigest:input.compatibilityDigest}));
@@ -445,6 +445,10 @@ jobs:
       KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
       KINGDOM_GABE_ROLLBACK_DEPLOYMENT: ${{ vars.KINGDOM_GABE_ROLLBACK_DEPLOYMENT }}
       KINGDOM_COMPATIBLE_RELEASE_ENABLED: ${{ vars.KINGDOM_COMPATIBLE_RELEASE_ENABLED }}
+      KINGDOM_RELEASE_BOOTSTRAP_SHA: ${{ vars.KINGDOM_RELEASE_BOOTSTRAP_SHA }}
+      KINGDOM_RECOVERY_NOT_BEFORE: ${{ vars.KINGDOM_RECOVERY_NOT_BEFORE }}
+      KINGDOM_LOGICAL_RECOVERY_POINT_ENABLED: ${{ vars.KINGDOM_LOGICAL_RECOVERY_POINT_ENABLED }}
+      KINGDOM_LOGICAL_POINT_CAPTURE: ${{ !inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'logical-recovery-point-v1' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         timeout-minutes: 3
@@ -481,7 +485,7 @@ jobs:
         run: |
           npm ci --include=dev --no-audit --no-fund --prefix knights-reforged
           npm run build --prefix knights-reforged
-          if [ "$KR_APPLICATION_PROFILE" != compatible-application-v1 ]; then
+          if [ "$KR_APPLICATION_PROFILE" != compatible-application-v1 ] && [ "$KR_APPLICATION_PROFILE" != compatible-application-v2 ] && [ "$KR_APPLICATION_PROFILE" != compatible-bootstrap-v1 ]; then
             npm prune --omit=dev --no-audit --no-fund --prefix knights-reforged
           fi
           npm ci --ignore-scripts --no-audit --no-fund --prefix knights-reforged/deployment/release
@@ -528,6 +532,17 @@ jobs:
           KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
         run: node knights-reforged/deployment/release/run.mjs logical
+      - name: Capture a logical recovery point without deploying
+        if: "!inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'logical-recovery-point-v1'"
+        timeout-minutes: 40
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ secrets.KINGDOM_BACKUP_ACCESS_KEY_ID }}
+          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
+          KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
+        run: node knights-reforged/deployment/release/run.mjs logical
       - name: Retain encrypted recovery backup before any deployment
         id: backup
         if: inputs.rehearsal == '' && (inputs.application_only == '' || (!inputs.promote && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'))
@@ -542,20 +557,32 @@ jobs:
             .release-artifacts/backup-manifest.json
           retention-days: 90
           if-no-files-found: error
+      - name: Retain the bounded logical recovery point
+        id: logical_point_backup
+        if: "!inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'logical-recovery-point-v1'"
+        timeout-minutes: 6
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kingdom-logical-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .release-artifacts/realm.dump.age
+            .release-artifacts/backup-manifest.json
+          retention-days: 8
+          if-no-files-found: error
       - name: Verify exact uploaded recovery receipt is visible through authenticated GitHub API
-        if: steps.backup.outputs.artifact-id != ''
+        if: steps.backup.outputs.artifact-id != '' || steps.logical_point_backup.outputs.artifact-id != ''
         timeout-minutes: 2
         run: node knights-reforged/deployment/release/wait-recovery-artifact.mjs
         env:
           GH_TOKEN: ${{ github.token }}
-          KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
-          KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
+          KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id || steps.logical_point_backup.outputs.artifact-id }}
+          KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest || steps.logical_point_backup.outputs.artifact-digest }}
       - name: Independently download and verify retained recovery artifact
-        if: steps.backup.outputs.artifact-id != ''
+        if: steps.backup.outputs.artifact-id != '' || steps.logical_point_backup.outputs.artifact-id != ''
         timeout-minutes: 6
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          artifact-ids: ${{ steps.backup.outputs.artifact-id }}
+          artifact-ids: ${{ steps.backup.outputs.artifact-id || steps.logical_point_backup.outputs.artifact-id }}
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ github.run_id }}
@@ -568,9 +595,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-          KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
-          KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest }}
+          KINGDOM_RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id || steps.logical_point_backup.outputs.artifact-id }}
+          KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest || steps.logical_point_backup.outputs.artifact-digest }}
         run: node knights-reforged/deployment/release/run.mjs logical-check
+      - name: Retain authenticated logical recovery point receipt
+        if: steps.logical_point_backup.outputs.artifact-id != ''
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kingdom-logical-point-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .release-artifacts/logical-recovery-point.json
+          retention-days: 14
+          if-no-files-found: error
       - name: Verify retained ciphertext even for a backup-only rehearsal
         if: inputs.rehearsal == '' && !inputs.record_rehearsal && inputs.application_only == ''
         timeout-minutes: 3
@@ -684,6 +720,8 @@ jobs:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
+          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'compatible-bootstrap-v1' && secrets.KINGDOM_BACKUP_ACCESS_KEY_ID || '' }}
+          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'compatible-bootstrap-v1' && secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY || '' }}
         run: node knights-reforged/deployment/release/run.mjs application
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && inputs.application_only == ''
@@ -738,6 +776,9 @@ jobs:
           KINGDOM_IMAGE_EXCLUSIVE_WINDOW: ${{ inputs.image_exclusive_window }}
           KINGDOM_ROLLBACK_FROM: ${{ inputs.rollback_from }}
           KINGDOM_PRODUCTION_ORIGIN: ${{ vars.KINGDOM_PRODUCTION_ORIGIN }}
+          KINGDOM_BACKUP_KEY_VERIFIED: ${{ vars.KINGDOM_BACKUP_KEY_VERIFIED }}
+          KINGDOM_RELEASE_BOOTSTRAP_SHA: ${{ vars.KINGDOM_RELEASE_BOOTSTRAP_SHA }}
+          KINGDOM_RECOVERY_NOT_BEFORE: ${{ vars.KINGDOM_RECOVERY_NOT_BEFORE }}
           KINGDOM_BACKUP_RECIPIENT: ${{ vars.KINGDOM_BACKUP_RECIPIENT }}
           KINGDOM_DATABASE_HOST: ${{ vars.KINGDOM_DATABASE_HOST }}
           KINGDOM_DATABASE_NAME: ${{ vars.KINGDOM_DATABASE_NAME }}

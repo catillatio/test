@@ -950,6 +950,11 @@
       "weight": 1
     },
     {
+      "file": "tests/release-recovery-policy.test.mjs",
+      "lane": "unit",
+      "weight": 1
+    },
+    {
       "file": "tests/release-rollback-guard.test.mjs",
       "lane": "unit",
       "weight": 1

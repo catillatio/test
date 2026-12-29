@@ -8,12 +8,18 @@ export const snapshotMaxAgeMs=60*60_000;
 export const snapshotMinRemainingMs=72*60*60_000;
 export const recoveryMaxAgeMs=30*24*60*60_000;
 export const applicationAdmissionMs=10*60_000;
+export const bootstrapReverseReserveMs=30*60_000;
 export const gabeRecoveryProfile='gabe-recovery-v1';
 export const compatibleApplicationProfile='compatible-application-v1';
-const routineSnapshotAgeMs=30*60*60_000;
-const routineRecoveryAgeMs=8*24*60*60_000;
-export const snapshotAgeFor=profile=>profile===compatibleApplicationProfile?routineSnapshotAgeMs:snapshotMaxAgeMs;
-export const recoveryAgeFor=profile=>profile===compatibleApplicationProfile?routineRecoveryAgeMs:recoveryMaxAgeMs;
+export const riskBasedApplicationProfile='compatible-application-v2';
+export const recoveryPointProfile='logical-recovery-point-v1';
+export const applicationBootstrapProfile='compatible-bootstrap-v1';
+export const isCompatibleApplication=profile=>[compatibleApplicationProfile,riskBasedApplicationProfile,applicationBootstrapProfile].includes(profile);
+const routinePointAgeMs=30*60*60_000;
+const periodicRestoreAgeMs=35*24*60*60_000;
+export const snapshotAgeFor=profile=>profile===compatibleApplicationProfile||profile===riskBasedApplicationProfile?routinePointAgeMs:snapshotMaxAgeMs;
+export const recoveryAgeFor=profile=>profile===compatibleApplicationProfile?8*24*60*60_000:
+ [riskBasedApplicationProfile,recoveryPointProfile].includes(profile)?periodicRestoreAgeMs:recoveryMaxAgeMs;
 export const gabeProductPaths=Object.freeze(['knights-reforged/src','knights-reforged/views','knights-reforged/public',
  'knights-reforged/migrations','knights-reforged/rulesets','knights-reforged/package.json','knights-reforged/package-lock.json','knights-reforged/tsconfig.json']);
 // Each reviewed rollback source admits only its exact successor product tree.
@@ -50,7 +56,7 @@ export function checkGabeTree(baselineSha,treeListing){
  assert.equal(createHash('sha256').update(treeListing).digest('hex'),approvedTree,'The isolated password-recovery product changed.');
 }
 
-function checkLogicalBackup(logical,recovery,env,issued,expiry){
+function checkLogicalBackup(logical,recovery,env,issued,expiry,profile){
  assert.deepEqual(Object.keys(logical??{}).sort(),['backupArtifactDigest','backupArtifactId','capturedAt','ciphertextBytes','ciphertextSha256',
   'expiresAt','jobId','plaintextBytes','plaintextSha256','recipient','sourceClusterDigest','sourceState']);
  assert.deepEqual(Object.keys(recovery??{}).sort(),['archiveId','archiveZipSha256','authenticationArtifactId','createdAt','preservationSha256',
@@ -67,7 +73,7 @@ function checkLogicalBackup(logical,recovery,env,issued,expiry){
  for(const key of ['recipient','sourceClusterDigest','sourceState'])assert.equal(logical[key],recovery[key],'The backup and verified recovery evidence disagree.');
  if(env.KINGDOM_BACKUP_RECIPIENT!==undefined)assert.equal(logical.recipient,env.KINGDOM_BACKUP_RECIPIENT);
  const taken=timestamp(logical.capturedAt),retainedUntil=timestamp(logical.expiresAt);
- assert.ok(taken<=issued&&expiry<=taken+snapshotMaxAgeMs&&retainedUntil>=expiry+snapshotMinRemainingMs,'Logical backup is stale or lacks rollback retention.');
+ assert.ok(taken<=issued&&expiry<=taken+snapshotAgeFor(profile)&&retainedUntil>=expiry+snapshotMinRemainingMs,'Logical backup is stale or lacks rollback retention.');
  return taken;
 }
 
@@ -76,12 +82,27 @@ export function imageRollbackPin(approval){
   artifactDigest:approval.artifactDigest,candidateDigest:approval.candidate.candidateDigest};
 }
 
+// Separate the original evidence horizons from the short signature lifetime.
+export function applicationCoverageDeadline({profile,snapshot,logical,recovery}){
+ const point=logical??snapshot;
+ return Math.min(Date.parse(logical?.capturedAt??snapshot.createdAt)+snapshotAgeFor(profile),
+  Date.parse(recovery.createdAt)+recoveryAgeFor(profile),
+  isCompatibleApplication(profile)?Date.parse(point.expiresAt)-snapshotMinRemainingMs:Infinity);
+}
+
+export function applicationProofDeadline(issued,application){
+ return Math.min(issued+applicationAdmissionMs,applicationCoverageDeadline(application));
+}
+
 export function checkApplicationProof(proof,env,now){
  const data=proof.application;
  const gabe=data?.profile===gabeRecoveryProfile;
- const routine=data?.profile===compatibleApplicationProfile;
+ const routine=isCompatibleApplication(data?.profile);
+ const bootstrap=data?.profile===applicationBootstrapProfile;
+ const useLogical=gabe||routine&&data?.profile!==compatibleApplicationProfile&&Object.hasOwn(data,'logical');
  assert.deepEqual(Object.keys(data??{}).sort(),gabe?['baselineImage','baselineSha','logical','profile','recovery','schemaDigest']:
-  routine?['baselineDeploymentId','baselineImage','baselineSha','change','compatibilityDigest','direction','profile','recovery','rollback','schemaDigest','snapshot']:
+  routine?['baselineDeploymentId','baselineImage','baselineSha','change','compatibilityDigest','direction',useLogical?'logical':'snapshot','profile','recovery','rollback','schemaDigest',
+   ...(data.profile===compatibleApplicationProfile?[]:['restoreFloor'])].sort():
   ['baselineImage','baselineSha','recovery','schemaDigest','snapshot']);
  assert.match(data.baselineSha,sha);assert.notEqual(data.baselineSha,proof.sha);
  if(gabe)assert.ok(gabeProductByBaseline.has(data.baselineSha),'Unexpected password-recovery rollback source.');
@@ -94,16 +115,16 @@ export function checkApplicationProof(proof,env,now){
   assert.match(proof.runId??'',artifactId);
   assert.match(data.baselineDeploymentId??'',uuid);
   if(env.RAILWAY_DEPLOYMENT_ID!==undefined)assert.notEqual(data.baselineDeploymentId,env.RAILWAY_DEPLOYMENT_ID);
-  assert.ok(['forward','rollback'].includes(data.direction));
+  assert.ok((bootstrap?['forward']:['forward','rollback']).includes(data.direction));
   assert.deepEqual(Object.keys(data.change??{}).sort(),['changedFiles','classification','digest']);
   assert.match(data.change.digest??'',digest);
-  assert.ok(['presentation','compatible'].includes(data.change.classification));
+  assert.ok((bootstrap?['bootstrap']:['presentation','compatible']).includes(data.change.classification));
   assert.ok(Number.isSafeInteger(data.change.changedFiles)&&data.change.changedFiles>0);
   assert.match(data.compatibilityDigest??'',digest);
   assert.deepEqual(Object.keys(data.rollback??{}).sort(),['artifactDigest','artifactId','candidateDigest','prepareRunId']);
   for(const key of ['artifactId','prepareRunId'])assert.match(data.rollback[key]??'',artifactId);
   assert.match(data.rollback.artifactDigest??'',imageDigest);assert.match(data.rollback.candidateDigest??'',digest);
-  assert.deepEqual(Object.keys(snapshot??{}).sort(),['createdAt','expiresAt','id','serviceId','volumeId','volumeInstanceId']);
+  if(!useLogical)assert.deepEqual(Object.keys(snapshot??{}).sort(),['createdAt','expiresAt','id','serviceId','volumeId','volumeInstanceId']);
   assert.deepEqual(Object.keys(recovery??{}).sort(),['archiveId','archiveZipSha256','authenticationArtifactId','createdAt',
    'preservationSha256','recipient','sourceClusterDigest','sourceState']);
   assert.match(recovery.recipient??'',ageRecipient);
@@ -112,7 +133,7 @@ export function checkApplicationProof(proof,env,now){
  const issued=timestamp(proof.issuedAt),expiry=timestamp(proof.expiresAt);
  assert.ok(issued<=now&&expiry>now&&expiry<=issued+applicationAdmissionMs);
  let taken;
- if(gabe)taken=checkLogicalBackup(data.logical,recovery,env,issued,expiry);
+ if(useLogical)taken=checkLogicalBackup(data.logical,recovery,env,issued,expiry,data.profile);
  else{
   for(const name of ['id','volumeId','volumeInstanceId','serviceId'])assert.match(snapshot[name]??'',uuid);
   taken=timestamp(snapshot.createdAt);
@@ -120,6 +141,7 @@ export function checkApplicationProof(proof,env,now){
    timestamp(snapshot.expiresAt)>=(routine?expiry:now)+snapshotMinRemainingMs,'Native snapshot is stale or lacks rollback retention.');
  }
  const restored=timestamp(recovery.createdAt);
+ if(routine&&data.profile!==compatibleApplicationProfile)assert.ok(restored>=timestamp(data.restoreFloor),'Independent recovery predates the material recovery boundary.');
  assert.ok(restored<=taken&&expiry<=restored+recoveryAgeFor(data.profile),'Independent recovery evidence is stale.');
  for(const name of ['sourceState','sourceClusterDigest','preservationSha256','archiveZipSha256'])assert.match(recovery[name]??'',digest);
  assert.match(recovery.archiveId??'',artifactId);
