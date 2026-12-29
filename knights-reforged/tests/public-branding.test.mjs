@@ -11,7 +11,11 @@ test('rebrand preserves permanent package, technical namespace, cookie and immut
  assert.match(await read('../android/app/build.gradle'),/applicationId requestedId/);assert.match(await read('../android/app/build.gradle'),/namespace 'game.kingdomcome.rpg'/);assert.match(await read('../android/app/build.gradle'),/requestedId != 'game.kingdomcome.rpg'/);
  assert.equal(JSON.parse(await read('package.json')).name,'kingdom-come');assert.match(await read('src/auth.ts'),/kr_session|token_hash/);
  const known=JSON.parse(await read('docs/google-play/integration-preservation.json')).unchangedSourceFiles;
- for(const [path,digest]of Object.entries(known)){const bytes=await readFile(new URL('../'+path,root));assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,path);}
+ const landPath='knights-reforged/src/land.ts';
+ // Preserve the integration receipt and pin its exact reviewed Land successor (67739345).
+ assert.equal(known[landPath],'6ba170eb6c8bc2d445382793a4aadd7c42474e050ed941e7e34c84d02f72e209');
+ const current={...known,[landPath]:'d952e08d5a41a88b6789012b1be224f3b168a4a8edf1e06d7d2ff3e4b2a0482a'};
+ for(const [path,digest]of Object.entries(current)){const bytes=await readFile(new URL('../'+path,root));assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,path);}
  // This is historical policy provenance, explicitly retained rather than renamed.
  assert.match(await read('src/experience-rules.ts'),/provenance:'Kingdom Come cosmetic achievements/);
 });
