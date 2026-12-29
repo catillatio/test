@@ -114,6 +114,14 @@ test('logical grants cover only the fresh archive and its report without permitt
   await assert.rejects(store.grant(prefix+'prepare.json','PUT','logical'));
   await assert.rejects(store.grant(prefix+'logical.json','PUT','prepare'));
   await assert.rejects(store.grant(prefix+'logical.json','GET','export'));
+  const synthetic=await store.logicalProbeGrants(valid.GITHUB_SHA,valid.GITHUB_RUN_ID);
+  const put=new URL(synthetic.put),get=new URL(synthetic.get);
+  assert.match(put.pathname,new RegExp('^/kingdom-logical/conditional-probe/'+valid.GITHUB_SHA+'/'+valid.GITHUB_RUN_ID+'_[a-f0-9]{32}\\.bin$'));
+  assert.equal(get.pathname,put.pathname);
+  assert.equal(put.searchParams.get('X-Amz-SignedHeaders'),'host;if-none-match');
+  assert.equal(get.searchParams.get('X-Amz-SignedHeaders'),'host');
+  assert.equal(put.searchParams.get('X-Amz-Expires'),'90');
+  await assert.rejects(store.logicalProbeGrants(valid.GITHUB_SHA,'../other'));
  }finally{store.close();}
 });
 test('logical retention requires a read-only exact prefix rule of at most seven days',async()=>{
@@ -152,8 +160,9 @@ test('logical recovery sends one exact bounded PUT body',async t=>{
 });
 test('logical precondition needs final 412 on the exact key and never sends a body or retries',async()=>{
  const url='https://storage.example/kingdom-logical/exact/ciphertext';
- async function check(event,status){
-  let calls=0,closed=0;
+ async function check({interim,status,abort,outcome}){
+  let calls=0,closed=0,observed;
+  const controller=new AbortController();
   const request=(target,options,respond)=>{
    calls++;
    assert.equal(target,url);assert.equal(options.method,'PUT');assert.equal(options.agent,false);
@@ -162,23 +171,31 @@ test('logical precondition needs final 412 on the exact key and never sends a bo
    const task=new EventEmitter();
    task.write=task.end=()=>assert.fail('Conditional probe tried to transmit bytes.');
    task.destroy=()=>{closed++;};
+   options.signal.addEventListener('abort',()=>task.emit('error'),{once:true});
    task.flushHeaders=()=>queueMicrotask(()=>{
-    if(event)task.emit(event);
+    if(interim===100)task.emit('continue');
+    if(interim)task.emit('information',{statusCode:interim});
     if(status)respond({statusCode:status,destroy(){}});
+    if(abort)controller.abort();
+    if(!interim&&!status&&!abort)task.emit('error');
    });
    return task;
   };
-  const result=confirmLogicalPrecondition(url,200000,{request});
-  if(event||status!==412)await assert.rejects(result,/did not prove/);
-  else await result;
+  const result=confirmLogicalPrecondition(url,200000,{request,signal:controller.signal,onResult:value=>{observed=value;}});
+  if(outcome==='FINAL_412')await result;
+  else if(abort)await assert.rejects(result,{name:'AbortError'});
+  else await assert.rejects(result,/did not prove/);
   assert.equal(calls,1);assert.equal(closed,1);
+  assert.deepEqual(observed,{outcome,statusCode:outcome.startsWith('FINAL_')?status:null,continued:interim===100});
  }
- await check(null,412);
- await check('continue',412);
- await check('information',412);
- await check('error');
- await check(null,200);
- await check(null,307);
+ await check({status:412,outcome:'FINAL_412'});
+ await check({interim:100,status:412,outcome:'FINAL_412'});
+ await check({interim:100,status:403,outcome:'FINAL_OTHER'});
+ await check({interim:100,abort:true,outcome:'ABORTED'});
+ await check({interim:103,status:412,outcome:'UNEXPECTED_INFORMATION'});
+ await check({outcome:'TRANSPORT'});
+ await check({status:200,outcome:'FINAL_OTHER'});
+ await check({status:307,outcome:'FINAL_OTHER'});
  await assert.rejects(confirmLogicalPrecondition(url,logicalCiphertextLimitBytes+1,{request:()=>assert.fail('Oversized request reached the network.')}));
 });
 test('all transfer helpers reject plaintext transport before opening any file or network request',async()=>{

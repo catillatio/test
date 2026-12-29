@@ -427,7 +427,8 @@ async function verifyRealm(request,source,restore,budget){
   // only and stops unless it sees a final 412 before sending a body.
   gate='conditional-write-enforcement';
   await timePhase(gate,async()=>{
-   if(logical)await confirmLogicalPrecondition(request.urls.backupPut,cipher.bytes,{signal});
+   if(logical)await confirmLogicalPrecondition(request.urls.backupPut,cipher.bytes,{signal,
+    onResult:result=>console.log('PRIVATE_LOGICAL_PRECONDITION: '+JSON.stringify(result))});
    else await putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal});
    await unlink(encrypted);
   });

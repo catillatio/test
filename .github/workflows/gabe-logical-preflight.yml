@@ -1,6 +1,11 @@
 name: Gabe logical backup controls
 on:
   workflow_dispatch:
+    inputs:
+      probe_storage:
+        description: 'Run the bounded synthetic conditional-write probe only.'
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -33,6 +38,7 @@ jobs:
       - name: Install locked diagnostic dependencies before exposing credentials
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix knights-reforged/deployment/release > /dev/null 2>&1
       - name: Read only the bucket lifecycle and effective Railway resource controls
+        if: '!inputs.probe_storage'
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
@@ -83,3 +89,13 @@ jobs:
             process.exitCode=1;
           }
           JS
+      - name: Probe conditional writes on one expiring synthetic object
+        if: inputs.probe_storage
+        env:
+          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ secrets.KINGDOM_BACKUP_ACCESS_KEY_ID }}
+          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
+          KINGDOM_BACKUP_ENDPOINT: ${{ vars.KINGDOM_BACKUP_ENDPOINT }}
+          KINGDOM_BACKUP_BUCKET: ${{ vars.KINGDOM_BACKUP_BUCKET }}
+          KINGDOM_BACKUP_REGION: ${{ vars.KINGDOM_BACKUP_REGION }}
+          KINGDOM_BACKUP_PATH_STYLE: ${{ vars.KINGDOM_BACKUP_PATH_STYLE }}
+        run: node knights-reforged/deployment/release/logical-storage-probe.mjs

@@ -79,31 +79,36 @@ export async function putLogicalFile(url,path,{signal,request=httpsRequest}={}){
 }
 // Recheck the exact object without opening or sending a second archive body.
 // A provider or intermediary that accepts the body first cannot qualify.
-export async function confirmLogicalPrecondition(url,size,{signal,request=httpsRequest}={}){
+export async function confirmLogicalPrecondition(url,size,{signal,request=httpsRequest,onResult}={}){
  httpsOnly(url);
  const headers={...logicalPutHeaders(size),expect:'100-continue'};
  const active=operationSignal(15000,signal);
  active.throwIfAborted();
- await new Promise((resolve,reject)=>{
-  let settled=false;
-  const finish=accepted=>{
+ const result=await new Promise(resolve=>{
+  let settled=false,continued=false;
+  const finish=(outcome,statusCode=null)=>{
    if(settled)return;
    settled=true;
    task.destroy();
-   if(accepted)resolve();
-   else reject(new Error('Recovery storage did not prove the conditional write without an archive body.'));
+   resolve({outcome,statusCode,continued});
   };
   const task=request(url,{method:'PUT',agent:false,headers,signal:active},response=>{
-   response.destroy();finish(response.statusCode===412);
+   const status=Number.isInteger(response.statusCode)&&response.statusCode>=200&&response.statusCode<=599?response.statusCode:null;
+   response.destroy();finish(status===412?'FINAL_412':'FINAL_OTHER',status);
   });
-  task.on('error',()=>finish(false));
-  task.once('continue',()=>finish(false));
-  task.once('information',()=>finish(false));
+  task.on('error',()=>finish(active.aborted?'ABORTED':'TRANSPORT'));
+  task.once('continue',()=>{continued=true;});
+  task.on('information',response=>{
+   if(response.statusCode===100)continued=true;
+   else finish('UNEXPECTED_INFORMATION');
+  });
   // Deliberately no write() or end(). The nonzero Content-Length prevents a
-  // complete request without the body, even if the precondition is ignored.
+  // complete request without the body. An interim 100 never starts a send.
   task.flushHeaders();
  });
+ onResult?.(result);
  active.throwIfAborted();
+ assert.equal(result.outcome,'FINAL_412','Recovery storage did not prove the conditional write without an archive body.');
 }
 export async function putReport(url,report,{signal}={}){
  httpsOnly(url);
