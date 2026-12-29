@@ -19,6 +19,18 @@ import {community} from './community-rules.js';
 import {refinements} from './refinement-rules.js';
 
 export interface BattleRuntime {developmentBotsEnabled?:boolean;developmentBotBountiesEnabled?:boolean;developmentBotRecruitmentEnabled?:boolean;}
+
+// The replay inputs of an autonomous duel. The full result, Gold ledger,
+// progression, and command receipt still have the same representation.
+function autonomousDuelSnapshot(attacker: CharacterState, defender: CharacterState) {
+  const participant = ({id, name, level, health, maxHealth, gold, army}: CharacterState) =>
+    ({id, name, level, health, maxHealth, gold, army: {participants: army.participants}});
+  return {
+    format: 'autonomous-duel-inputs-v1',
+    attacker: {...participant(attacker), attack: attacker.attack, attackEquipment: {selected: attacker.attackEquipment.selected}},
+    defender: {...participant(defender), defense: defender.defense, defenseEquipment: {selected: defender.defenseEquipment.selected}},
+  };
+}
 // One authoritative normal-battle path. Callers own the transaction, escrow
 // ordering and both character locks, and have materialized the saved resources.
 // The autonomous wrapper separately verifies both registered bot identities.
@@ -86,8 +98,13 @@ export async function resolveBattle(sql:Sql,context:{actor:CharacterRow;target:C
         attackEquipment:state.attackEquipment.selected,defenseEquipment:targetState.defenseEquipment.selected,attackerArmy:state.army.participants,defenderArmy:targetState.army.participants,
         attackerTraining:{...state.training},defenderTraining:{...targetState.training},attackerCalling:{name:state.className,...state.calling},defenderCalling:{name:targetState.className,...targetState.calling},
         commandId:key,victoryStyle:combat.outcome==='attacker_win'?(combat.attackPower>=combat.defensePower*1.5?'decisive':'hard-fought'):'defeat',progressionRulesetId:targetIsBot?botCombat.id:gameFeel.id,xpDetails,pvpRulesetId:rewardRulesetId,lootDetails,strategyRulesetId:strategy.id,communityRulesetId:community.id,refinementRulesetId:refinements.id,temporaryRival:targetIsBot,botRewardEligibilityPolicy:targetIsBot?botCombat.id:null,botPopulationVersion:targetIsBot?(await sql.query('SELECT population_version FROM development_bots WHERE character_id=$1',[target.id])).rows[0]!.population_version:null,bountyClaim:null as {id:string;reward:number;rulesetId:string}|null,createdAt:now.toISOString()};
+      // Only the server's autonomous wrapper locks and verifies both active
+      // NPC registrations and disabled accounts before setting this policy.
+      const snapshot = autonomousPolicy && !bountyContractId && !state.army.links.length && !targetState.army.links.length
+        ? autonomousDuelSnapshot(state, targetState)
+        : {attacker:state, defender:targetState};
       await sql.query('INSERT INTO battles(id,attacker_id,defender_id,ruleset_id,outcome,snapshot,result,rewarded,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-        [result.battleId,actorId,target.id,alpha.id,combat.outcome,{attacker:state,defender:targetState},battle,rewarded,now]);
+        [result.battleId,actorId,target.id,alpha.id,combat.outcome,snapshot,battle,rewarded,now]);
       if(!autonomousPolicy&&combat.defenderHealthAfter===0){
         battle.bountyClaim=await claimBounty(sql,actorId,target.id,result.battleId,key,now,!!runtime.developmentBotsEnabled&&!!runtime.developmentBotBountiesEnabled,!!runtime.developmentBotsEnabled);
         if(battle.bountyClaim)await sql.query('UPDATE battles SET result=$2 WHERE id=$1',[result.battleId,battle]);
