@@ -78,21 +78,28 @@ test('logical backup verifies readback from its exact snapshot without using any
  assert.equal(result.status,0,result.stderr);assert.equal(result.stderr,'');
  assert.deepEqual(result.trace,[...source.slice(0,3),'source-logical-status-deadlines',...source.slice(3),'temporary-directory','storage-check',...logicalDumpTrace,...logicalEpochTrace,
   'archive-list','plain-digest','encryption-space-check','ephemeral-key','ephemeral-recipient','encrypt','remove-plaintext',
-  'cipher-digest','encrypted-upload','conditional-headers-only','remove-ciphertext','download-space-check','encrypted-download',
+  'cipher-digest','encrypted-upload','conditional-duplicate','remove-ciphertext','download-space-check','encrypted-download',
   'decryption-space-check','decrypt','restored-digest','archive-list','remove-downloaded-ciphertext','remove-restored-plaintext',
   'temporary-cleanup','report-upload']);
  assert.ok(requestLifetimeMs('logical')<requestLifetimeMs('prepare'));
 });
 
-test('logical backup applies a source-independent file cap and stops on a failed no-body precondition',()=>{
+test('logical backup applies a source-independent file cap and stops on a failed one-byte conditional duplicate',()=>{
  const capped=run('logical_source_larger_than_cap',{jobMode:'logical'});
  assert.equal(capped.status,0,capped.stderr);
  assert.equal(capped.trace.filter(step=>step==='encrypted-upload').length,1);
  const failure=run('logical_conditional_rejected',{jobMode:'logical'});
  assert.equal(failure.status,1);
  assert.equal(failure.trace.filter(step=>step==='encrypted-upload').length,1);
- assert.ok(failure.trace.includes('conditional-headers-only'));
+ assert.ok(failure.trace.includes('conditional-duplicate'));
  assert.ok(!failure.trace.includes('encrypted-download')&&!failure.trace.includes('report-upload'));
+});
+
+test('logical backup never publishes a report after a successful duplicate rejection and a changed readback',()=>{
+ const result=run('readback_digest_mismatch',{jobMode:'logical'});
+ assert.equal(result.status,1);
+ assert.ok(result.trace.includes('conditional-duplicate')&&result.trace.includes('restored-digest'));
+ assert.ok(!result.trace.includes('report-upload'));
 });
 
 test('logical backup rejects an incompatible source, busy maintenance or epoch drift without publishing evidence',()=>{
