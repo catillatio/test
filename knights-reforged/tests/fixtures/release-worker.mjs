@@ -229,10 +229,12 @@ const fixture={
   assert.equal(request.mode,'logical');assert.equal(url,request.urls.backupPut);assert.equal(path,temporary+'/realm.dump.age');
   assert.ok(signal instanceof AbortSignal);record('encrypted-upload');
  },
- async confirmLogicalPrecondition(url,size,{signal}){
-  assert.equal(request.mode,'logical');assert.equal(url,request.urls.backupPut);assert.equal(size,cipher.bytes);
-  assert.ok(signal instanceof AbortSignal);record('conditional-headers-only');
+ async confirmLogicalDuplicate(url,{signal,onStatus}){
+  assert.equal(request.mode,'logical');assert.equal(url,request.urls.backupPut);
+  assert.ok(signal instanceof AbortSignal);assert.equal(typeof onStatus,'function');record('conditional-duplicate');
   if(mode==='logical_conditional_rejected')return fail();
+  onStatus(412);
+  return 412;
  },
  async getFile(url,path,expected){
   record('encrypted-download');assert.equal(url,request.urls.backupGet);
@@ -379,7 +381,7 @@ const mocks={
  '../../dist/expansion-population.js':'export const populationEvidence=async()=>null;',
  './candidate.mjs':"export const candidateDigest=async()=>(process.env.FIXTURE_MODE==='bad_candidate'?'e':'d').repeat(64);",
  './retention/observation.mjs':['captureCopyIdentity','registerVerifiedCopy'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n'),
- './transfer.mjs':['fileDigest','putFile','putLogicalFile','confirmLogicalPrecondition','getFile','putReport'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n')
+ './transfer.mjs':['fileDigest','putFile','putLogicalFile','confirmLogicalDuplicate','getFile','putReport'].map(name=>'export const '+name+'=(...args)=>globalThis.releaseWorkerFixture.'+name+'(...args);').join('\n')
 };
 const sources=new Map(Object.entries(mocks).map(([name,source])=>['worker-fixture:'+encodeURIComponent(name),source]));
 registerHooks({

@@ -13,7 +13,7 @@ import {releaseInputs,checkEnvironmentProtection} from '../deployment/release/gu
 import {checkRequest,checkWorkerEnvironment,checkJobReport,privateDatabase,copyName,protocol,grantLifetimeSeconds,logicalCiphertextLimitBytes,logicalObjectPrefix,requestLifetimeMs} from '../deployment/release/protocol.mjs';
 import {signProof,verifyProof,requireReleaseProof} from '../deployment/release/proof.mjs';
 import {checkLogicalRetention,recoveryStore} from '../deployment/release/store.mjs';
-import {putFile,putLogicalFile,confirmLogicalPrecondition,putReport,getFile,getReport} from '../deployment/release/transfer.mjs';
+import {putFile,putLogicalFile,confirmLogicalDuplicate,putReport,getFile,getReport} from '../deployment/release/transfer.mjs';
 
 const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
 const valid={GITHUB_REF:'refs/heads/release/production',GITHUB_EVENT_NAME:'workflow_dispatch',KINGDOM_RELEASE_ENABLED:'true',KINGDOM_RELEASE_TRANSPORT:'private-job-v2',KINGDOM_RAILWAY_AUTODEPLOY_DISABLED:'true',
@@ -158,45 +158,43 @@ test('logical recovery sends one exact bounded PUT body',async t=>{
  assert.deepEqual(calls,[url]);
  assert.deepEqual(Buffer.concat(chunks),payload);
 });
-test('logical precondition needs final 412 on the exact key and never sends a body or retries',async()=>{
- const url='https://storage.example/kingdom-logical/exact/ciphertext';
- async function check({interim,status,abort,outcome}){
-  let calls=0,closed=0,observed;
+test('logical duplicate needs final 412 and sends one fixed byte to an exact temporary key',async()=>{
+ const path=logicalObjectPrefix(valid.GITHUB_SHA,jobId)+'realm.dump.age';
+ const url='https://storage.example/'+path+'?X-Amz-SignedHeaders=host%3Bif-none-match';
+ async function check({status,abort,networkError}){
+  let calls=0,closed=0,bodyBytes=0,observed;
   const controller=new AbortController();
   const request=(target,options,respond)=>{
    calls++;
    assert.equal(target,url);assert.equal(options.method,'PUT');assert.equal(options.agent,false);
-   assert.equal(options.headers['if-none-match'],'*');assert.equal(options.headers.expect,'100-continue');
-   assert.equal(options.headers['content-length'],'200000');
+   assert.equal(options.headers['if-none-match'],'*');assert.equal(options.headers.expect,undefined);
+   assert.equal(options.headers['content-length'],'1');
    const task=new EventEmitter();
-   task.write=task.end=()=>assert.fail('Conditional probe tried to transmit bytes.');
+   task.write=()=>assert.fail('Conditional duplicate attempted a streamed body.');
    task.destroy=()=>{closed++;};
    options.signal.addEventListener('abort',()=>task.emit('error'),{once:true});
-   task.flushHeaders=()=>queueMicrotask(()=>{
-    if(interim===100)task.emit('continue');
-    if(interim)task.emit('information',{statusCode:interim});
-    if(status)respond({statusCode:status,destroy(){}});
-    if(abort)controller.abort();
-    if(!interim&&!status&&!abort)task.emit('error');
-   });
+   task.end=body=>{
+    assert.equal(body,'B');bodyBytes+=Buffer.byteLength(body);
+    queueMicrotask(()=>{
+     if(abort)controller.abort();
+     else if(networkError)task.emit('error');
+     else respond({statusCode:status,destroy(){}});
+    });
+   };
    return task;
   };
-  const result=confirmLogicalPrecondition(url,200000,{request,signal:controller.signal,onResult:value=>{observed=value;}});
-  if(outcome==='FINAL_412')await result;
-  else if(abort)await assert.rejects(result,{name:'AbortError'});
-  else await assert.rejects(result,/did not prove/);
-  assert.equal(calls,1);assert.equal(closed,1);
-  assert.deepEqual(observed,{outcome,statusCode:outcome.startsWith('FINAL_')?status:null,continued:interim===100});
+  const result=confirmLogicalDuplicate(url,{request,signal:controller.signal,onStatus:value=>{observed=value;}});
+  if(status===412)assert.equal(await result,412);
+  else await assert.rejects(result,abort||networkError?/duplicate PUT failed/:/did not enforce/);
+  assert.equal(calls,1);assert.equal(closed,1);assert.equal(bodyBytes,1);
+  assert.equal(observed,abort||networkError?undefined:status??null);
  }
- await check({status:412,outcome:'FINAL_412'});
- await check({interim:100,status:412,outcome:'FINAL_412'});
- await check({interim:100,status:403,outcome:'FINAL_OTHER'});
- await check({interim:100,abort:true,outcome:'ABORTED'});
- await check({interim:103,status:412,outcome:'UNEXPECTED_INFORMATION'});
- await check({outcome:'TRANSPORT'});
- await check({status:200,outcome:'FINAL_OTHER'});
- await check({status:307,outcome:'FINAL_OTHER'});
- await assert.rejects(confirmLogicalPrecondition(url,logicalCiphertextLimitBytes+1,{request:()=>assert.fail('Oversized request reached the network.')}));
+ for(const status of [412,200,307,403,409,undefined])await check({status});
+ await check({abort:true});
+ await check({networkError:true});
+ for(const wrongTarget of [url.replace('kingdom-logical/','kingdom-releases/'),url.replace('realm.dump.age','logical.json'),url.split('?')[0]]){
+  await assert.rejects(confirmLogicalDuplicate(wrongTarget,{request:()=>assert.fail('An unscoped request reached the network.')}));
+ }
 });
 test('all transfer helpers reject plaintext transport before opening any file or network request',async()=>{
  await assert.rejects(putFile('http://example.invalid','missing'));await assert.rejects(putReport('http://example.invalid',{}));await assert.rejects(getFile('http://example.invalid','missing',{}));await assert.rejects(getReport('http://example.invalid'));
@@ -263,6 +261,14 @@ test('a readback exceeding the verified ciphertext size is never written past th
  await assert.rejects(getFile('https://storage.example/ciphertext',path,{bytes:payload.length,sha256:createHash('sha256').update(payload).digest('hex')}),/exceeds its verified length/);
  const file=await stat(path).catch(error=>{if(error.code!=='ENOENT')throw error;});
  assert.ok(!file||file.size<=payload.length);
+});
+
+test('independent readback rejects changed bytes even at the original ciphertext length',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'kingdom-checksum-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ t.mock.method(globalThis,'fetch',async()=>new Response('B',{status:200,headers:{'content-length':'1'}}));
+ const original={bytes:1,sha256:createHash('sha256').update('A').digest('hex')};
+ await assert.rejects(getFile('https://storage.example/ciphertext',join(root,'readback'),original),/Independent recovery checksum mismatch/);
 });
 
 test('a successful job report requires the real exported-object round trip, exact deployment and full data preservation',async()=>{
