@@ -6,6 +6,7 @@ import {requireRailwayOperator} from './operator.js';
 import {inspectRecoveryAccount, managePasswordRecovery} from './password-recovery.js';
 
 const [action, identity, confirmation, recipient, ...extra] = process.argv.slice(2);
+const issuing = action === 'issue' || action === 'issue-24h';
 let db: Database | undefined;
 try {
   // This existing JS deployment guard is packaged beside dist/ in the image.
@@ -15,11 +16,11 @@ try {
   if (process.env.ALLOW_OWNER_PASSWORD_RECOVERY !== '1') throw new Error('Owner confirmation required');
   if (extra.length || !(
     (action === 'inspect' && identity && !confirmation && !recipient) ||
-    (action === 'issue' && identity && identity === confirmation && recipient) ||
+    (issuing && identity && identity === confirmation && recipient) ||
     (action === 'revoke' && identity && identity === confirmation && !recipient)
   )) throw new Error('Unexpected operation');
   let key: KeyObject | undefined;
-  if (action === 'issue') {
+  if (issuing) {
     if (!recipient || !/^[A-Za-z0-9+/=]{400,800}$/.test(recipient)) throw new Error('Expected a public delivery key');
     key = createPublicKey({key:Buffer.from(recipient,'base64'),format:'der',type:'spki'});
     // Preflight the recipient and URL length before changing any authorization.

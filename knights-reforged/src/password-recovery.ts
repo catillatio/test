@@ -55,7 +55,7 @@ export async function inspectRecoveryAccount(db: Database, env: NodeJS.ProcessEn
 }
 
 export async function managePasswordRecovery(
-  db: Database, env: NodeJS.ProcessEnv, action: 'issue' | 'revoke', accountId: string, confirmedId: string,
+  db: Database, env: NodeJS.ProcessEnv, action: 'issue' | 'issue-24h' | 'revoke', accountId: string, confirmedId: string,
 ) {
   authorize(env);
   if (!accountUuid.safeParse(accountId).success || accountId !== confirmedId) throw ineligible();
@@ -66,9 +66,10 @@ export async function managePasswordRecovery(
     const previous = await sql.query("DELETE FROM sessions WHERE account_id=$1 AND csrf_token LIKE 'password-recovery:%'", [accountId]);
     if (action === 'revoke') return {accountId, revoked:previous.rowCount ?? 0};
     const token = randomBytes(32).toString('base64url');
+    const lifetimeMinutes = action === 'issue-24h' ? 1440 : 30;
     const {rows} = await sql.query<{expires_at:Date}>(`INSERT INTO sessions(token_hash,account_id,csrf_token,expires_at)
-      VALUES(${boundDigest},$2,'${marker}' || pg_current_xact_id()::xid::text,clock_timestamp()+interval '30 minutes')
-      RETURNING expires_at`, [tokenHash(token), accountId]);
+      VALUES(${boundDigest},$2,'${marker}' || pg_current_xact_id()::xid::text,clock_timestamp()+$3::integer * interval '1 minute')
+      RETURNING expires_at`, [tokenHash(token), accountId, lifetimeMinutes]);
     return {accountId, link:origin.origin + passwordRecoveryPath + '#' + token, expiresAt:rows[0]!.expires_at};
   });
 }
