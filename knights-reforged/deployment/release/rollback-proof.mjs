@@ -7,10 +7,25 @@ export const codeRollbackProtocol='kingdom-code-rollback-proof-v1';
 export const rollbackSourceSha='d5e33acd299b1b166b2f1951a148aa14028e8ce6';
 export const rollbackImageReference=imageRepository+'@sha256:076ea46818565589116bbf885ecd202e7d4eaf610fd139c5da061453a12be72f';
 export const rollbackCandidateDigest='a5132317e8193672943a80f4a23ad7a6e21791fa118e83efb0f3e9ef7365572c';
+const rollbackTargets=new Map([
+ [rollbackSourceSha,Object.freeze({sourceSha:rollbackSourceSha,imageReference:rollbackImageReference,candidateDigest:rollbackCandidateDigest,
+  prepareRunId:'48003347344',imageArtifactId:'16141234764',artifactZipDigest:'sha256:6b390b4fe034d9379e113a0d1b8eef731bbd18f8e2ec3c5210d220c0269a5e89'})],
+ ['07fa12a1eff5fba5888756f8eedec66c90c1c505',Object.freeze({
+  sourceSha:'07fa12a1eff5fba5888756f8eedec66c90c1c505',
+  imageReference:imageRepository+'@sha256:bb4321411313fa0e5ae34c41fce0c03b938141123b5753228511236bcaa584a8',
+  candidateDigest:'8b98d83dce47e84d50433d22034cee040debfbdb0f2a2b0fe9ff717599c6be18',
+  prepareRunId:'52462622759',imageArtifactId:'18119758274',artifactZipDigest:'sha256:5ceb40547bca96fd3bbc3f4e562dca32c936f7c497c3351b4c2103e17e1b473d'})],
+]);
 const admissionMs=10*60_000;
 const maxBackupAgeMs=60*60_000;
 const minRetentionMs=72*60*60_000;
 const exactKeys=(value,expected)=>assert.deepEqual(Object.keys(value??{}).sort(),expected.slice().sort());
+
+export function qualifiedRollbackTarget(sourceSha){
+ const target=rollbackTargets.get(sourceSha);
+ assert.ok(target,'The rollback source was not qualified.');
+ return target;
+}
 
 function timestamp(value){
  const time=Date.parse(value);
@@ -49,13 +64,14 @@ export function verifyRollbackProof(encoded,env,{imageIdentity,candidateDigest,g
  assert.notEqual(proof.fromDeploymentId,env.RAILWAY_DEPLOYMENT_ID);
  assert.ok(proof.fromImageReference.startsWith(imageRepository+'@'));
  assert.match(proof.fromImageReference.slice(imageRepository.length+1),imageDigest);
- assert.notEqual(proof.fromImageReference,rollbackImageReference);
- assert.equal(proof.sourceSha,rollbackSourceSha);assert.equal(proof.sourceSha,env.KINGDOM_RELEASE_SHA);
- assert.equal(proof.imageReference,rollbackImageReference);assert.equal(proof.imageReference,env.KINGDOM_RELEASE_IMAGE_REFERENCE);
- assert.equal(rollbackImageReference.slice(imageRepository.length+1),env.KINGDOM_RELEASE_IMAGE_DIGEST);
+ const target=qualifiedRollbackTarget(proof.sourceSha);
+ assert.notEqual(proof.fromImageReference,target.imageReference);
+ assert.equal(proof.sourceSha,env.KINGDOM_RELEASE_SHA);
+ assert.equal(proof.imageReference,target.imageReference);assert.equal(proof.imageReference,env.KINGDOM_RELEASE_IMAGE_REFERENCE);
+ assert.equal(target.imageReference.slice(imageRepository.length+1),env.KINGDOM_RELEASE_IMAGE_DIGEST);
  assert.match(guardDigest??'',digest);assert.equal(proof.guardDigest,guardDigest);
- assert.equal(candidateDigest,rollbackCandidateDigest);assert.equal(proof.candidateDigest,candidateDigest);
- checkImageIdentity(imageIdentity,rollbackSourceSha,candidateDigest);
+ assert.equal(candidateDigest,target.candidateDigest);assert.equal(proof.candidateDigest,candidateDigest);
+ checkImageIdentity(imageIdentity,target.sourceSha,candidateDigest);
  assert.match(proof.schemaDigest??'',digest);assert.match(proof.sourceState??'',digest);
  const issued=timestamp(proof.issuedAt),expires=timestamp(proof.expiresAt);
  assert.ok(issued<=now&&expires>now&&expires<=issued+admissionMs,'Rollback authorization is stale.');

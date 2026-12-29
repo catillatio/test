@@ -5,7 +5,7 @@ import {gunzipSync} from 'node:zlib';
 import {imagePolicy,imageRepository} from '../deployment/release/image-policy.mjs';
 import {prepareRollbackCommand} from '../deployment/release/rollback-command.mjs';
 import {assertNoActiveRecovery,rollbackReadOnlyDatabase} from '../deployment/release/rollback-guard.mjs';
-import {codeRollbackProtocol,rollbackCandidateDigest,rollbackImageReference,rollbackSourceSha,verifyRollbackProof} from '../deployment/release/rollback-proof.mjs';
+import {codeRollbackProtocol,qualifiedRollbackTarget,rollbackCandidateDigest,rollbackImageReference,rollbackSourceSha,verifyRollbackProof} from '../deployment/release/rollback-proof.mjs';
 import {rollbackInputs} from '../deployment/release/code-rollback.mjs';
 
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
@@ -61,6 +61,20 @@ test('only fresh separately signed rollback evidence binds the exact old image, 
  assert.throws(()=>verifyRollbackProof(encoded,env,{...runtime,imageIdentity:{...imageIdentity,candidateDigest:'f'.repeat(64)}}));
  assert.throws(()=>verifyRollbackProof(encoded,{...env,KINGDOM_RESTORE_TEST_DATABASE:'railway_restore_test'},runtime));
  assert.throws(()=>verifyRollbackProof(encoded,{...env,KINGDOM_RELEASE_VERIFY_KEY:generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'pem'})},runtime));
+});
+
+test('the 24-hour release rollback binds the exact verified prior Gabe image',()=>{
+ const target=qualifiedRollbackTarget('07fa12a1eff5fba5888756f8eedec66c90c1c505');
+ assert.equal(target.prepareRunId,'52462622759');
+ assert.equal(target.imageArtifactId,'18119758274');
+ const updated={...proof,sourceSha:target.sourceSha,imageReference:target.imageReference,candidateDigest:target.candidateDigest};
+ const updatedEnv={...env,KINGDOM_RELEASE_SHA:target.sourceSha,KINGDOM_RELEASE_IMAGE_REFERENCE:target.imageReference,
+  KINGDOM_RELEASE_IMAGE_DIGEST:target.imageReference.split('@')[1]};
+ const updatedRuntime={...runtime,candidateDigest:target.candidateDigest,
+  imageIdentity:{...runtime.imageIdentity,sha:target.sourceSha,candidateDigest:target.candidateDigest}};
+ assert.deepEqual(verifyRollbackProof(signed(updated),updatedEnv,updatedRuntime),updated);
+ assert.throws(()=>verifyRollbackProof(signed({...updated,imageReference:rollbackImageReference}),updatedEnv,updatedRuntime));
+ assert.throws(()=>verifyRollbackProof(signed({...updated,sourceSha:'8'.repeat(40)}),updatedEnv,updatedRuntime),/was not qualified/);
 });
 
 test('rollback command embeds the exact deterministic guard and only old-image or builtin imports',async()=>{

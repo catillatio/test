@@ -100,6 +100,10 @@ test('Gabe logical backup proof binds the reviewed rollback, current epoch, reci
     plaintextSha256:'a'.repeat(64),ciphertextSha256:'b'.repeat(64),plaintextBytes:120_000,ciphertextBytes:120_400}}};
  const verify=(value,target=env)=>verifyProof(signProof(value,privateKey),pem,target,p.candidateDigest,{now,imageIdentity:p.image.candidate.identity});
  assert.deepEqual(verify(release).application,release.application);
+ const successor=structuredClone(release);
+ successor.application.baselineSha='07fa12a1eff5fba5888756f8eedec66c90c1c505';
+ successor.application.baselineImage='ghcr.io/catillatio/kingdom-come-deploy-canary@sha256:bb4321411313fa0e5ae34c41fce0c03b938141123b5753228511236bcaa584a8';
+ assert.deepEqual(verify(successor).application,successor.application);
  for(const change of [
   x=>{x.baselineSha='c'.repeat(40);},x=>{x.profile='unreviewed';},x=>{x.snapshot={};},
   x=>{x.logical.backupArtifactId=x.recovery.archiveId;},x=>{x.logical.backupArtifactDigest='9'.repeat(64);},

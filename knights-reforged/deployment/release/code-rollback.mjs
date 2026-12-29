@@ -13,10 +13,9 @@ import {uuid} from './protocol.mjs';
 import {currentProtectedHead} from './rehearsal.mjs';
 import {railwayClient} from './registrar-config.mjs';
 import {prepareRollbackCommand} from './rollback-command.mjs';
-import {codeRollbackProtocol,rollbackCandidateDigest,rollbackImageReference,rollbackSourceSha} from './rollback-proof.mjs';
+import {codeRollbackProtocol,qualifiedRollbackTarget} from './rollback-proof.mjs';
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
-const priorArtifactDigest='sha256:6b390b4fe034d9379e113a0d1b8eef731bbd18f8e2ec3c5210d220c0269a5e89';
 const receiptRunId='52359704389',receiptArtifactId='18076504401';
 
 export function rollbackInputs(env){
@@ -57,24 +56,27 @@ export function readRollbackOrigin(baseline,fromDeploymentId,settings,env){
  // authorizes a new rollout. The new separately approved proof does that.
  const app=checkApplicationProof(previous,{KINGDOM_RELEASE_IMAGE_REFERENCE:baseline.source.image,
   KINGDOM_BACKUP_RECIPIENT:env.KINGDOM_BACKUP_RECIPIENT},Date.parse(previous.issuedAt));
- assert.equal(app.profile,gabeRecoveryProfile);assert.equal(app.baselineSha,rollbackSourceSha);
- assert.equal(app.baselineImage,rollbackImageReference);assert.equal(app.recovery.authenticationArtifactId,receiptArtifactId);
- return app;
+ assert.equal(app.profile,gabeRecoveryProfile);
+ const target=qualifiedRollbackTarget(app.baselineSha);
+ assert.equal(app.baselineImage,target.imageReference);assert.equal(app.recovery.authenticationArtifactId,receiptArtifactId);
+ return {app,target};
 }
 
 async function runRollback(env){
  const fromDeploymentId=rollbackInputs(env);
- const settings={...releaseInputs(env),sha:rollbackSourceSha,registrySetup:'preconfigured'};
- assert.equal(settings.gameTransport,'oci-image-v1');assert.equal(env.KINGDOM_GAME_IMAGE_REGISTRY_READY,'true');
+ const release=releaseInputs(env);
+ const baselineSettings={...release,registrySetup:'preconfigured'};
+ assert.equal(release.gameTransport,'oci-image-v1');assert.equal(env.KINGDOM_GAME_IMAGE_REGISTRY_READY,'true');
  assert.ok(env.RAILWAY_TOKEN&&!env.RAILWAY_API_TOKEN);
  const api=railwayClient(env.RAILWAY_TOKEN);
- const baseline=await inspectImageTargetState(settings,{api});
- const app=readRollbackOrigin(baseline,fromDeploymentId,settings,env);
- const artifactEnv={...env,GITHUB_SHA:rollbackSourceSha,KINGDOM_IMAGE_RUN_ID:'48003347344',KINGDOM_IMAGE_ARTIFACT_ID:'16141234764',
-  KINGDOM_IMAGE_MANIFEST_DIGEST:rollbackImageReference.split('@')[1]};
- const verification={expectedCandidate:rollbackCandidateDigest};
+ const baseline=await inspectImageTargetState(baselineSettings,{api});
+ const {app,target}=readRollbackOrigin(baseline,fromDeploymentId,release,env);
+ const settings={...baselineSettings,sha:target.sourceSha};
+ const artifactEnv={...env,GITHUB_SHA:target.sourceSha,KINGDOM_IMAGE_RUN_ID:target.prepareRunId,KINGDOM_IMAGE_ARTIFACT_ID:target.imageArtifactId,
+  KINGDOM_IMAGE_MANIFEST_DIGEST:target.imageReference.split('@')[1]};
+ const verification={expectedCandidate:target.candidateDigest};
  const approval=await readImageArtifact(artifactEnv,verification);
- assert.equal(approval.artifactDigest,priorArtifactDigest);
+ assert.equal(approval.artifactDigest,target.artifactZipDigest);
  await authenticateImage(approval,artifactEnv,verification);
  const logical={runId:app.logical.jobId.split('_')[1],artifactId:app.logical.backupArtifactId,artifactDigest:app.logical.backupArtifactDigest};
  const verifyEvidence=async()=>{
@@ -96,23 +98,23 @@ async function runRollback(env){
  const payload={protocol:codeRollbackProtocol,repository:'catillatio/test',branch:'release/production',approvalEnvironment:'production',
   runId:env.GITHUB_RUN_ID,issuedAt:new Date(issued).toISOString(),expiresAt:new Date(expires).toISOString(),
   ...Object.fromEntries(['projectId','environmentId','gameServiceId','origin','sourceHost','sourceDatabase'].map(field=>[field,settings[field]])),
-  fromDeploymentId,fromImageReference:baseline.source.image,sourceSha:rollbackSourceSha,imageReference:rollbackImageReference,
-  candidateDigest:rollbackCandidateDigest,guardDigest,schemaDigest:app.schemaDigest,sourceState:app.recovery.sourceState,
+  fromDeploymentId,fromImageReference:baseline.source.image,sourceSha:target.sourceSha,imageReference:target.imageReference,
+  candidateDigest:target.candidateDigest,guardDigest,schemaDigest:app.schemaDigest,sourceState:app.recovery.sourceState,
   recovery:{createdAt:app.logical.capturedAt,expiresAt:app.logical.expiresAt,bindingSha256:hash(canonical({logical:app.logical,recovery:app.recovery}))}};
- const values={KINGDOM_AUTOMATED_RELEASES:'1',KINGDOM_RELEASE_SHA:rollbackSourceSha,KINGDOM_RESTORE_TEST_DATABASE:'',
+ const values={KINGDOM_AUTOMATED_RELEASES:'1',KINGDOM_RELEASE_SHA:target.sourceSha,KINGDOM_RESTORE_TEST_DATABASE:'',
   KINGDOM_RELEASE_BACKUP_PROOF:signProof(payload,key),KINGDOM_RELEASE_ARTIFACT_KIND:'oci-image-v1',
-  KINGDOM_RELEASE_IMAGE_REFERENCE:rollbackImageReference,KINGDOM_RELEASE_IMAGE_DIGEST:approval.candidate.manifestDigest};
+  KINGDOM_RELEASE_IMAGE_REFERENCE:target.imageReference,KINGDOM_RELEASE_IMAGE_DIGEST:approval.candidate.manifestDigest};
  const id=await deployImage({...settings,imageTargetDigest:hash(baseline.baseline),rollbackSourceDigest:hash(canonical(baseline.source)),
   rehearsalAdmissionDeadline:expires},approval,values,{api,rollbackCommand:command,verifyBeforeMutation:verifyEvidence,verifyProtectedHead:verifyEvidence,
   log:code=>console.log('CODE_ROLLBACK: '+code)});
  const deadline=Date.now()+6*60_000;
  while(Date.now()<deadline){
-  const deployment=await verifyImageDeployment(id,baseline.target,rollbackImageReference,{api});
+  const deployment=await verifyImageDeployment(id,baseline.target,target.imageReference,{api});
   if(deployment.status==='SUCCESS'){
    try{
     const response=await fetch(settings.origin+'/healthz',{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)});
     const health=await response.json();
-    if(response.ok&&health.status==='ready'&&health.commit===rollbackSourceSha){console.log('CODE_ROLLBACK: READY '+id);return;}
+    if(response.ok&&health.status==='ready'&&health.commit===target.sourceSha){console.log('CODE_ROLLBACK: READY '+id);return;}
    }catch{/* Keep polling exact-image health through transient gateway responses. */}
   }
   await delay(5000);

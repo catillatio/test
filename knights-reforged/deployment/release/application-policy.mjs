@@ -11,9 +11,11 @@ export const applicationAdmissionMs=10*60_000;
 export const gabeRecoveryProfile='gabe-recovery-v1';
 export const gabeProductPaths=Object.freeze(['knights-reforged/src','knights-reforged/views','knights-reforged/public',
  'knights-reforged/migrations','knights-reforged/rulesets','knights-reforged/package.json','knights-reforged/package-lock.json','knights-reforged/tsconfig.json']);
-const gabeBaselineSha='d5e33acd299b1b166b2f1951a148aa14028e8ce6';
-// Exact `git ls-tree -rz` output for the isolated password-recovery product.
-const gabeTreeDigest='2287b997bbe7759d32ff28c5b8de2e23fadbecbd6bb72601fb139bf858503db8';
+// Each reviewed rollback source admits only its exact successor product tree.
+const gabeProductByBaseline=new Map([
+ ['d5e33acd299b1b166b2f1951a148aa14028e8ce6','2287b997bbe7759d32ff28c5b8de2e23fadbecbd6bb72601fb139bf858503db8'],
+ ['07fa12a1eff5fba5888756f8eedec66c90c1c505','fe14b5c3ad579e9dbed749ab37b97f0e94cd18aec818010cecb4a31d9a9750fe'],
+]);
 const artifactId=/^[1-9][0-9]{0,15}$/;
 const ageRecipient=/^age1[a-z0-9]{58}$/;
 
@@ -37,9 +39,10 @@ export function checkApplicationDiff(diff){
 }
 
 export function checkGabeTree(baselineSha,treeListing){
- assert.equal(baselineSha,gabeBaselineSha,'Unexpected password-recovery rollback source.');
+ const approvedTree=gabeProductByBaseline.get(baselineSha);
+ assert.ok(approvedTree,'Unexpected password-recovery rollback source.');
  assert.ok(Buffer.isBuffer(treeListing)&&treeListing.length>0&&treeListing.length<=1024**2);
- assert.equal(createHash('sha256').update(treeListing).digest('hex'),gabeTreeDigest,'The isolated password-recovery product changed.');
+ assert.equal(createHash('sha256').update(treeListing).digest('hex'),approvedTree,'The isolated password-recovery product changed.');
 }
 
 function checkLogicalBackup(logical,recovery,env,issued,expiry){
@@ -69,7 +72,7 @@ export function checkApplicationProof(proof,env,now){
  assert.deepEqual(Object.keys(data??{}).sort(),gabe?['baselineImage','baselineSha','logical','profile','recovery','schemaDigest']:
   ['baselineImage','baselineSha','recovery','schemaDigest','snapshot']);
  assert.match(data.baselineSha,sha);assert.notEqual(data.baselineSha,proof.sha);
- if(gabe)assert.equal(data.baselineSha,gabeBaselineSha);
+ if(gabe)assert.ok(gabeProductByBaseline.has(data.baselineSha),'Unexpected password-recovery rollback source.');
  assert.ok(data.baselineImage.startsWith(imageRepository+'@'));
  assert.match(data.baselineImage.slice(imageRepository.length+1),imageDigest);
  assert.notEqual(data.baselineImage,env.KINGDOM_RELEASE_IMAGE_REFERENCE);
