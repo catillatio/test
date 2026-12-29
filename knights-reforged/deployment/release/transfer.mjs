@@ -77,38 +77,34 @@ export async function putLogicalFile(url,path,{signal,request=httpsRequest}={}){
   body.destroy();response?.destroy();task?.destroy();
  }
 }
-// Recheck the exact object without opening or sending a second archive body.
-// A provider or intermediary that accepts the body first cannot qualify.
-export async function confirmLogicalPrecondition(url,size,{signal,request=httpsRequest,onResult}={}){
+// Complete one conditional PUT with a fixed byte. After the required 412,
+// callers still verify the original object's length and checksum separately.
+export async function confirmLogicalDuplicate(url,{signal,request=httpsRequest,onStatus}={}){
  httpsOnly(url);
- const headers={...logicalPutHeaders(size),expect:'100-continue'};
+ const target=new URL(url);
+ assert.match(target.pathname,/^\/(?:[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\/)?kingdom-logical\/(?:[a-f0-9]{40}\/gh_[1-9][0-9]{0,15}_1_[a-f0-9]{32}\/realm\.dump\.age|conditional-probe\/[a-f0-9]{40}\/[1-9][0-9]{0,15}_[a-f0-9]{32}\.bin)$/);
+ assert.ok(!target.hash&&target.searchParams.get('X-Amz-SignedHeaders')?.split(';').includes('if-none-match'),
+  'Logical duplicate requires a signed overwrite condition.');
  const active=operationSignal(15000,signal);
  active.throwIfAborted();
- const result=await new Promise(resolve=>{
-  let settled=false,continued=false;
-  const finish=(outcome,statusCode=null)=>{
-   if(settled)return;
-   settled=true;
-   task.destroy();
-   resolve({outcome,statusCode,continued});
-  };
-  const task=request(url,{method:'PUT',agent:false,headers,signal:active},response=>{
-   const status=Number.isInteger(response.statusCode)&&response.statusCode>=200&&response.statusCode<=599?response.statusCode:null;
-   response.destroy();finish(status===412?'FINAL_412':'FINAL_OTHER',status);
+ let task,response;
+ try{
+  const status=await new Promise((resolve,reject)=>{
+   task=request(url,{method:'PUT',agent:false,headers:logicalPutHeaders(1),signal:active},result=>{
+    response=result;
+    const code=result.statusCode;
+    resolve(Number.isInteger(code)&&code>=200&&code<=599?code:null);
+   });
+   task.once('error',()=>reject(new Error('Logical duplicate PUT failed.')));
+   task.end('B');
   });
-  task.on('error',()=>finish(active.aborted?'ABORTED':'TRANSPORT'));
-  task.once('continue',()=>{continued=true;});
-  task.on('information',response=>{
-   if(response.statusCode===100)continued=true;
-   else finish('UNEXPECTED_INFORMATION');
-  });
-  // Deliberately no write() or end(). The nonzero Content-Length prevents a
-  // complete request without the body. An interim 100 never starts a send.
-  task.flushHeaders();
- });
- onResult?.(result);
- active.throwIfAborted();
- assert.equal(result.outcome,'FINAL_412','Recovery storage did not prove the conditional write without an archive body.');
+  active.throwIfAborted();
+  onStatus?.(status);
+  assert.equal(status,412,'Recovery storage did not enforce the exact logical conditional write.');
+  return status;
+ }finally{
+  response?.destroy();task?.destroy();
+ }
 }
 export async function putReport(url,report,{signal}={}){
  httpsOnly(url);

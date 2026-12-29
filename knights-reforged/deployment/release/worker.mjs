@@ -18,7 +18,7 @@ import {createDatabase} from '../../dist/db.js';
 import {validateDeploymentEnvironment} from '../environment.mjs';
 import {candidateDigest} from './candidate.mjs';
 import {backupDumpWindowMs,protocol,checkRequest,checkWorkerEnvironment,checkJobReport,logicalCiphertextLimitBytes,releaseBudget,reportDeadline,restoreWindowMs} from './protocol.mjs';
-import {fileDigest,putFile,putLogicalFile,confirmLogicalPrecondition,getFile,putReport} from './transfer.mjs';
+import {fileDigest,putFile,putLogicalFile,confirmLogicalDuplicate,getFile,putReport} from './transfer.mjs';
 import {captureCopyIdentity,registerVerifiedCopy} from './retention/observation.mjs';
 import {readRehearsalEpoch,readRehearsalState,readRehearsalCopy,reconcileRehearsalCopy} from './rehearsal-state.mjs';
 let gate='configuration';
@@ -423,12 +423,13 @@ async function verifyRealm(request,source,restore,budget){
   });
   await timePhase(gate,()=>logical?putLogicalFile(request.urls.backupPut,encrypted,{signal}):putFile(request.urls.backupPut,encrypted,{signal}));
   // Exercise exact-object precondition enforcement. Existing full rehearsals
-  // re-send the identical ciphertext. The bounded logical path sends headers
-  // only and stops unless it sees a final 412 before sending a body.
+  // re-send the identical ciphertext. The logical path completes one signed
+  // one-byte duplicate on the current job's temporary key, then checks the
+  // original ciphertext and plaintext independently before writing evidence.
   gate='conditional-write-enforcement';
   await timePhase(gate,async()=>{
-   if(logical)await confirmLogicalPrecondition(request.urls.backupPut,cipher.bytes,{signal,
-    onResult:result=>console.log('PRIVATE_LOGICAL_PRECONDITION: '+JSON.stringify(result))});
+   if(logical)await confirmLogicalDuplicate(request.urls.backupPut,{signal,
+    onStatus:status=>console.log('PRIVATE_LOGICAL_PRECONDITION: '+(status===null?'HTTP_OTHER':'HTTP_'+status))});
    else await putFile(request.urls.backupPut,encrypted,{verifyExisting:true,signal});
    await unlink(encrypted);
   });
