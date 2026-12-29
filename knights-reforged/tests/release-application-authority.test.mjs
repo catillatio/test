@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {createHash,generateKeyPairSync} from 'node:crypto';
 import {test} from 'node:test';
-import {applicationBackupQuery,applicationInputs,readApplicationBackup,readApplicationRecovery,readProtectedLogical} from '../deployment/release/application-authority.mjs';
+import {applicationBackupQuery,applicationInputs,checkCompatibleChange,readApplicationBackup,readApplicationRecovery,readCompatibleReview,readProtectedLogical} from '../deployment/release/application-authority.mjs';
 import {imageRepository} from '../deployment/release/image-policy.mjs';
+import {applicationProofProtocol,compatibleApplicationProfile} from '../deployment/release/application-policy.mjs';
+import {inspectApplicationChange} from '../deployment/release/application-change.mjs';
+import {signProof,verifyProof} from '../deployment/release/proof.mjs';
+import {proof,runtimeEnv} from './fixtures/release-image.mjs';
 
 const now=()=>Date.parse('2026-12-30T10:00:00.000Z');
 const uuid=n=>'00000000-0000-0000-0000-'+String(n).padStart(12,'0');
@@ -11,6 +15,7 @@ const recipient='age1'+'a'.repeat(58),runId='500',receiptRunId='300',receiptArti
 const snapshotId=uuid(7),volumeId=uuid(8),volumeInstanceId=uuid(9),postgresId=uuid(10);
 const settings={sha,projectId:uuid(1),environmentId:uuid(2),gameServiceId:uuid(3),sourceHost:'postgres.railway.internal',sourceDatabase:'railway'};
 const input={baselineSha,baselineImage:imageRepository+'@sha256:'+hex,schemaDigest:hex,receiptRunId,receiptArtifactId,snapshotId,volumeId,volumeInstanceId};
+const compatibleInput={...input,profile:compatibleApplicationProfile,baselineDeploymentId:uuid(12),changeDigest:hex,compatibilityDigest:hex,reviewCommentId:'411'};
 const env={GITHUB_REPOSITORY:'catillatio/test',GITHUB_REF:'refs/heads/release/production',GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_RUN_ID:runId,
  GITHUB_RUN_ATTEMPT:'1',GITHUB_ACTOR:'owner',GITHUB_TRIGGERING_ACTOR:'owner',KINGDOM_RELEASE_OWNER:'owner',GITHUB_SHA:sha,GH_TOKEN:'synthetic',
  KINGDOM_IMAGE_OPERATION:'image-release',KINGDOM_IMAGE_PROMOTE:'true',KINGDOM_IMAGE_EXCLUSIVE_WINDOW:'true',KINGDOM_REHEARSAL:'',
@@ -44,6 +49,55 @@ test('application-only dispatch is exclusive, owner-authorized, and binds a dige
  }
 });
 
+test('compatible dispatch binds an owner-reviewed exact ancestry and raw Git delta',async()=>{
+ const raw=Buffer.from(':100644 100644 '+sha+' '+baselineSha+' M\0knights-reforged/src/healing.ts\0');
+ const change=inspectApplicationChange(raw,baselineSha,sha);
+ const reviewed={...compatibleInput,changeDigest:change.digest};
+ const dispatch=extra=>applicationInputs({...env,KINGDOM_APPLICATION_ONLY:JSON.stringify(reviewed),...extra});
+ assert.deepEqual(dispatch(),reviewed);
+ assert.throws(()=>dispatch({KINGDOM_IMAGE_PROMOTE:'false'}));
+ assert.throws(()=>dispatch({KINGDOM_APPLICATION_ONLY:JSON.stringify({...reviewed,compatibilityDigest:'missing'})}));
+ const history=[];
+ const runCommand=async(name,args,options)=>{
+  assert.equal(name,'git');history.push(args[0]);
+  if(args[0]==='merge-base')assert.deepEqual(args,['merge-base','--is-ancestor',baselineSha,sha]);
+  else{
+   assert.equal(options.encoding,'buffer');assert.deepEqual(args.slice(-3),[baselineSha,sha,'--']);
+   return raw;
+  }
+ };
+ assert.deepEqual(await checkCompatibleChange(reviewed,sha,{runCommand}),change);
+ assert.deepEqual(history,['merge-base','diff']);
+ await assert.rejects(checkCompatibleChange({...reviewed,changeDigest:hex},sha,{runCommand}),/reviewed deployed-to-candidate diff changed/);
+ await assert.rejects(checkCompatibleChange(reviewed,sha,{runCommand:async()=>{throw Error('missing baseline');}}),/missing baseline/);
+});
+
+test('runtime review is the unedited owner-authored record for the exact image pair',async()=>{
+ const manifest='sha256:'+'9'.repeat(64),change={digest:hex,classification:'compatible',changedFiles:2};
+ const reviewEnv={...env,KINGDOM_IMAGE_MANIFEST_DIGEST:manifest};
+ const report={baselineSha,baselineImage:input.baselineImage,baselineDeploymentId:compatibleInput.baselineDeploymentId,candidateSha:sha,
+  candidateManifestDigest:manifest,changeDigest:change.digest,classification:change.classification,schemaDigest:hex,testReportSha256:hex,
+  results:{databaseContract:'unchanged',requests:'passed',rollback:'passed',bidirectionalPersistence:'passed',overlap:'passed'}};
+ const use=(edit=()=>{},review=report,declaredDigest)=>{
+  const body='KR_COMPATIBLE_RELEASE_V1\n'+JSON.stringify(review),created_at='2026-12-30T08:00:00Z';
+  const comment={id:411,issue_url:'https://api.github.com/repos/catillatio/test/issues/161',author_association:'OWNER',
+   user:{login:'owner',type:'User'},created_at,updated_at:created_at,body};
+  edit(comment);
+  const compatibilityDigest=declaredDigest??createHash('sha256').update(body).digest('hex');
+  return readCompatibleReview({...compatibleInput,compatibilityDigest},change,reviewEnv,{fetcher:async url=>{
+   assert.equal(url,'https://api.github.com/repos/catillatio/test/issues/comments/411');return Response.json(comment);
+  }});
+ };
+ assert.deepEqual(await use(),report);
+ for(const edit of [x=>{x.user.login='other';},x=>{x.updated_at='2026-12-30T08:01:00Z';},x=>{x.author_association='MEMBER';},
+  x=>{x.issue_url=x.issue_url.replace('catillatio','wrong');},x=>{x.body+=' ';}])await assert.rejects(use(edit));
+ await assert.rejects(use(undefined,report,hex),/reviewed evidence changed/);
+ for(const update of [{candidateSha:originalSha},{candidateManifestDigest:'sha256:'+hex},{schemaDigest:'f'.repeat(64)},
+  {results:{...report.results,bidirectionalPersistence:'unchanged'}},{results:{...report.results,overlap:'missing'}}]){
+  await assert.rejects(use(undefined,{...report,...update}));
+ }
+});
+
 function nativeBackup(){
  const volume={id:volumeInstanceId,volumeId,serviceId:postgresId,mountPath:'/var/lib/postgresql/data',isPendingDeletion:false};
  const snapshot={id:snapshotId,createdAt:'2026-12-30T09:45:00Z',expiresAt:'2027-01-04T09:45:00.000Z',referencedMB:23291};
@@ -67,6 +121,42 @@ test('native backup must be completed, fresh, retained, and exact to the mounted
   ({volume})=>{volume.id=uuid(12);},({volume})=>{volume.isPendingDeletion=true;}]){
   const fixture=nativeBackup();change(fixture);await assert.rejects(use(fixture));
  }
+});
+
+test('only the compatible profile reuses a scheduled snapshot from the preceding day',async()=>{
+ const {data,snapshot}=nativeBackup();
+ const use=(selected,clock=now)=>readApplicationBackup(selected,settings,env,{api:async()=>data,now:clock});
+ snapshot.createdAt='2026-12-29T10:00:00Z';
+ await assert.rejects(use(input),/freshness/);
+ assert.equal((await use(compatibleInput)).id,snapshotId);
+ await assert.rejects(use(compatibleInput,()=>now()+6*3600000+1),/freshness/);
+ snapshot.expiresAt='2027-01-02T09:59:59Z';
+ await assert.rejects(use(compatibleInput),/rollback window/);
+});
+
+test('only a fresh signed routine proof for the exact OCI image can reuse the recovery pair',()=>{
+ const nowMs=now(),at=ms=>new Date(nowMs+ms).toISOString(),hour=3600000;
+ const target={...runtimeEnv(),KINGDOM_RESTORE_TEST_DATABASE:'',KINGDOM_BACKUP_RECIPIENT:recipient,RAILWAY_DEPLOYMENT_ID:uuid(13)};
+ const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+ const signingKey=publicKey.export({type:'spki',format:'pem'});
+ const current=proof();
+ const release={...current,protocol:applicationProofProtocol,runId,issuedAt:at(0),expiresAt:at(60000),application:{
+  profile:compatibleApplicationProfile,direction:'forward',baselineSha,baselineImage:input.baselineImage,baselineDeploymentId:uuid(12),schemaDigest:hex,
+  change:{classification:'compatible',digest:hex,changedFiles:2},compatibilityDigest:hex,
+  rollback:{prepareRunId:'21',artifactId:'22',artifactDigest:'sha256:'+hex,candidateDigest:hex},
+  snapshot:{id:snapshotId,volumeId,volumeInstanceId,serviceId:postgresId,createdAt:at(-24*hour),expiresAt:at(4*24*hour)},
+  recovery:{archiveId:'23',archiveZipSha256:hex,authenticationArtifactId:'24',createdAt:at(-7*24*hour),preservationSha256:hex,
+   recipient,sourceClusterDigest:hex,sourceState:hex}}};
+ const verify=(value,live=target)=>verifyProof(signProof(value,privateKey),signingKey,live,current.candidateDigest,{now:nowMs,imageIdentity:current.image.candidate.identity});
+ assert.deepEqual(verify(release).application,release.application);
+ for(const edit of [a=>a.profile='unchecked',a=>a.baselineDeploymentId=target.RAILWAY_DEPLOYMENT_ID,
+  a=>a.snapshot.createdAt=at(-30*hour),a=>a.snapshot.expiresAt=at(72*hour),a=>a.recovery.createdAt=at(-8*24*hour),
+  a=>a.recovery.recipient='age1'+'b'.repeat(58),a=>a.change.classification='full',a=>delete a.compatibilityDigest,
+  a=>a.rollback.artifactId='unknown']){
+  const changed=structuredClone(release);edit(changed.application);assert.throws(()=>verify(changed));
+ }
+ assert.throws(()=>verify(release,{...target,KINGDOM_RESTORE_TEST_DATABASE:'not-allowed'}));
+ assert.throws(()=>verify(release,{...target,KINGDOM_RELEASE_IMAGE_DIGEST:'sha256:'+hex}));
 });
 
 const step=(name,conclusion='success')=>({name,status:'completed',conclusion});
@@ -127,7 +217,7 @@ function archiveEvidence(){
 }
 
 test('archive receipt admission authenticates the protected verifier and original restore without another archive download',async()=>{
- const use=fixture=>{
+ const use=(fixture,selected=input)=>{
   const {producer,original,producerJobs,originalJobs,receipt,artifact,archive}=fixture;
   const fetcher=async(url,options)=>{
    if(url===downloadUrl){assert.equal(options.headers,undefined);return new Response(archiveZip);}
@@ -152,7 +242,7 @@ test('archive receipt admission authenticates the protected verifier and origina
    assert.equal(args[0],'-p');assert.equal(args[2],'recovery-authentication.json');
    return JSON.stringify(receipt);
   };
-  return readApplicationRecovery(input,settings,env,{fetcher,runCommand,now});
+  return readApplicationRecovery(selected,settings,env,{fetcher,runCommand,now});
  };
  const positive=archiveEvidence();
  assert.deepEqual(await use(positive),positive.receipt);
@@ -161,5 +251,13 @@ test('archive receipt admission authenticates the protected verifier and origina
   ({archive})=>{archive.digest='sha256:'+'f'.repeat(64);},({receipt})=>{receipt.authentication.recipient='age1'+'b'.repeat(58);},
   ({receipt})=>{receipt.recovery.createdAt='2026-11-29T10:00:00.000Z';},({receipt})=>{receipt.recovery.sourceDatabase='alternate';}]){
   const fixture=archiveEvidence();change(fixture);await assert.rejects(use(fixture));
+ }
+ assert.deepEqual(await use(archiveEvidence(),compatibleInput),positive.receipt);
+ const stale=archiveEvidence();stale.receipt.recovery.createdAt='2026-12-22T09:59:59.999Z';
+ await assert.rejects(use(stale,compatibleInput),/original freshness window/);
+ assert.deepEqual(await use(stale),stale.receipt);
+ for(const expiredEntry of ['archive','artifact']){
+  const fixture=archiveEvidence();fixture[expiredEntry].expires_at='2027-01-02T09:59:59.999Z';
+  await assert.rejects(use(fixture,compatibleInput),/rollback retention window/);
  }
 });

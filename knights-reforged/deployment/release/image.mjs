@@ -126,10 +126,14 @@ export function checkArtifactMetadata(run,artifact,jobs,env){
  const prepare=jobs.jobs.filter(j=>j.name==='image-prepare');assert.equal(prepare.length,1);assert.equal(prepare[0].status,'completed');assert.equal(prepare[0].conclusion,'success');
  return {prepareRunId:String(run.id),prepareRunAttempt:String(run.run_attempt)};
 }
-export async function readImageArtifact(env,{fetcher=globalThis.fetch,runCommand=command,expectedCandidate}={}){
+export async function readImageArtifact(env,{fetcher=globalThis.fetch,runCommand=command,expectedCandidate,minRetainedUntil}={}){
  checkImageRequest({...env,KINGDOM_IMAGE_OPERATION:'image-release'});
  const get=path=>githubJson(path,env.GH_TOKEN,fetcher),run=await get('/actions/runs/'+env.KINGDOM_IMAGE_RUN_ID),artifact=await get('/actions/artifacts/'+env.KINGDOM_IMAGE_ARTIFACT_ID),jobs=await get('/actions/runs/'+env.KINGDOM_IMAGE_RUN_ID+'/jobs?per_page=100');
  const provenance=checkArtifactMetadata(run,artifact,jobs,env);
+ if(minRetainedUntil!==undefined){
+  assert.ok(Number.isFinite(minRetainedUntil)&&Date.parse(artifact.expires_at)>=minRetainedUntil,
+   'The image artifact does not cover the rollback retention window.');
+ }
  const response=await fetcher('https://api.github.com/repos/catillatio/test/actions/artifacts/'+env.KINGDOM_IMAGE_ARTIFACT_ID+'/zip',{headers:{authorization:'Bearer '+env.GH_TOKEN,accept:'application/vnd.github+json'},redirect:'manual',signal:AbortSignal.timeout(30000)});
  assert.ok([302,307].includes(response.status));const location=new URL(response.headers.get('location'));await response.body?.cancel();
  assert.equal(location.protocol,'https:');assert.ok(!location.username&&!location.password);

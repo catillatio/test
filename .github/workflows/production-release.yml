@@ -59,11 +59,11 @@ on:
         type: boolean
         default: false
       application_only:
-        description: 'Compatible image release. The Gabe profile takes one non-promoting logical backup. A separate promotion binds its protected run and artifact.'
+        description: 'Application release JSON. Compatible profile binds reviewed delta, tests, and existing scheduled recovery. Gabe retains separate backup and promotion.'
         type: string
         default: ''
       rollback_from:
-        description: 'Code rollback only. Exact successful Gabe deployment ID. Confirm that reset link issuance and redemption are quiescent before owner approval.'
+        description: 'Code rollback only. Exact Gabe deployment ID, or compatible rollback JSON with live deployment and scheduled recovery IDs.'
         type: string
         default: ''
 permissions:
@@ -79,9 +79,13 @@ jobs:
       contents: read
       actions: read
       deployments: read
+      issues: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: {persist-credentials: false}
+        with:
+          persist-credentials: false
+          filter: blob:none
+          fetch-depth: ${{ inputs.application_only != '' && '0' || '1' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: {node-version: '24.22.0'}
       - name: Verify protected branch, owner approval rule and successful exact-commit checks
@@ -166,12 +170,22 @@ jobs:
         if: inputs.application_only != ''
         run: |
           node --input-type=module <<'JS'
-          import {applicationInputs} from './knights-reforged/deployment/release/application-authority.mjs';
-          try { applicationInputs(process.env); }
+          import {applicationInputs,checkCompatibleChange,readCompatibleReview} from './knights-reforged/deployment/release/application-authority.mjs';
+          import {compatibleApplicationProfile} from './knights-reforged/deployment/release/application-policy.mjs';
+          try {
+            const input=applicationInputs(process.env);
+            if(input.profile===compatibleApplicationProfile){
+              const change=await checkCompatibleChange(input,process.env.GITHUB_SHA);
+              await readCompatibleReview(input,change,process.env);
+              console.log('APPLICATION_RELEASE_REVIEW: '+JSON.stringify({...change,reviewCommentId:input.reviewCommentId,compatibilityDigest:input.compatibilityDigest}));
+            }
+          }
           catch { console.error('APPLICATION_RELEASE_INPUT: FAIL'); process.exitCode = 1; }
           JS
         env:
+          GH_TOKEN: ${{ github.token }}
           KINGDOM_APPLICATION_ONLY: ${{ inputs.application_only }}
+          KINGDOM_IMAGE_MANIFEST_DIGEST: ${{ inputs.image_manifest_digest }}
           KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
           KINGDOM_IMAGE_PROMOTE: ${{ inputs.promote }}
           KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS: ${{ inputs.image_install_registry_credentials }}
@@ -345,7 +359,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false, ref: '${{ github.sha }}'}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with: {node-version: '24.22.0'}
+        with:
+          node-version: '24.22.0'
+          cache: npm
+          cache-dependency-path: knights-reforged/package-lock.json
       - name: Authorize image publication inside the protected production environment
         run: node deployment/release/image.mjs validate-request
         env:
@@ -391,6 +408,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      issues: read
     env:
       KINGDOM_RELEASE_ENABLED: ${{ vars.KINGDOM_RELEASE_ENABLED }}
       KINGDOM_RAILWAY_AUTODEPLOY_DISABLED: ${{ vars.KINGDOM_RAILWAY_AUTODEPLOY_DISABLED }}
@@ -426,15 +444,22 @@ jobs:
       KINGDOM_APPLICATION_ONLY: ${{ inputs.application_only }}
       KINGDOM_EXPECTED_RECIPIENT: ${{ inputs.expected_recipient }}
       KINGDOM_GABE_ROLLBACK_DEPLOYMENT: ${{ vars.KINGDOM_GABE_ROLLBACK_DEPLOYMENT }}
+      KINGDOM_COMPATIBLE_RELEASE_ENABLED: ${{ vars.KINGDOM_COMPATIBLE_RELEASE_ENABLED }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         timeout-minutes: 3
         with:
           persist-credentials: false
+          filter: blob:none
           fetch-depth: ${{ inputs.application_only != '' && '0' || '1' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         timeout-minutes: 2
-        with: {node-version: '24.22.0'}
+        with:
+          node-version: '24.22.0'
+          cache: npm
+          cache-dependency-path: |
+            knights-reforged/package-lock.json
+            knights-reforged/deployment/release/package-lock.json
       - name: Authorize image release inside the protected production environment
         timeout-minutes: 1
         if: inputs.operation == 'image-release'
@@ -451,10 +476,14 @@ jobs:
           echo "$RUNNER_TEMP/railway-cli" >> "$GITHUB_PATH"
       - name: Build exact candidate with locked compiler
         timeout-minutes: 5
+        env:
+          KR_APPLICATION_PROFILE: ${{ inputs.application_only != '' && fromJSON(inputs.application_only).profile || '' }}
         run: |
           npm ci --include=dev --no-audit --no-fund --prefix knights-reforged
           npm run build --prefix knights-reforged
-          npm prune --omit=dev --no-audit --no-fund --prefix knights-reforged
+          if [ "$KR_APPLICATION_PROFILE" != compatible-application-v1 ]; then
+            npm prune --omit=dev --no-audit --no-fund --prefix knights-reforged
+          fi
           npm ci --ignore-scripts --no-audit --no-fund --prefix knights-reforged/deployment/release
       # These read-only checks precede the first backup/restore request. A bad
       # registry, artifact or target therefore cannot consume a recovery copy.

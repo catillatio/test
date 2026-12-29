@@ -8,7 +8,7 @@ import {imageDigest,imageRepository} from './image-policy.mjs';
 import {boundedBody,command} from './image.mjs';
 import {archiveDownloadURL,selectRecoveryArchive} from './rehearsal.mjs';
 import {railwayClient} from './registrar-config.mjs';
-import {gabeRecoveryProfile,recoveryMaxAgeMs,snapshotMaxAgeMs,snapshotMinRemainingMs} from './application-policy.mjs';
+import {applicationAdmissionMs,compatibleApplicationProfile,gabeRecoveryProfile,recoveryAgeFor,snapshotAgeFor,snapshotMinRemainingMs} from './application-policy.mjs';
 
 const repository='catillatio/test',branch='release/production';
 const artifactLimit=65536,receiptEntry='recovery-authentication.json';
@@ -41,6 +41,7 @@ export function applicationInputs(env){
  const input=JSON.parse(raw);
  const common=['baselineSha','baselineImage','schemaDigest','receiptRunId','receiptArtifactId'];
  const promoting=env.KINGDOM_IMAGE_PROMOTE==='true';
+ const snapshot=['snapshotId','volumeId','volumeInstanceId'];
  if(input.profile===gabeRecoveryProfile){
   keys(input,[...common,'profile',...(promoting?['logical']:[])]);
   if(promoting){
@@ -49,9 +50,15 @@ export function applicationInputs(env){
    assert.notEqual(input.logical.runId,env.GITHUB_RUN_ID);
    assert.match(input.logical.artifactDigest??'',imageDigest);
   }
+ }else if(input.profile===compatibleApplicationProfile){
+  assert.ok(promoting,'Compatible application admission cannot create recovery points.');
+  keys(input,[...common,...snapshot,'profile','baselineDeploymentId','changeDigest','compatibilityDigest','reviewCommentId']);
+  assert.match(input.baselineDeploymentId??'',uuid);
+  assert.ok(matchesId(input.reviewCommentId));
+  for(const field of ['changeDigest','compatibilityDigest'])assert.match(input[field]??'',digest);
  }else{
   assert.ok(promoting,'A non-promoting application dispatch is only for the isolated logical backup.');
-  keys(input,[...common,'snapshotId','volumeId','volumeInstanceId']);
+  keys(input,[...common,...snapshot]);
  }
  assert.match(input.baselineSha,sha);assert.match(input.schemaDigest,digest);
  const prefix=imageRepository+'@';
@@ -59,8 +66,20 @@ export function applicationInputs(env){
  assert.match(input.baselineImage.slice(prefix.length),imageDigest);
  assert.ok(matchesId(input.receiptRunId)&&matchesId(input.receiptArtifactId));
  assert.notEqual(input.receiptRunId,env.GITHUB_RUN_ID);
- if(input.profile===undefined)for(const value of [input.snapshotId,input.volumeId,input.volumeInstanceId])assert.match(value,uuid);
+ if(input.profile!==gabeRecoveryProfile)for(const field of snapshot)assert.match(input[field],uuid);
  return input;
+}
+
+export async function checkCompatibleChange(input,candidateSha,{runCommand=command}={}){
+ assert.equal(input.profile,compatibleApplicationProfile);
+ const {inspectApplicationChange}=await import('./application-change.mjs');
+ assert.match(candidateSha??'',sha);assert.match(input.baselineSha??'',sha);
+ await runCommand('git',['merge-base','--is-ancestor',input.baselineSha,candidateSha]);
+ const raw=await runCommand('git',['diff','--raw','-z','--no-abbrev','--no-renames','--no-ext-diff','--no-textconv','--no-relative','--ignore-submodules=none',input.baselineSha,candidateSha,'--'],
+  {trim:false,encoding:'buffer',maxBuffer:1024*1024});
+ const change=inspectApplicationChange(raw,input.baselineSha,candidateSha);
+ assert.equal(change.digest,input.changeDigest,'The owner-reviewed deployed-to-candidate diff changed.');
+ return change;
 }
 
 export const applicationBackupQuery=`query KingdomApplicationBackup($projectId:String!,$environmentId:String!,$serviceId:String!,$volumeInstanceId:String!){
@@ -90,7 +109,7 @@ export async function readApplicationBackup(input,settings,env,{api=railwayClien
  const snapshot=snapshots[0];
  assert.ok(Number.isFinite(snapshot.referencedMB)&&snapshot.referencedMB>0);
  const createdAt=timestamp(snapshot.createdAt),expiresAt=timestamp(snapshot.expiresAt),observed=now();
- assert.ok(createdAt<=observed&&observed-createdAt<=snapshotMaxAgeMs,'The native backup is outside the release freshness window.');
+ assert.ok(createdAt<=observed&&observed-createdAt<=snapshotAgeFor(input.profile),'The native backup is outside the release freshness window.');
  assert.ok(expiresAt>=observed+snapshotMinRemainingMs,'The native backup does not cover the rollback window.');
  return {id:snapshot.id,volumeId:volume.volumeId,volumeInstanceId:volume.id,serviceId,
   createdAt:new Date(createdAt).toISOString(),expiresAt:new Date(expiresAt).toISOString()};
@@ -103,6 +122,33 @@ async function githubJson(env,path,fetcher){
   headers:{authorization:'Bearer '+env.GH_TOKEN,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}});
  assert.equal(response.status,200,'Authenticated recovery evidence is unavailable.');
  return JSON.parse((await boundedBody(response)).toString('utf8'));
+}
+
+export async function readCompatibleReview(input,change,env,{fetcher=globalThis.fetch}={}){
+ assert.equal(input.profile,compatibleApplicationProfile);
+ assert.ok(matchesId(input.reviewCommentId));
+ const owner=env.KINGDOM_RELEASE_OWNER?.toLowerCase();assert.match(owner??'',/^[a-z0-9-]{1,39}$/);
+ const comment=await githubJson(env,'/issues/comments/'+input.reviewCommentId,fetcher);
+ assert.equal(String(comment.id),input.reviewCommentId);
+ assert.match(comment.issue_url??'',/^https:\/\/api\.github\.com\/repos\/catillatio\/test\/issues\/[1-9][0-9]*$/);
+ assert.equal(comment.user?.type,'User');
+ assert.equal(comment.user.login?.toLowerCase(),owner);
+ assert.equal(comment.author_association,'OWNER');
+ assert.equal(timestamp(comment.created_at),timestamp(comment.updated_at),'Use a new owner review for changed evidence.');
+ const prefix='KR_COMPATIBLE_RELEASE_V1\n',body=comment.body;
+ assert.ok(typeof body==='string'&&body.length<=4096&&body.startsWith(prefix));
+ assert.equal(createHash('sha256').update(body).digest('hex'),input.compatibilityDigest,'The owner-reviewed evidence changed.');
+ const report=JSON.parse(body.slice(prefix.length));
+ const expected={baselineSha:input.baselineSha,baselineImage:input.baselineImage,baselineDeploymentId:input.baselineDeploymentId,
+  candidateSha:env.GITHUB_SHA,candidateManifestDigest:env.KINGDOM_IMAGE_MANIFEST_DIGEST,changeDigest:change.digest,classification:change.classification};
+ assert.match(expected.candidateSha??'',sha);assert.match(expected.candidateManifestDigest??'',imageDigest);
+ keys(report,[...Object.keys(expected),'schemaDigest','testReportSha256','results']);
+ for(const [field,value] of Object.entries(expected))assert.equal(report[field],value,'The review is for a different release pair.');
+ assert.equal(report.schemaDigest,input.schemaDigest);assert.match(report.testReportSha256??'',digest);
+ const runtimeResult=change.classification==='compatible'?'passed':'unchanged';
+ assert.deepEqual(report.results,{databaseContract:'unchanged',requests:'passed',rollback:'passed',
+  bidirectionalPersistence:runtimeResult,overlap:runtimeResult});
+ return report;
 }
 
 function checkReceiptProducer(input,run,attempt,artifact,jobs,now){
@@ -145,7 +191,7 @@ function checkReceiptProducer(input,run,attempt,artifact,jobs,now){
  for(const name of ['release','image-prepare','registrar-config'])job(name,'skipped');
 }
 
-function checkRecoveryReceipt(receipt,settings,env,now){
+function checkRecoveryReceipt(receipt,settings,env,now,profile){
  keys(receipt,['protocol','runId','attempt','artifactId','authentication','recovery']);
  assert.equal(receipt.protocol,'kingdom-recovery-archive-authentication-v1');
  const {runId,attempt,artifactId,authentication,recovery}=receipt;
@@ -161,7 +207,7 @@ function checkRecoveryReceipt(receipt,settings,env,now){
  for(const field of ['projectId','environmentId','gameServiceId','sourceHost','sourceDatabase'])assert.equal(recovery[field],settings[field]);
  for(const field of ['sourceClusterDigest','sourceState','preservationSha256'])assert.match(recovery[field],digest);
  const createdAt=timestamp(recovery.createdAt);
- assert.ok(createdAt<=now&&now-createdAt<=recoveryMaxAgeMs,'Independent restore evidence is outside its original freshness window.');
+ assert.ok(createdAt<=now&&now-createdAt<=recoveryAgeFor(profile),'Independent restore evidence is outside its original freshness window.');
 }
 
 export async function readApplicationRecovery(input,settings,env,{fetcher=globalThis.fetch,now=Date.now,runCommand=command}={}){
@@ -183,7 +229,7 @@ export async function readApplicationRecovery(input,settings,env,{fetcher=global
   assert.equal(await runCommand('unzip',['-Z1',path],options),receiptEntry);
   receipt=JSON.parse(await runCommand('unzip',['-p',path,receiptEntry],options));
  }finally{await rm(folder,{recursive:true,force:true});}
- checkRecoveryReceipt(receipt,settings,env,now());
+ checkRecoveryReceipt(receipt,settings,env,now(),input.profile);
  // Revalidate the exact original restore and immutable archive without fetching
  // the large ZIP again. Only the protected verifier vouches for its decryption.
  const {runId,attempt:originalAttempt,artifactId,authentication}=receipt;
@@ -193,6 +239,13 @@ export async function readApplicationRecovery(input,settings,env,{fetcher=global
  assert.equal(original.recovery.digest,'sha256:'+authentication.artifactZipSha256);
  assert.equal(original.recovery.bytes,authentication.zipBytes);
  assert.ok(timestamp(original.artifact.expires_at)>now());
+ if(input.profile===compatibleApplicationProfile){
+  // The receipt is small, but the original marked-success archive must still
+  // survive the rollback window. A reissued verifier receipt cannot refresh it.
+  const keepUntil=now()+applicationAdmissionMs+snapshotMinRemainingMs;
+  assert.ok(timestamp(original.artifact.expires_at)>=keepUntil&&timestamp(artifact.expires_at)>=keepUntil,
+   'Independent recovery evidence does not cover the rollback retention window.');
+ }
  return receipt;
 }
 

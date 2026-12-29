@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import {createHash,generateKeyPairSync,sign} from 'node:crypto';
 import {test} from 'node:test';
 import {gunzipSync} from 'node:zlib';
-import {imagePolicy,imageRepository} from '../deployment/release/image-policy.mjs';
+import {applicationProofProtocol,compatibleApplicationProfile,imageRollbackPin} from '../deployment/release/application-policy.mjs';
+import {definitionDigest,imagePolicy,imageRepository} from '../deployment/release/image-policy.mjs';
+import {verifyProof} from '../deployment/release/proof.mjs';
 import {prepareRollbackCommand} from '../deployment/release/rollback-command.mjs';
 import {assertNoActiveRecovery,rollbackReadOnlyDatabase} from '../deployment/release/rollback-guard.mjs';
 import {codeRollbackProtocol,qualifiedRollbackTarget,rollbackCandidateDigest,rollbackImageReference,rollbackSourceSha,verifyRollbackProof} from '../deployment/release/rollback-proof.mjs';
-import {rollbackInputs} from '../deployment/release/code-rollback.mjs';
+import {compatibleRollbackApplication,readRollbackOrigin,rollbackInputs} from '../deployment/release/code-rollback.mjs';
+import {approval} from './fixtures/release-image.mjs';
 
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
 const now=Date.parse('2026-12-30T10:00:00Z');
@@ -35,12 +38,61 @@ test('code rollback dispatch requires a new owner request with an exclusive exac
  for(const change of [{GITHUB_RUN_ATTEMPT:'2'},{GITHUB_TRIGGERING_ACTOR:'other'},{KINGDOM_ROLLBACK_FROM:'latest'},
   {KINGDOM_IMAGE_PROMOTE:'true'},{KINGDOM_IMAGE_EXCLUSIVE_WINDOW:'false'},{KINGDOM_IMAGE_RUN_ID:'500'},
   {KINGDOM_APPLICATION_ONLY:'{}'},{KINGDOM_REHEARSAL:'{}'}])assert.throws(()=>rollbackInputs({...input,...change}));
+ const scheduled={deploymentId:id(5),snapshotId:id(7),volumeId:id(8),volumeInstanceId:id(9),receiptRunId:'505',receiptArtifactId:'506'};
+ assert.deepEqual(rollbackInputs({...input,KINGDOM_ROLLBACK_FROM:JSON.stringify(scheduled)}),scheduled);
+ for(const change of [{snapshotId:'latest'},{receiptArtifactId:506},{receiptRunId:'501'},{target:id(6)}]){
+  assert.throws(()=>rollbackInputs({...input,GITHUB_RUN_ID:'501',KINGDOM_ROLLBACK_FROM:JSON.stringify({...scheduled,...change})}));
+ }
 });
 
 function signed(value){
  const bytes=Buffer.from(JSON.stringify(value));
  return Buffer.from(JSON.stringify({payload:bytes.toString('base64url'),signature:sign(null,bytes,privateKey).toString('base64url')})).toString('base64url');
 }
+
+test('a later protected head can roll back only the signed forward pair with matching scheduled recovery',()=>{
+ const image=approval(),before=structuredClone(image),recipient='age1'+'a'.repeat(58);
+ before.candidate.sha='f'.repeat(40);before.candidate.identity.sha=before.candidate.sha;
+ before.candidate.manifestDigest='sha256:'+'1'.repeat(64);before.candidate.reference=imageRepository+'@'+before.candidate.manifestDigest;
+ before.candidate.prepareRunId='201';before.definitionDigest=definitionDigest(before.candidate);before.artifactId='202';
+ const snapshot={id:id(7),volumeId:id(8),volumeInstanceId:id(9),serviceId:id(6),createdAt:date(-26*3600_000),expiresAt:date(4*86400_000)};
+ const recovery={archiveId:'601',archiveZipSha256:'2'.repeat(64),authenticationArtifactId:'602',recipient,
+  createdAt:date(-2*86400_000),sourceState:'3'.repeat(64),sourceClusterDigest:'4'.repeat(64),preservationSha256:'5'.repeat(64)};
+ const application={profile:compatibleApplicationProfile,direction:'forward',baselineDeploymentId:id(10),baselineSha:before.candidate.sha,
+  baselineImage:before.candidate.reference,schemaDigest:fingerprint,snapshot,recovery,rollback:imageRollbackPin(before),
+  change:{classification:'compatible',digest:'6'.repeat(64),changedFiles:2},compatibilityDigest:'7'.repeat(64)};
+ const {repository,branch,approvalEnvironment,projectId,environmentId,gameServiceId,sourceHost,sourceDatabase,origin}=proof;
+ const forward={protocol:applicationProofProtocol,runId:'650',repository,branch,approvalEnvironment,projectId,environmentId,gameServiceId,sourceHost,sourceDatabase,origin,
+  sha:image.candidate.sha,candidateDigest:image.candidate.candidateDigest,issuedAt:date(-60_000),expiresAt:date(60_000),image,application};
+ const request={deploymentId:id(5)},settings={projectId,environmentId,gameServiceId,sourceHost,sourceDatabase,origin};
+ const rollbackEnv={...env,KINGDOM_BACKUP_RECIPIENT:recipient,GITHUB_SHA:'e'.repeat(40)};
+ const running=given=>({baseline:JSON.stringify({activeDeployments:[{id:request.deploymentId}]}),source:{image:image.candidate.reference},
+  releaseVariables:Object.fromEntries(Object.entries({KINGDOM_RELEASE_SHA:image.candidate.sha,KINGDOM_RELEASE_ARTIFACT_KIND:'oci-image-v1',
+   KINGDOM_RESTORE_TEST_DATABASE:'',KINGDOM_RELEASE_IMAGE_REFERENCE:image.candidate.reference,KINGDOM_RELEASE_IMAGE_DIGEST:image.candidate.manifestDigest,
+   KINGDOM_RELEASE_BACKUP_PROOF:signed(given)}).map(([key,value])=>[key,{value}]))});
+ const observed=readRollbackOrigin(running(forward),request,settings,rollbackEnv);
+ assert.deepEqual(observed.target,{sourceSha:before.candidate.sha,imageReference:before.candidate.reference,prepareRunId:'201',
+  imageArtifactId:before.artifactId,artifactZipDigest:before.artifactDigest,candidateDigest:before.candidate.candidateDigest});
+ assert.throws(()=>readRollbackOrigin(running(forward),{deploymentId:id(11)},settings,rollbackEnv));
+ assert.throws(()=>readRollbackOrigin(running({...forward,application:{...application,direction:'rollback'}}),request,settings,rollbackEnv),/forward/);
+ assert.throws(()=>readRollbackOrigin(running(forward),request,{...settings,sourceDatabase:'other'},rollbackEnv));
+ const freshSnapshot={...snapshot,id:id(12),createdAt:date(-2*3600_000)};
+ const receipt={artifactId:recovery.archiveId,authentication:{artifactZipSha256:recovery.archiveZipSha256,recipient},
+  recovery:{...recovery,createdAt:date(-86400_000)}};
+ const reverse=compatibleRollbackApplication(observed,freshSnapshot,receipt,'603');
+ assert.deepEqual(reverse,{...application,direction:'rollback',baselineDeploymentId:id(5),baselineSha:image.candidate.sha,
+  baselineImage:image.candidate.reference,snapshot:freshSnapshot,rollback:imageRollbackPin(image),
+  recovery:{...recovery,createdAt:receipt.recovery.createdAt,authenticationArtifactId:'603'}});
+ assert.throws(()=>compatibleRollbackApplication(observed,freshSnapshot,{...receipt,recovery:{...receipt.recovery,sourceState:'8'.repeat(64)}},'603'),/epoch/);
+ assert.throws(()=>compatibleRollbackApplication(observed,freshSnapshot,{...receipt,authentication:{...receipt.authentication,recipient:'age1'+'b'.repeat(58)}},'603'),/recipient/);
+ const issued={...forward,sha:before.candidate.sha,candidateDigest:before.candidate.candidateDigest,image:before,application:reverse};
+ const priorEnv={...rollbackEnv,KINGDOM_RELEASE_SHA:issued.sha,KINGDOM_RELEASE_IMAGE_REFERENCE:before.candidate.reference,
+  KINGDOM_RELEASE_IMAGE_DIGEST:before.candidate.manifestDigest};
+ assert.deepEqual(verifyProof(signed(issued),env.KINGDOM_RELEASE_VERIFY_KEY,priorEnv,issued.candidateDigest,
+  {now,imageIdentity:before.candidate.identity}),issued);
+ assert.throws(()=>verifyProof(signed(issued),env.KINGDOM_RELEASE_VERIFY_KEY,priorEnv,issued.candidateDigest,
+  {now:now+60_000,imageIdentity:before.candidate.identity}));
+});
 
 test('only fresh separately signed rollback evidence binds the exact old image, guard and target',()=>{
  const encoded=signed(proof);

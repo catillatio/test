@@ -1,11 +1,14 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import {generateKeyPairSync} from 'node:crypto';
+import {createHash,generateKeyPairSync} from 'node:crypto';
 import {mkdtempSync,writeFileSync,readFileSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
+import {inspectApplicationChange} from '../deployment/release/application-change.mjs';
+import {compatibleApplicationProfile} from '../deployment/release/application-policy.mjs';
+import {imageRepository} from '../deployment/release/image-policy.mjs';
 
 const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).repeat(4)+'-4'+String(i+1).repeat(3)+'-8'+String(i+1).repeat(3)+'-'+String(i+1).repeat(12));
 const keys=generateKeyPairSync('ed25519');
@@ -110,6 +113,48 @@ test('complete controller image path signs v3 only after retained recovery, then
  assert.ok(r.trace.indexOf('image_deploy')<r.trace.indexOf('game_health'));assert.ok(r.trace.indexOf('game_health')<r.trace.indexOf('image_identity'));
  assert.ok(r.trace.includes('worker_completion')&&r.trace.includes('game_login'));assert.equal(r.trace.filter(x=>x==='image_deploy').length,1);
  assert.ok(!r.trace.includes('game_upload')&&!r.trace.includes('game_stage'));assert.doesNotMatch(r.stdout,/synthetic-private|signature=|private\.invalid/);
+});
+
+function routineEnvironment(){
+ const baselineSha='f'.repeat(40),baselineImage=imageRepository+'@sha256:'+'1'.repeat(64),baselineDeploymentId='99999999-9999-4999-8999-999999999999';
+ const raw=Buffer.from(`:100644 100644 ${'1'.repeat(40)} ${'2'.repeat(40)} M\0knights-reforged/src/healing.ts\0`);
+ const change=inspectApplicationChange(raw,baselineSha,env.GITHUB_SHA),schemaDigest='3'.repeat(64);
+ const review='KR_COMPATIBLE_RELEASE_V1\n'+JSON.stringify({baselineSha,baselineImage,baselineDeploymentId,candidateSha:env.GITHUB_SHA,
+  candidateManifestDigest:imageEnv.KINGDOM_IMAGE_MANIFEST_DIGEST,changeDigest:change.digest,classification:change.classification,schemaDigest,
+  testReportSha256:'6'.repeat(64),results:{databaseContract:'unchanged',requests:'passed',rollback:'passed',bidirectionalPersistence:'passed',overlap:'passed'}});
+ return {...imageEnv,GITHUB_REPOSITORY:'catillatio/test',GITHUB_ACTOR:'owner',GITHUB_TRIGGERING_ACTOR:'owner',GH_TOKEN:'synthetic-read-token',
+  KINGDOM_IMAGE_OPERATION:'image-release',KINGDOM_IMAGE_PROMOTE:'true',KINGDOM_RELEASE_OWNER:'owner',KINGDOM_COMPATIBLE_RELEASE_ENABLED:'true',
+  KINGDOM_IMAGE_REGISTRY_READ_TOKEN:'synthetic-registry-token',KINGDOM_BACKUP_KEY_VERIFIED:undefined,KINGDOM_RECOVERY_ARTIFACT_ID:undefined,
+  FIXTURE_APPLICATION_DIFF:raw.toString('base64'),FIXTURE_APPLICATION_REVIEW:review,
+  KINGDOM_APPLICATION_ONLY:JSON.stringify({profile:compatibleApplicationProfile,baselineSha,baselineImage,baselineDeploymentId,schemaDigest,
+   changeDigest:change.digest,compatibilityDigest:createHash('sha256').update(review).digest('hex'),reviewCommentId:'301',
+   receiptRunId:'302',receiptArtifactId:'304',snapshotId:ids[0],volumeId:ids[1],volumeInstanceId:ids[2]})};
+}
+
+test('routine controller signs the exact application proof and reauthenticates recovery and review before launch',()=>{
+ const result=run('image_routine_success','application',routineEnvironment());
+ assert.equal(result.status,0,result.stderr);
+ assert.equal(result.stderr,'');
+ assert.deepEqual(result.trace,[
+  'read_image_candidate','read_image_target','registry_visibility','registry_manifest','image_preflight',
+  'baseline_image_identity','baseline_health','application_ancestry','application_diff','compatibility_review','rollback_artifact',
+  'image_authenticate','protected_head','recovery_evidence','scheduled_snapshot','proof','image_deploy',
+  'protected_head','scheduled_snapshot','compatibility_review','recovery_evidence','image_staged',
+  'protected_head','scheduled_snapshot','compatibility_review','recovery_evidence','image_launched',
+  'game_status','game_health','image_identity','game_login','manifest',
+ ]);
+ assert.doesNotMatch(result.stdout,/synthetic-|signature=|private\.invalid/);
+});
+
+test('routine controller cannot launch or start recovery work if evidence changes',()=>{
+ for(const mode of ['image_routine_recovery_drift','image_routine_review_drift']){
+  const result=run(mode,'application',routineEnvironment());
+  assert.equal(result.status,1,result.stderr);
+  assert.equal(result.stderr,'GAME_IMAGE_DEPLOYMENT: FAIL\n'+generic);
+  assert.equal(result.trace.includes('image_staged'),mode==='image_routine_review_drift');
+  assert.ok(result.trace.includes('proof')&&result.trace.includes('scheduled_snapshot'));
+  assert.ok(!result.trace.some(event=>['image_launched','game_login','stage','bundle','download','store_close'].includes(event)));
+ }
 });
 
 

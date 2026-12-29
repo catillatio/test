@@ -17,9 +17,11 @@ const approval=await requireReleaseProof();
 const config=loadConfig(); // Validate private Railway target before connecting.
 if(approval?.application){
   const {assertApplicationState}=await import('./release/application-state.mjs');
+  const {compatibleApplicationProfile,gabeRecoveryProfile}=await import('./release/application-policy.mjs');
   const db=createDatabase(config.databaseUrl);
-  const safetyTimer=approval.application.profile==='gabe-recovery-v1'?setTimeout(()=>{
-    console.error('The bounded read-only password-recovery pre-deploy check timed out.');process.exit(1);
+  const bounded=[gabeRecoveryProfile,compatibleApplicationProfile].includes(approval.application.profile);
+  const safetyTimer=bounded?setTimeout(()=>{
+    console.error('The bounded read-only application pre-deploy check timed out.');process.exit(1);
   },45_000):undefined;
   try{
     await assertApplicationState(db,process.env,{schemaDigest:approval.application.schemaDigest,sourceState:approval.application.recovery.sourceState});

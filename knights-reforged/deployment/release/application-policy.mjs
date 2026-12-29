@@ -9,6 +9,11 @@ export const snapshotMinRemainingMs=72*60*60_000;
 export const recoveryMaxAgeMs=30*24*60*60_000;
 export const applicationAdmissionMs=10*60_000;
 export const gabeRecoveryProfile='gabe-recovery-v1';
+export const compatibleApplicationProfile='compatible-application-v1';
+const routineSnapshotAgeMs=30*60*60_000;
+const routineRecoveryAgeMs=8*24*60*60_000;
+export const snapshotAgeFor=profile=>profile===compatibleApplicationProfile?routineSnapshotAgeMs:snapshotMaxAgeMs;
+export const recoveryAgeFor=profile=>profile===compatibleApplicationProfile?routineRecoveryAgeMs:recoveryMaxAgeMs;
 export const gabeProductPaths=Object.freeze(['knights-reforged/src','knights-reforged/views','knights-reforged/public',
  'knights-reforged/migrations','knights-reforged/rulesets','knights-reforged/package.json','knights-reforged/package-lock.json','knights-reforged/tsconfig.json']);
 // Each reviewed rollback source admits only its exact successor product tree.
@@ -66,10 +71,17 @@ function checkLogicalBackup(logical,recovery,env,issued,expiry){
  return taken;
 }
 
+export function imageRollbackPin(approval){
+ return {prepareRunId:approval.candidate.prepareRunId,artifactId:approval.artifactId,
+  artifactDigest:approval.artifactDigest,candidateDigest:approval.candidate.candidateDigest};
+}
+
 export function checkApplicationProof(proof,env,now){
  const data=proof.application;
  const gabe=data?.profile===gabeRecoveryProfile;
+ const routine=data?.profile===compatibleApplicationProfile;
  assert.deepEqual(Object.keys(data??{}).sort(),gabe?['baselineImage','baselineSha','logical','profile','recovery','schemaDigest']:
+  routine?['baselineDeploymentId','baselineImage','baselineSha','change','compatibilityDigest','direction','profile','recovery','rollback','schemaDigest','snapshot']:
   ['baselineImage','baselineSha','recovery','schemaDigest','snapshot']);
  assert.match(data.baselineSha,sha);assert.notEqual(data.baselineSha,proof.sha);
  if(gabe)assert.ok(gabeProductByBaseline.has(data.baselineSha),'Unexpected password-recovery rollback source.');
@@ -78,6 +90,25 @@ export function checkApplicationProof(proof,env,now){
  assert.notEqual(data.baselineImage,env.KINGDOM_RELEASE_IMAGE_REFERENCE);
  assert.match(data.schemaDigest,digest);
  const {snapshot,recovery}=data;
+ if(routine){
+  assert.match(proof.runId??'',artifactId);
+  assert.match(data.baselineDeploymentId??'',uuid);
+  if(env.RAILWAY_DEPLOYMENT_ID!==undefined)assert.notEqual(data.baselineDeploymentId,env.RAILWAY_DEPLOYMENT_ID);
+  assert.ok(['forward','rollback'].includes(data.direction));
+  assert.deepEqual(Object.keys(data.change??{}).sort(),['changedFiles','classification','digest']);
+  assert.match(data.change.digest??'',digest);
+  assert.ok(['presentation','compatible'].includes(data.change.classification));
+  assert.ok(Number.isSafeInteger(data.change.changedFiles)&&data.change.changedFiles>0);
+  assert.match(data.compatibilityDigest??'',digest);
+  assert.deepEqual(Object.keys(data.rollback??{}).sort(),['artifactDigest','artifactId','candidateDigest','prepareRunId']);
+  for(const key of ['artifactId','prepareRunId'])assert.match(data.rollback[key]??'',artifactId);
+  assert.match(data.rollback.artifactDigest??'',imageDigest);assert.match(data.rollback.candidateDigest??'',digest);
+  assert.deepEqual(Object.keys(snapshot??{}).sort(),['createdAt','expiresAt','id','serviceId','volumeId','volumeInstanceId']);
+  assert.deepEqual(Object.keys(recovery??{}).sort(),['archiveId','archiveZipSha256','authenticationArtifactId','createdAt',
+   'preservationSha256','recipient','sourceClusterDigest','sourceState']);
+  assert.match(recovery.recipient??'',ageRecipient);
+  if(env.KINGDOM_BACKUP_RECIPIENT!==undefined)assert.equal(recovery.recipient,env.KINGDOM_BACKUP_RECIPIENT);
+ }
  const issued=timestamp(proof.issuedAt),expiry=timestamp(proof.expiresAt);
  assert.ok(issued<=now&&expiry>now&&expiry<=issued+applicationAdmissionMs);
  let taken;
@@ -85,10 +116,11 @@ export function checkApplicationProof(proof,env,now){
  else{
   for(const name of ['id','volumeId','volumeInstanceId','serviceId'])assert.match(snapshot[name]??'',uuid);
   taken=timestamp(snapshot.createdAt);
-  assert.ok(taken<=issued&&expiry<=taken+snapshotMaxAgeMs&&timestamp(snapshot.expiresAt)>=now+snapshotMinRemainingMs,'Native snapshot is stale or lacks rollback retention.');
+  assert.ok(taken<=issued&&expiry<=taken+snapshotAgeFor(data.profile)&&
+   timestamp(snapshot.expiresAt)>=(routine?expiry:now)+snapshotMinRemainingMs,'Native snapshot is stale or lacks rollback retention.');
  }
  const restored=timestamp(recovery.createdAt);
- assert.ok(restored<=taken&&expiry<=restored+recoveryMaxAgeMs,'Independent recovery evidence is stale.');
+ assert.ok(restored<=taken&&expiry<=restored+recoveryAgeFor(data.profile),'Independent recovery evidence is stale.');
  for(const name of ['sourceState','sourceClusterDigest','preservationSha256','archiveZipSha256'])assert.match(recovery[name]??'',digest);
  assert.match(recovery.archiveId??'',artifactId);
  assert.match(recovery.authenticationArtifactId??'',artifactId);

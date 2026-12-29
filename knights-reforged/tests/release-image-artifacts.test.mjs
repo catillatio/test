@@ -24,6 +24,8 @@ function fixture(mode='success'){
  const zip=execFileSync('python3',['-c',"import io,json,sys,zipfile;p=io.BytesIO();z=zipfile.ZipFile(p,'w',compression=zipfile.ZIP_DEFLATED);[z.writestr(n,b) for n,b in json.load(sys.stdin)];z.close();sys.stdout.buffer.write(p.getvalue())"],{input:JSON.stringify(entries),stdio:['pipe','pipe','pipe']});
  const run={id:101,head_sha:env.GITHUB_SHA,head_branch:'release/production',event:'workflow_dispatch',path:'.github/workflows/production-release.yml',status:'completed',conclusion:'success',head_repository:{full_name:'catillatio/test'},run_attempt:1};
  const artifact={id:102,expired:false,digest:hash(zip),size_in_bytes:zip.length,workflow_run:{id:101,head_sha:env.GITHUB_SHA},name:'kingdom-image-'+env.GITHUB_SHA+'-101-1'};
+ if(mode==='short_retention')artifact.expires_at='2026-12-31T00:00:00Z';
+ if(mode==='retained')artifact.expires_at='2027-01-04T00:00:00Z';
  const calls=[];
  const fetcher=async(url,options)=>{
   calls.push({url,options});
@@ -46,6 +48,16 @@ function fixture(mode='success'){
 test('real ZIP artifact is hash-checked and preserves exact manifest bytes without forwarding GitHub credentials',async()=>{
  const f=fixture();const a=await readImageArtifact(f.env,{fetcher:f.fetcher});assert.deepEqual(a.candidate,f.c);assert.equal(a.artifactId,'102');assert.equal(a.artifactDigest.startsWith('sha256:'),true);
  assert.equal(f.calls.filter(c=>c.url.includes('/zip')).length,1);assert.equal(f.calls.filter(c=>c.url.includes('.blob.')).length,1);
+});
+test('routine rollback pin must remain available past its minimum retention time',async()=>{
+ const minRetainedUntil=Date.parse('2027-01-02T00:00:00Z');
+ const good=fixture('retained');
+ assert.deepEqual((await readImageArtifact(good.env,{fetcher:good.fetcher,minRetainedUntil})).candidate,good.c);
+ for(const mode of ['short_retention','success']){
+  const weak=fixture(mode);
+  await assert.rejects(readImageArtifact(weak.env,{fetcher:weak.fetcher,minRetainedUntil}),/rollback retention window/);
+  assert.ok(weak.calls.every(call=>!call.url.endsWith('/zip')));
+ }
 });
 for(const mode of ['traversal','duplicate','bomb','wrong_candidate','redirect_host','redirect_credentials','corrupt_zip'])test('untrusted retained artifact is rejected without source/registry/Railway fallback: '+mode,async()=>{
  const f=fixture(mode);await assert.rejects(readImageArtifact(f.env,{fetcher:f.fetcher}));assert.ok(f.calls.every(c=>!c.url.includes('railway.com')&&!c.url.includes('ghcr.io')));

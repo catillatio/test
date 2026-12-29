@@ -1,5 +1,16 @@
 # Kingdoms Restored — current authority index
 
+### Risk-based compatible application admission — 2026-12-29 UTC
+
+The optional `compatible-application-v1` policy binds the actual deployed and
+candidate commits, their reviewed Git delta, the owner's bidirectional behavior
+evidence, and the immutable rollback image. It uses existing daily source
+snapshots and independently verified weekly recovery evidence. The normal
+pre-deploy guard checks the live contract read-only. Routine promotion creates
+no recovery copy. The existing full and isolated Gabe routes retain their
+protection. Review the [operating and cost contract](../release-upload/COMPATIBLE_APPLICATION_RELEASES.md)
+before bootstrap or production activation.
+
 ### Isolated password recovery and logical recovery point — 2026-12-28 UTC
 
 The isolated Gabe candidate retains the reviewed password recovery changes and
