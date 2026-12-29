@@ -63,21 +63,42 @@ test('protected GitHub step and job caps retain explicit headroom around the rec
  assert.ok(prepare>=0);
  const criticalPathMs=releaseBudget.controllerSetupMs+recoveryObservationMs+releaseBudget.controllerExportMs;
  assert.equal(stepMinutes[prepare]*60000-criticalPathMs,210000);
- const ceiling=list=>list.reduce((sum,step)=>sum+Number(/^        timeout-minutes: (\d+)$/m.exec(step)[1]),0);
+ const guard=step=>/^        if: (.+)$/m.exec(step)?.[1];
  const application=steps.filter(step=>step.includes('run.mjs application'));
  const logical=steps.filter(step=>/^        run: .*run\.mjs logical$/m.test(step));
  assert.equal(application.length,1);
- assert.equal(logical.length,1);
- assert.match(application[0],/^        if: inputs\.promote && inputs\.application_only != ''$/m);
- assert.match(logical[0],/^        if: "!inputs\.promote && inputs\.application_only != '' && fromJSON\(inputs\.application_only\)\.profile == 'gabe-recovery-v1'"$/m);
- const full=steps.filter(step=>!application.includes(step)&&!logical.includes(step)&&
-  !/logical-check|Select the separate protected logical backup|Fetch the immutable logical backup|Retain application-only deployment health/.test(step));
- const legacy=full.filter(step=>!/^        if: (?:inputs\.record_rehearsal|inputs\.rehearsal != ''|inputs\.promote && inputs\.rehearsal != '')/m.test(step));
- const reuse=full.filter(step=>!/^        if: .*(?:inputs\.rehearsal == ''|steps\.backup\.outputs\.artifact-id != '')/m.test(step));
- assert.equal(Number(job[1])-ceiling(legacy),9);
- assert.ok(Number(job[1])-ceiling(reuse)>=9);
- const applicationPath=steps.filter(step=>!/^(?:        if: )[^\n]*(?:inputs\.application_only == ''$|inputs\.rehearsal != ''|inputs\.record_rehearsal)/m.test(step));
- assert.ok(Number(job[1])-ceiling(applicationPath)>=9);
+ const captureGuard=profile=>`"!inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == '${profile}'"`;
+ const gabeCapture=captureGuard('gabe-recovery-v1'),pointCapture=captureGuard('logical-recovery-point-v1');
+ const applicationPromote="inputs.promote && inputs.application_only != ''";
+ assert.equal(guard(application[0]),applicationPromote);
+ assert.deepEqual(logical.map(guard).sort(),[gabeCapture,pointCapture]);
+ const prepareGuard="inputs.rehearsal == '' && inputs.application_only == ''";
+ const recoveryUpload="inputs.rehearsal == '' && (inputs.application_only == '' || (!inputs.promote && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'))";
+ const recoveryRead="steps.backup.outputs.artifact-id != '' || steps.logical_point_backup.outputs.artifact-id != ''";
+ const recoveryCheck="inputs.rehearsal == '' && !inputs.record_rehearsal && inputs.application_only == ''";
+ const fullReceipt="always() && inputs.application_only == ''";
+ const fullRecovery=[prepareGuard,recoveryUpload,recoveryRead,fullReceipt];
+ const logicalCheck="inputs.application_only != '' && !inputs.promote";
+ const routes=[
+  ['full promotion',192,[...fullRecovery,recoveryCheck,"inputs.promote && inputs.rehearsal == '' && inputs.application_only == ''"]],
+  ['backup-only rehearsal',157,[...fullRecovery,recoveryCheck]],
+  ['rehearsal with seal',158,[...fullRecovery,"inputs.record_rehearsal && !inputs.promote && inputs.rehearsal == ''"]],
+  ['retained rehearsal promotion',99,["inputs.rehearsal != ''","inputs.promote && inputs.rehearsal != ''",fullReceipt]],
+  ['Gabe capture',75,[gabeCapture,recoveryUpload,recoveryRead,logicalCheck]],
+  ['bounded logical point capture',77,[pointCapture,recoveryRead,logicalCheck,"steps.logical_point_backup.outputs.artifact-id != ''"]],
+  ['application promotion',40,[applicationPromote]],
+  ['Gabe promotion',48,[applicationPromote,"inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'","steps.logical.outputs.artifact-id != ''"]],
+ ];
+ // All routes include the image-release checks, even when other operations can skip them.
+ const imageCheck="inputs.operation == 'image-release'";
+ const knownGuards=new Set([undefined,imageCheck,...routes.flatMap(([, ,guards])=>guards)]);
+ assert.ok(steps.every(step=>knownGuards.has(guard(step))),'Every conditional step must be budgeted.');
+ for(const [name,expected,guards]of routes){
+  const admitted=new Set([undefined,imageCheck,...guards]);
+  const ceiling=steps.reduce((sum,step,i)=>sum+(admitted.has(guard(step))?stepMinutes[i]:0),0);
+  assert.equal(ceiling,expected,name);
+  assert.ok(Number(job[1])-ceiling>=9,`${name} needs at least nine minutes of job headroom`);
+ }
 });
 
 test('request expiry rejects oversized requests, the acceptance boundary, and earlier-expiring grants',()=>{

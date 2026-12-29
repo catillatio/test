@@ -75,6 +75,7 @@ const bootstrapPaths=new Set([
  ...['docs/development/CURRENT.md','docs/release-upload/COMPATIBLE_APPLICATION_RELEASES.md',
   'scripts/ci/test-manifest.json','tests/fixtures/release-controller.mjs','tests/release-application-authority.test.mjs',
   'tests/release-application-change.test.mjs','tests/release-application-state.test.mjs','tests/release-failures.test.mjs','tests/release-image-artifacts.test.mjs',
+  'tests/release-artifacts.test.mjs','tests/release-deadlines.test.mjs',
   'tests/release-rollback-guard.test.mjs','tests/release-recovery-policy.test.mjs'].map(name=>'knights-reforged/'+name),
 ]);
 export function inspectBootstrapChange(raw,baselineSha,candidateSha){
