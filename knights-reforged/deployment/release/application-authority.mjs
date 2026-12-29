@@ -310,6 +310,7 @@ export async function readProtectedLogical(input,env,{fetcher=globalThis.fetch,n
   step(release,'Retain authenticated logical recovery point receipt','success');
   step(release,'Run private backup and isolated restored-copy job; independently export encrypted recovery','skipped');
   step(release,'Take and independently export the fresh Gabe logical backup','skipped');
+  step(release,'Promote the one-time compatible controller bootstrap','skipped');
  }
  step(release,'Promote a compatible application image after independent recovery and read-only checks','skipped');
  assert.equal(String(artifact.id),input.artifactId);assert.equal(artifact.name,(recoveryPoint?'kingdom-logical-recovery-':'kingdom-recovery-')+input.runId+'-1');

@@ -712,7 +712,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/verified-backup
       - name: Promote a compatible application image after independent recovery and read-only checks
-        if: inputs.promote && inputs.application_only != ''
+        if: inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile != 'compatible-bootstrap-v1'
         timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
@@ -720,8 +720,18 @@ jobs:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
-          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'compatible-bootstrap-v1' && secrets.KINGDOM_BACKUP_ACCESS_KEY_ID || '' }}
-          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'compatible-bootstrap-v1' && secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY || '' }}
+        run: node knights-reforged/deployment/release/run.mjs application
+      - name: Promote the one-time compatible controller bootstrap
+        if: inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'compatible-bootstrap-v1'
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
+          KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
+          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ secrets.KINGDOM_BACKUP_ACCESS_KEY_ID }}
+          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
         run: node knights-reforged/deployment/release/run.mjs application
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && inputs.application_only == ''

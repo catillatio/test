@@ -99,6 +99,7 @@ test('authenticated logical receipts bind the archived run, capture clock, owner
   ['Retain authenticated logical recovery point receipt'],
   ['Run private backup and isolated restored-copy job; independently export encrypted recovery','skipped'],
   ['Take and independently export the fresh Gabe logical backup','skipped'],
+  ['Promote the one-time compatible controller bootstrap','skipped'],
   ['Promote a compatible application image after independent recovery and read-only checks','skipped'],
  ])];
  const receipt=recoveryPointReceipt({...settings,sha:oldSha},'902',logical);
@@ -123,7 +124,8 @@ test('authenticated logical receipts bind the archived run, capture clock, owner
  }
  assert.deepEqual(await consume(),logical);
  for(const mutate of [
-  x=>x.run.triggering_actor.login='other',x=>x.jobs[1].steps.at(-1).conclusion='success',
+  x=>x.run.triggering_actor.login='other',x=>x.jobs[1].steps.at(-1).conclusion='success',x=>x.jobs[1].steps.at(-2).conclusion='success',
+  x=>x.jobs[1].steps.splice(-2,1),
   x=>x.archive.digest='sha256:'+alternate,x=>x.archive.expired=true,x=>x.receipt.sourceDatabase='other',
   x=>x.receipt.logical.capturedAt=date(-31*hour),x=>x.receipt.logical.ciphertextBytes=3_000_000_000,
   x=>x.artifact.workflow_run.head_sha=sha,x=>x.jobs[1].steps.splice(4,1),

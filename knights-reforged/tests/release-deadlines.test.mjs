@@ -66,11 +66,19 @@ test('protected GitHub step and job caps retain explicit headroom around the rec
  const guard=step=>/^        if: (.+)$/m.exec(step)?.[1];
  const application=steps.filter(step=>step.includes('run.mjs application'));
  const logical=steps.filter(step=>/^        run: .*run\.mjs logical$/m.test(step));
- assert.equal(application.length,1);
+ assert.equal(application.length,2);
  const captureGuard=profile=>`"!inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == '${profile}'"`;
  const gabeCapture=captureGuard('gabe-recovery-v1'),pointCapture=captureGuard('logical-recovery-point-v1');
  const applicationPromote="inputs.promote && inputs.application_only != ''";
- assert.equal(guard(application[0]),applicationPromote);
+ const bootstrapProfile="fromJSON(inputs.application_only).profile";
+ const normalPromote=`${applicationPromote} && ${bootstrapProfile} != 'compatible-bootstrap-v1'`;
+ const bootstrapPromote=`${applicationPromote} && ${bootstrapProfile} == 'compatible-bootstrap-v1'`;
+ assert.deepEqual(application.map(guard),[normalPromote,bootstrapPromote]);
+ assert.doesNotMatch(application[0],/KINGDOM_BACKUP_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY)|KINGDOM_OWNER_AGE_IDENTITY/);
+ for(const key of ['KINGDOM_BACKUP_ACCESS_KEY_ID','KINGDOM_BACKUP_SECRET_ACCESS_KEY']){
+  assert.ok(application[1].includes(key+': ${{ secrets.'+key+' }}'));
+ }
+ assert.doesNotMatch(application[1],/KINGDOM_OWNER_AGE_IDENTITY|steps\.backup\.outputs/);
  assert.deepEqual(logical.map(guard).sort(),[gabeCapture,pointCapture]);
  const prepareGuard="inputs.rehearsal == '' && inputs.application_only == ''";
  const recoveryUpload="inputs.rehearsal == '' && (inputs.application_only == '' || (!inputs.promote && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'))";
@@ -86,8 +94,9 @@ test('protected GitHub step and job caps retain explicit headroom around the rec
   ['retained rehearsal promotion',99,["inputs.rehearsal != ''","inputs.promote && inputs.rehearsal != ''",fullReceipt]],
   ['Gabe capture',75,[gabeCapture,recoveryUpload,recoveryRead,logicalCheck]],
   ['bounded logical point capture',77,[pointCapture,recoveryRead,logicalCheck,"steps.logical_point_backup.outputs.artifact-id != ''"]],
-  ['application promotion',40,[applicationPromote]],
-  ['Gabe promotion',48,[applicationPromote,"inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'","steps.logical.outputs.artifact-id != ''"]],
+  ['application promotion',40,[normalPromote,applicationPromote]],
+  ['one-time bootstrap promotion',40,[bootstrapPromote,applicationPromote]],
+  ['Gabe promotion',48,[normalPromote,applicationPromote,"inputs.promote && inputs.application_only != '' && fromJSON(inputs.application_only).profile == 'gabe-recovery-v1'","steps.logical.outputs.artifact-id != ''"]],
  ];
  // All routes include the image-release checks, even when other operations can skip them.
  const imageCheck="inputs.operation == 'image-release'";
