@@ -1,0 +1,85 @@
+name: Gabe logical backup controls
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  deployments: read
+concurrency:
+  group: kingdom-come-production
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'catillatio/test' && github.ref == 'refs/heads/release/production' && github.run_attempt == 1
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: {node-version: '24.22.0'}
+      - name: Verify the approved protected commit and owner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_RELEASE_ENABLED: ${{ vars.KINGDOM_RELEASE_ENABLED }}
+          KINGDOM_RAILWAY_AUTODEPLOY_DISABLED: ${{ vars.KINGDOM_RAILWAY_AUTODEPLOY_DISABLED }}
+          KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
+          KINGDOM_RELEASE_TRANSPORT: ${{ vars.KINGDOM_RELEASE_TRANSPORT }}
+        run: |
+          test "$GITHUB_ACTOR" = "$KINGDOM_RELEASE_OWNER"
+          test "$GITHUB_TRIGGERING_ACTOR" = "$KINGDOM_RELEASE_OWNER"
+          node knights-reforged/deployment/release/preflight.mjs
+      - name: Install locked diagnostic dependencies before exposing credentials
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix knights-reforged/deployment/release > /dev/null 2>&1
+      - name: Read only the bucket lifecycle and effective Railway resource controls
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+          RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          RAILWAY_GAME_SERVICE_ID: ${{ vars.RAILWAY_GAME_SERVICE_ID }}
+          RAILWAY_PG_SERVICE_ID: ${{ vars.RAILWAY_PG_SERVICE_ID }}
+          RAILWAY_RELEASE_WORKER_SERVICE_ID: ${{ vars.RAILWAY_RELEASE_WORKER_SERVICE_ID }}
+          KINGDOM_BACKUP_ACCESS_KEY_ID: ${{ secrets.KINGDOM_BACKUP_ACCESS_KEY_ID }}
+          KINGDOM_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.KINGDOM_BACKUP_SECRET_ACCESS_KEY }}
+          KINGDOM_BACKUP_ENDPOINT: ${{ vars.KINGDOM_BACKUP_ENDPOINT }}
+          KINGDOM_BACKUP_BUCKET: ${{ vars.KINGDOM_BACKUP_BUCKET }}
+          KINGDOM_BACKUP_REGION: ${{ vars.KINGDOM_BACKUP_REGION }}
+          KINGDOM_BACKUP_PATH_STYLE: ${{ vars.KINGDOM_BACKUP_PATH_STYLE }}
+        run: |
+          node --input-type=module <<'JS'
+          import {checkLogicalCost} from './knights-reforged/deployment/release/logical-cost.mjs';
+          import {failureCategory} from './knights-reforged/deployment/release/registrar-config.mjs';
+          import {recoveryStore} from './knights-reforged/deployment/release/store.mjs';
+          const env=process.env;
+          let days, bucket;
+          try {
+            bucket=recoveryStore(env);
+            days=await bucket.checkLogicalRetention();
+            console.log('GABE_LIFECYCLE: PASS, days='+days);
+          } catch (error) {
+            const codes={NoSuchLifecycleConfiguration:'MISSING_RULE', AccessDenied:'ACCESS_DENIED',
+              NotImplemented:'UNSUPPORTED', AssertionError:'POLICY_OR_CONFIGURATION_MISMATCH'};
+            console.error('GABE_LIFECYCLE: '+(Object.hasOwn(codes,error?.name)?codes[error.name]:'READ_FAILED'));
+            process.exitCode=1;
+          } finally {
+            bucket?.close();
+          }
+          try {
+            const settings={projectId:env.RAILWAY_PROJECT_ID,environmentId:env.RAILWAY_ENVIRONMENT_ID,
+              gameServiceId:env.RAILWAY_GAME_SERVICE_ID,workerServiceId:env.RAILWAY_RELEASE_WORKER_SERVICE_ID};
+            // The maximum duration supplies an estimate for this read-only check if the bucket rule is missing.
+            const cost=await checkLogicalCost(settings,env,days??7);
+            console.log('GABE_RAILWAY_CONTROLS: PASS, estimated USD='+cost.guardedEstimate.toFixed(4));
+          } catch (error) {
+            const controls=new Map([
+              ['Railway did not report explicit resource limits.','UNEXPECTED_LIMITS_SHAPE'],
+              ['Another recovery worker is active.','WORKER_ACTIVE'],
+              ['The dedicated backup worker exceeds its release resource cap.','WORKER_CAP_EXCEEDED'],
+              ['Rollout has an unqualified timing override.','ROLLOUT_OVERRIDE'],
+              ['Direct phase costs and observed source headroom exceed the approved release budget.','ESTIMATE_EXCEEDED']
+            ]);
+            console.error('GABE_RAILWAY_CONTROLS: '+(controls.get(error?.message)??failureCategory(error)));
+            process.exitCode=1;
+          }
+          JS

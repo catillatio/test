@@ -37,9 +37,11 @@ const limitQuery=`query KingdomLogicalCost($projectId:String!,$environmentId:Str
 }`;
 
 function limits(value){
- assert.ok(value&&typeof value==='object'&&!Array.isArray(value),'Railway did not report effective service limits.');
- for(const key of ['memoryGB','vCPUs'])assert.ok(Number.isFinite(value[key])&&value[key]>0,'Railway did not report explicit resource limits.');
- return {memoryGB:value.memoryGB,vCPUs:value.vCPUs};
+ // The effective read returns containers.cpu and containers.memoryBytes.
+ // The vCPUs and memoryGB fields are inputs for the limits update mutation.
+ const {cpu,memoryBytes}=value?.containers??{};
+ assert.ok(Number.isFinite(cpu)&&cpu>0&&Number.isSafeInteger(memoryBytes)&&memoryBytes>0,'Railway did not report explicit resource limits.');
+ return {vCPUs:cpu,memoryGB:memoryBytes/1_000_000_000};
 }
 
 export async function checkLogicalCost(settings,env,retentionDays,{api=railwayClient(env.RAILWAY_TOKEN)}={}){
