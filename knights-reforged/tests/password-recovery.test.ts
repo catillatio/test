@@ -20,10 +20,10 @@ async function fixture(t: TestContext) {
   const r = await realm({isolated:true});
   t.after(r.close);
   const player = await registerAccount(r.db,{username:'recover_me', name:'Recovery Knight', password:oldPassword});
-  const manage = (action:'issue'|'revoke', accountId = player.accountId) =>
+  const manage = (action:Parameters<typeof managePasswordRecovery>[2], accountId = player.accountId) =>
     managePasswordRecovery(r.db, ownerEnv, action, accountId, accountId);
-  async function issue(accountId = player.accountId) {
-    const result = await manage('issue',accountId);
+  async function issue(accountId = player.accountId, action:'issue'|'issue-24h' = 'issue') {
+    const result = await manage(action,accountId);
     assert.ok('link' in result);
     const url = new URL(result.link!);
     assert.equal(url.origin,ownerEnv.APP_ORIGIN);
@@ -85,11 +85,13 @@ test('owner-assisted recovery preserves the character, wallet and unrelated acco
 test('issuance requires the private operator context and exact eligible UUID at issuance and redemption', {skip:!testDatabaseUrl}, async t => {
   const r = await fixture(t);
   const id = r.account.accountId;
-  for (const env of [{...ownerEnv,ALLOW_OWNER_PASSWORD_RECOVERY:'0'}, {...ownerEnv,NODE_ENV:'test'}, {...ownerEnv,APP_ORIGIN:'http://recovery.example'}]) {
-    await assert.rejects(managePasswordRecovery(r.db,env,'issue',id,id));
+  for (const action of ['issue','issue-24h'] as const) {
+    for (const env of [{...ownerEnv,ALLOW_OWNER_PASSWORD_RECOVERY:'0'}, {...ownerEnv,NODE_ENV:'test'}, {...ownerEnv,APP_ORIGIN:'http://recovery.example'}]) {
+      await assert.rejects(managePasswordRecovery(r.db,env,action,id,id));
+    }
+    await assert.rejects(managePasswordRecovery(r.db,ownerEnv,action,id,randomUUID()));
+    await assert.rejects(managePasswordRecovery(r.db,ownerEnv,action,randomUUID(),id));
   }
-  await assert.rejects(managePasswordRecovery(r.db,ownerEnv,'issue',id,randomUUID()));
-  await assert.rejects(managePasswordRecovery(r.db,ownerEnv,'issue',randomUUID(),id));
   assert.equal((await r.app.inject({method:'POST',url:'/password-reset/issue',headers:{accept:'application/json'}})).statusCode,403);
   assert.equal((await inspectRecoveryAccount(r.db,ownerEnv,r.account.username)).account_id,id);
   const first = await r.issue();
@@ -111,6 +113,22 @@ test('issuance requires the private operator context and exact eligible UUID at 
     [randomUUID(),id,r.account.characterId,randomUUID()]);
   await assert.rejects(r.issue(),{code:'RECOVERY_ACCOUNT_UNAVAILABLE'});
   assert.equal((await r.post(beforeErasure)).json().error.code,'RECOVERY_LINK_INVALID');
+});
+
+test('the explicit 24-hour recovery is revocable, replaces the previous link and redeems once', {skip:!testDatabaseUrl}, async t => {
+  const r = await fixture(t);
+  const previous = await r.issue();
+  const id = r.account.accountId;
+  const extended = await r.issue(id, 'issue-24h');
+  const {rows:[stored]} = await r.db.query(`SELECT extract(epoch from expires_at-created_at)::float AS seconds
+    FROM sessions WHERE account_id=$1 AND csrf_token LIKE 'password-recovery:%'`, [id]);
+  assert.ok(stored!.seconds >= 86399 && stored!.seconds <= 86401);
+  assert.equal((await r.post(previous)).json().error.code,'RECOVERY_LINK_INVALID');
+  assert.equal((await r.manage('revoke')).revoked,1);
+  assert.equal((await r.post(extended)).json().error.code,'RECOVERY_LINK_INVALID');
+  const fresh = await r.issue(id, 'issue-24h');
+  assert.equal((await r.post(fresh)).statusCode,204);
+  assert.equal((await r.post(fresh)).json().error.code,'RECOVERY_LINK_INVALID');
 });
 
 test('expired, reissued, revoked and logically restored recovery records are rejected', {skip:!testDatabaseUrl}, async t => {
