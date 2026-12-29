@@ -1,6 +1,7 @@
 // Controller only. The private job receives scoped, short-lived object grants,
 // never bucket credentials. Use the official S3 SDK with ordinary TLS checking.
 import assert from 'node:assert/strict';
+import {randomBytes} from 'node:crypto';
 import {S3Client,PutObjectCommand,GetObjectCommand,GetBucketLifecycleConfigurationCommand} from '@aws-sdk/client-s3';
 import {getSignedUrl} from '@aws-sdk/s3-request-presigner';
 import {grantLifetimeSeconds,httpsOrigin,logicalObjectPrefix,logicalRecoveryRoot} from './protocol.mjs';
@@ -43,9 +44,19 @@ export function recoveryStore(env=process.env){
  const client=new S3Client({endpoint,region:env.KINGDOM_BACKUP_REGION,forcePathStyle:pathStyle==='true',
   credentials:{accessKeyId:env.KINGDOM_BACKUP_ACCESS_KEY_ID,secretAccessKey:env.KINGDOM_BACKUP_SECRET_ACCESS_KEY},
   requestChecksumCalculation:'WHEN_REQUIRED',responseChecksumValidation:'WHEN_REQUIRED',maxAttempts:2});
+ const sign=(command,expiresIn)=>getSignedUrl(client,command,{expiresIn,unhoistableHeaders:new Set(['if-none-match']),signableHeaders:new Set(['if-none-match'])});
  return {
   claimRehearsal:(key,receipt)=>claimRehearsal(client,env.KINGDOM_BACKUP_BUCKET,key,receipt),
   checkLogicalRetention:()=>checkLogicalRetention(client,env.KINGDOM_BACKUP_BUCKET),
+  async logicalProbeGrants(commit,runId){
+   assert.match(commit,/^[a-f0-9]{40}$/);
+   assert.match(runId,/^[1-9][0-9]{0,15}$/);
+   const key=logicalRecoveryRoot+'conditional-probe/'+commit+'/'+runId+'_'+randomBytes(16).toString('hex')+'.bin';
+   const object={Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key};
+   const put=await sign(new PutObjectCommand({...object,IfNoneMatch:'*'}),90);
+   const get=await sign(new GetObjectCommand(object),90);
+   return {put,get};
+  },
   async grant(key,method,scope){
    assert.match(key,/^(?:kingdom-releases|kingdom-logical)\/[a-f0-9]{40}\/gh_[0-9]+_[0-9]+_[a-f0-9]{32}\/(?:realm\.dump\.age|prepare\.json|logical\.json|verify\.json)$/);
    assert.ok(['PUT','GET'].includes(method));
@@ -55,7 +66,7 @@ export function recoveryStore(env=process.env){
     logical&&scope==='logical'&&(file==='logical.json'||file==='realm.dump.age')||
     !logical&&scope==='verify'&&file==='verify.json'||scope==='export'&&method==='GET'&&file==='realm.dump.age');
    const command=method==='PUT'?new PutObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key,IfNoneMatch:'*'}):new GetObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key});
-   return getSignedUrl(client,command,{expiresIn:grantLifetimeSeconds(scope),unhoistableHeaders:new Set(['if-none-match']),signableHeaders:new Set(['if-none-match'])});
+   return sign(command,grantLifetimeSeconds(scope));
   },
   close(){client.destroy();}
  };
