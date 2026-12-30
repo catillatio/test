@@ -845,7 +845,7 @@ jobs:
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
           import {isDeepStrictEqual} from 'node:util';
-          import {authenticateImage, command, readImageArtifact, verifyBootstrapRuntime} from './knights-reforged/deployment/release/image.mjs';
+          import {authenticateImage, command, readImageArtifact, registryClient, verifyBootstrapRuntime} from './knights-reforged/deployment/release/image.mjs';
           import {currentProtectedHead} from './knights-reforged/deployment/release/rehearsal.mjs';
 
           const pins = [
@@ -900,7 +900,8 @@ jobs:
                 artifactId: pin.artifact, artifactDigest: proof.artifactDigest, manifest: pin.manifest}));
             }
             stage = 'RUNTIME_COMPARISON';
-            await verifyBootstrapRuntime(...authenticated, {run: async (bin, args, options) => {
+            const registry = registryClient(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN);
+            const parity = await verifyBootstrapRuntime(...authenticated, {registry, run: async (bin, args, options) => {
               const output = await command(bin, args, options);
               if (args[0] === 'image') {
                 const [image] = JSON.parse(output);
@@ -912,10 +913,13 @@ jobs:
             }});
             stage = 'PROTECTED_HEAD';
             await currentProtectedHead(process.env);
+            if (parity.workdirTimestampNormalized) console.log('KR_BOOTSTRAP_WORKDIR_TIMESTAMP_VERIFIED');
             console.log('KR_BOOTSTRAP_RUNTIME_PARITY_PASS');
           } catch (error) {
             const [previous, candidate] = observations;
-            if (stage === 'RUNTIME_COMPARISON' && error?.code === 'ERR_ASSERTION' &&
+            if (stage === 'RUNTIME_COMPARISON' && error?.code === 'WORKDIR_EVIDENCE_REJECTED') {
+              console.log('KR_BOOTSTRAP_WORKDIR_EVIDENCE_REJECTED');
+            } else if (stage === 'RUNTIME_COMPARISON' && error?.code === 'ERR_ASSERTION' &&
                 previous?.runtime && candidate?.runtime) {
               console.log('KR_BOOTSTRAP_RUNTIME_MISMATCH ' + JSON.stringify({
                 baseLayersEqual: isDeepStrictEqual(previous.base, candidate.base),
