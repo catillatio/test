@@ -34,6 +34,13 @@ export async function checkLogicalRetention(client,bucket){
  assert.ok(!Object.keys(rule).some(key=>!['ID','Status','Filter','Prefix','Expiration'].includes(key)),'Logical recovery requires an expiration-only lifecycle rule.');
  return days;
 }
+export async function claimRecoveryControl(client,bucket,key,receipt){
+ assert.match(key,/^kingdom-release-control\/(?:bootstrap\/[a-f0-9-]{36}|logical\/\d{4}-\d{2}-\d{2})\.json$/);
+ const put=new PutObjectCommand({Bucket:bucket,Key:key,IfNoneMatch:'*',ContentType:'application/json',Body:JSON.stringify(receipt)});
+ const result=await client.send(put,{abortSignal:AbortSignal.timeout(15000)});
+ assert.ok(result.$metadata.httpStatusCode>=200&&result.$metadata.httpStatusCode<300,'The one-time recovery control claim was not accepted.');
+}
+
 export function recoveryStore(env=process.env){
  const endpoint=httpsOrigin(env.KINGDOM_BACKUP_ENDPOINT);
  assert.match(env.KINGDOM_BACKUP_BUCKET??'',/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/);
@@ -41,12 +48,18 @@ export function recoveryStore(env=process.env){
  assert.ok(env.KINGDOM_BACKUP_REGION&&env.KINGDOM_BACKUP_REGION.length<100);
  const pathStyle=env.KINGDOM_BACKUP_PATH_STYLE||'false';assert.ok(['true','false'].includes(pathStyle));
  assert.notEqual(env.NODE_TLS_REJECT_UNAUTHORIZED,'0');
- const client=new S3Client({endpoint,region:env.KINGDOM_BACKUP_REGION,forcePathStyle:pathStyle==='true',
+ const options={endpoint,region:env.KINGDOM_BACKUP_REGION,forcePathStyle:pathStyle==='true',
   credentials:{accessKeyId:env.KINGDOM_BACKUP_ACCESS_KEY_ID,secretAccessKey:env.KINGDOM_BACKUP_SECRET_ACCESS_KEY},
-  requestChecksumCalculation:'WHEN_REQUIRED',responseChecksumValidation:'WHEN_REQUIRED',maxAttempts:2});
+  requestChecksumCalculation:'WHEN_REQUIRED',responseChecksumValidation:'WHEN_REQUIRED'};
+ const client=new S3Client({...options,maxAttempts:2});
+ const claimClient=new S3Client({...options,maxAttempts:1});
  const sign=(command,expiresIn)=>getSignedUrl(client,command,{expiresIn,unhoistableHeaders:new Set(['if-none-match']),signableHeaders:new Set(['if-none-match'])});
  return {
   claimRehearsal:(key,receipt)=>claimRehearsal(client,env.KINGDOM_BACKUP_BUCKET,key,receipt),
+  claimBootstrap:receipt=>claimRecoveryControl(claimClient,env.KINGDOM_BACKUP_BUCKET,
+   'kingdom-release-control/bootstrap/'+receipt.fromDeploymentId+'.json',receipt),
+  claimLogicalPoint:(receipt,now=new Date())=>claimRecoveryControl(claimClient,env.KINGDOM_BACKUP_BUCKET,
+   'kingdom-release-control/logical/'+now.toISOString().slice(0,10)+'.json',receipt),
   checkLogicalRetention:()=>checkLogicalRetention(client,env.KINGDOM_BACKUP_BUCKET),
   async logicalProbeGrants(commit,runId){
    assert.match(commit,/^[a-f0-9]{40}$/);
@@ -68,6 +81,6 @@ export function recoveryStore(env=process.env){
    const command=method==='PUT'?new PutObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key,IfNoneMatch:'*'}):new GetObjectCommand({Bucket:env.KINGDOM_BACKUP_BUCKET,Key:key});
    return sign(command,grantLifetimeSeconds(scope));
   },
-  close(){client.destroy();}
+  close(){claimClient.destroy();client.destroy();}
  };
 }

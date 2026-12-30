@@ -1,5 +1,16 @@
 # Kingdoms Restored — current authority index
 
+### Risk-based compatible application admission — 2026-12-29 UTC
+
+The local v2 policy separates protected routine code promotion, independent
+recovery maintenance and material changes. Compatible rollouts read retained
+native or authenticated logical points and never start recovery jobs. A source
+point's RPO is separate from monthly independent restore qualification. The
+old runtime is supported only by a separately reviewed, one-time bootstrap
+bridge with its original freshness and rollback safeguards. Production
+qualification and recovery cadence remain held. See the
+[release and recovery contract](../release-upload/COMPATIBLE_APPLICATION_RELEASES.md).
+
 ### Isolated password recovery and logical recovery point — 2026-12-28 UTC
 
 The isolated Gabe candidate retains the reviewed password recovery changes and

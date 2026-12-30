@@ -53,6 +53,7 @@ function fixture(overrides={}){
    if(query.startsWith('WITH namespaces AS'))return {rows:[{digest:overrides.catalog??'a'.repeat(64)}]};
    if(overrides.realmQueries?.has(query))return {rows:overrides.realmQueries.get(query)};
    if(query==='SELECT realm')return {rows:[{expanded:false,...overrides.realm}]};
+   if(query.includes("csrf_token LIKE 'password-recovery:%'"))return {rows:[{pending:overrides.pendingRecovery??false}]};
    if(query.includes('public.progression_awards'))return {rows:[{missing:overrides.missingAward??false}]};
    if(query.includes('public.abandoned_kingdoms'))return {rows:[{populated:true}]};
    if(query==='SELECT epoch')return {rows:[{value:overrides.epoch??'b'.repeat(64)}]};
@@ -100,6 +101,16 @@ test('application-only compatibility denies runtime, schema, data maintenance an
  const interrupted=fixture({cleanupFails:true});
  await assert.rejects(assertApplicationState(interrupted.db,env,baseline),/lost its connection/);
  assert.equal(interrupted.released,true);
+});
+
+test('bootstrap stops in its read-only snapshot if an outstanding recovery link would prevent reverse',async()=>{
+ const baseline=await readApplicationState(fixture().db,env);
+ const pending=fixture({pendingRecovery:true});
+ await assert.rejects(assertApplicationState(pending.db,env,{...baseline,requireNoActiveRecovery:true}),/outstanding password recovery/);
+ assert.equal(pending.released,false);
+ const clean=fixture();
+ assert.deepEqual(await assertApplicationState(clean.db,env,{...baseline,requireNoActiveRecovery:true}),baseline);
+ assert.ok(clean.statements.findIndex(query=>query.includes("csrf_token LIKE 'password-recovery:%'"))<clean.statements.indexOf('ROLLBACK'));
 });
 
 test('the readable catalog observer uses only the scoped native read-only connection and emits a catalog digest',async t=>{

@@ -4,6 +4,7 @@ import {digest,uuid,httpsOrigin,privateDatabase} from './protocol.mjs';
 import {checkImageIdentity,imageDigest,imageRepository} from './image-policy.mjs';
 
 export const codeRollbackProtocol='kingdom-code-rollback-proof-v1';
+export const bootstrapRollbackProtocol='kingdom-code-bootstrap-rollback-proof-v1';
 export const rollbackSourceSha='d5e33acd299b1b166b2f1951a148aa14028e8ce6';
 export const rollbackImageReference=imageRepository+'@sha256:076ea46818565589116bbf885ecd202e7d4eaf610fd139c5da061453a12be72f';
 export const rollbackCandidateDigest='a5132317e8193672943a80f4a23ad7a6e21791fa118e83efb0f3e9ef7365572c';
@@ -16,6 +17,16 @@ const rollbackTargets=new Map([
   candidateDigest:'8b98d83dce47e84d50433d22034cee040debfbdb0f2a2b0fe9ff717599c6be18',
   prepareRunId:'52462622759',imageArtifactId:'18119758274',artifactZipDigest:'sha256:5ceb40547bca96fd3bbc3f4e562dca32c936f7c497c3351b4c2103e17e1b473d'})],
 ]);
+// Used only by the separately approved, exact one-time bridge. Do not add it
+// to the historical Gabe allowlist.
+export const bootstrapPredecessor=Object.freeze({
+ sourceSha:'803840392ee588ca37f03b2199c3c76c52531ee4',
+ imageReference:imageRepository+'@sha256:7b485ed97fbadff1e6ce5e69af350508e3df6286f1a5e74c81559bb7f29b897e',
+ candidateDigest:'482339477530218d24e8f27e2003ec39fb8d6c5b9fff51471e6a384cbe4dce87',
+ prepareRunId:'52473872071',imageArtifactId:'18125540325',
+ artifactZipDigest:'sha256:7e0119fc41944f53f0a9c74027707dd90c99eae49aac83668e057ec3515246f1',
+ deploymentId:'0d5d64e0-068e-4018-9068-5454bc6ba4b9',
+});
 const admissionMs=10*60_000;
 const maxBackupAgeMs=60*60_000;
 const minRetentionMs=72*60*60_000;
@@ -47,7 +58,7 @@ export function verifyRollbackProof(encoded,env,{imageIdentity,candidateDigest,g
  const proof=JSON.parse(bytes.toString('utf8'));
  exactKeys(proof,['protocol','repository','branch','approvalEnvironment','runId','issuedAt','expiresAt','projectId','environmentId','gameServiceId',
   'origin','sourceHost','sourceDatabase','fromDeploymentId','fromImageReference','sourceSha','imageReference','candidateDigest','guardDigest','schemaDigest','sourceState','recovery']);
- assert.equal(proof.protocol,codeRollbackProtocol);
+ assert.equal(proof.protocol,proof.sourceSha===bootstrapPredecessor.sourceSha?bootstrapRollbackProtocol:codeRollbackProtocol);
  assert.equal(proof.repository,'catillatio/test');assert.equal(proof.branch,'release/production');assert.equal(proof.approvalEnvironment,'production');
  assert.match(proof.runId??'',/^[1-9][0-9]{0,15}$/);
  assert.equal(env.NODE_ENV,'production');assert.notEqual(env.NODE_TLS_REJECT_UNAUTHORIZED,'0');
@@ -64,7 +75,7 @@ export function verifyRollbackProof(encoded,env,{imageIdentity,candidateDigest,g
  assert.notEqual(proof.fromDeploymentId,env.RAILWAY_DEPLOYMENT_ID);
  assert.ok(proof.fromImageReference.startsWith(imageRepository+'@'));
  assert.match(proof.fromImageReference.slice(imageRepository.length+1),imageDigest);
- const target=qualifiedRollbackTarget(proof.sourceSha);
+ const target=proof.sourceSha===bootstrapPredecessor.sourceSha?bootstrapPredecessor:qualifiedRollbackTarget(proof.sourceSha);
  assert.notEqual(proof.fromImageReference,target.imageReference);
  assert.equal(proof.sourceSha,env.KINGDOM_RELEASE_SHA);
  assert.equal(proof.imageReference,target.imageReference);assert.equal(proof.imageReference,env.KINGDOM_RELEASE_IMAGE_REFERENCE);

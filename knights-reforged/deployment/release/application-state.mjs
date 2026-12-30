@@ -37,6 +37,11 @@ async function inspect(db,env,expected){
   await assertReviewedSchema(sql);
   await assertInstalledRulesets(sql);
   await assertMilestones(sql);
+  if(expected?.requireNoActiveRecovery){
+   const {rows:[row]}=await sql.query(`SELECT EXISTS(SELECT 1 FROM public.sessions
+    WHERE csrf_token LIKE 'password-recovery:%' AND expires_at>clock_timestamp()) AS pending`);
+   assert.equal(row.pending,false,'Let outstanding password recovery expire or revoke it before bootstrap.');
+  }
   if(config.privateAlpha)await assertPrivateAlphaInitialized(sql);
   const erasureRequired=env.KINGDOM_ERASURE_RECONCILIATION_REQUIRED==='1';
   if(erasureRequired)assert.ok(env.KINGDOM_ERASURE_JOURNAL_URL,'The independent erasure journal reader is required.');

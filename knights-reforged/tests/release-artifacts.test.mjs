@@ -17,6 +17,8 @@ const ids=Array.from({length:6},(_,i)=>String(i+1).repeat(8)+'-'+String(i+1).rep
 const workflow=readFileSync(new URL('../../.github/workflows/production-release.yml',import.meta.url),'utf8');
 const uploads=workflow.split(/(?=^      - )/m).filter(block=>/uses: actions\/upload-artifact@/.test(block));
 const recovery=uploads.find(block=>block.includes('name: kingdom-recovery-${{')),verification=uploads.find(block=>block.includes('name: kingdom-release-verification-'));
+const logicalBackup=uploads.find(block=>block.includes('name: kingdom-logical-recovery-${{ github.run_id }}-${{ github.run_attempt }}'));
+const logicalReceipt=uploads.find(block=>block.includes('name: kingdom-logical-point-verification-${{ github.run_id }}-${{ github.run_attempt }}'));
 const recoveryPaths=['.release-artifacts/realm.dump.age','.release-artifacts/backup-manifest.json'];
 function paths(block){
  const match=/^          path: \|\n((?:^            .*(?:\n|$))+)/m.exec(block);assert.ok(match,'Artifact selection must use an explicit file allowlist.');
@@ -54,8 +56,8 @@ function check(retention,sha='a'.repeat(40)){
  return spawnSync(process.execPath,[fileURLToPath(checker)],{cwd:app,encoding:'utf8',timeout:15000,env:{PATH:process.env.PATH,RUNNER_TEMP:retention.runner,GITHUB_SHA:sha}});
 }
 
-test('recovery, image and rehearsal uploads retain their exact file allowlists and policy',()=>{
- assert.equal(uploads.length,6);
+test('recovery, logical point, image and rehearsal uploads retain their exact file allowlists and policy',()=>{
+ assert.equal(uploads.length,8);
  const image=uploads.find(block=>block.includes('name: kingdom-image-'));
  const rehearsal=uploads.find(block=>block.includes('name: kingdom-rehearsal-'));
  const authentication=uploads.find(block=>block.includes('name: kingdom-recovery-authentication-'));
@@ -67,8 +69,17 @@ test('recovery, image and rehearsal uploads retain their exact file allowlists a
  assert.match(authentication,/^        if: inputs\.operation == 'archive-authenticate'$/m);
  assert.deepEqual(authentication.match(/^          path: .+$/gm),['          path: ${{ runner.temp }}/native-rehearsal/recovery-authentication.json']);
  assert.match(authentication,/^          if-no-files-found: error$/m);
+ assert.match(logicalBackup,/^        id: logical_point_backup$/m);
+ assert.match(logicalBackup,/^        if: "!inputs\.promote && inputs\.application_only != '' && fromJSON\(inputs\.application_only\)\.profile == 'logical-recovery-point-v1'"$/m);
+ assert.deepEqual(paths(logicalBackup),recoveryPaths);
+ assert.match(logicalBackup,/^          if-no-files-found: error$/m);
+ assert.match(logicalReceipt,/^        if: steps\.logical_point_backup\.outputs\.artifact-id != ''$/m);
+ assert.deepEqual(logicalReceipt.match(/^          path: .+$/gm),['          path: .release-artifacts/logical-recovery-point.json']);
+ assert.match(logicalReceipt,/^          if-no-files-found: error$/m);
  for(const block of uploads){
-  assert.match(block,/uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);assert.match(block,/^          retention-days: 90$/m);
+  const retentionDays=block===logicalBackup?8:block===logicalReceipt?14:90;
+  assert.match(block,/uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);
+  assert.equal(/^          retention-days: (\d+)$/m.exec(block)?.[1],String(retentionDays));
   const hidden=/^          include-hidden-files: (.+)$/m.exec(block);if(hidden)assert.equal(hidden[1],block===image?'true':'false');
  }
  assert.deepEqual(paths(recovery),recoveryPaths);assert.match(recovery,/^          if-no-files-found: error$/m);
@@ -114,11 +125,19 @@ test('recovery download binds the upload ID, authenticated run and flat extracti
  const blocks=workflow.split(/(?=^      - )/m);
  const visible=blocks.find(block=>block.includes('run: node knights-reforged/deployment/release/wait-recovery-artifact.mjs'));
  const download=blocks.find(block=>block.includes('name: Independently download and verify retained recovery artifact'));
- assert.ok(visible&&download);assert.ok(workflow.indexOf(recovery)<workflow.indexOf(visible)&&workflow.indexOf(visible)<workflow.indexOf(download));
- assert.match(visible,/KINGDOM_RECOVERY_ARTIFACT_ID: \$\{\{ steps\.backup\.outputs\.artifact-id \}\}/);
- assert.match(visible,/KINGDOM_RECOVERY_ARTIFACT_DIGEST: \$\{\{ steps\.backup\.outputs\.artifact-digest \}\}/);
+ const logicalCheck=blocks.find(block=>block.includes('run: node knights-reforged/deployment/release/run.mjs logical-check'));
+ assert.ok(visible&&download&&logicalCheck);
+ assert.ok(workflow.indexOf(recovery)<workflow.indexOf(visible)&&workflow.indexOf(logicalBackup)<workflow.indexOf(visible)&&workflow.indexOf(visible)<workflow.indexOf(download));
+ assert.ok(workflow.indexOf(download)<workflow.indexOf(logicalCheck)&&workflow.indexOf(logicalCheck)<workflow.indexOf(logicalReceipt));
+ const selectedId='${{ steps.backup.outputs.artifact-id || steps.logical_point_backup.outputs.artifact-id }}';
+ for(const block of [visible,logicalCheck]){
+  assert.ok(block.includes('KINGDOM_RECOVERY_ARTIFACT_ID: '+selectedId));
+  assert.ok(block.includes('KINGDOM_RECOVERY_ARTIFACT_DIGEST: ${{ steps.backup.outputs.artifact-digest || steps.logical_point_backup.outputs.artifact-digest }}'));
+ }
+ for(const block of [visible,download])assert.match(block,/^        if: steps\.backup\.outputs\.artifact-id != '' \|\| steps\.logical_point_backup\.outputs\.artifact-id != ''$/m);
+ assert.match(logicalCheck,/^        if: inputs\.application_only != '' && !inputs\.promote$/m);
  assert.match(visible,/GH_TOKEN: \$\{\{ github\.token \}\}/);
- for(const line of ['artifact-ids: ${{ steps.backup.outputs.artifact-id }}','github-token: ${{ github.token }}','repository: ${{ github.repository }}','run-id: ${{ github.run_id }}','merge-multiple: true','path: ${{ runner.temp }}/verified-backup'])assert.ok(download.includes(line));
+ for(const line of ['artifact-ids: '+selectedId,'github-token: ${{ github.token }}','repository: ${{ github.repository }}','run-id: ${{ github.run_id }}','merge-multiple: true','path: ${{ runner.temp }}/verified-backup'])assert.ok(download.includes(line));
  assert.match(download,/actions\/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093/);
  assert.doesNotMatch(download,/^          name:|continue-on-error:|if: always/m);
  assert.ok(workflow.indexOf(download)<workflow.indexOf('check-recovery.mjs')&&workflow.indexOf('check-recovery.mjs')<workflow.indexOf('run.mjs promote'));

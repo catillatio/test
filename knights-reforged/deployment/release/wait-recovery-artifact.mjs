@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
 
-export async function waitForRecoveryArtifact(env,{fetcher=globalThis.fetch,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now}={}){
+export async function waitForRecoveryArtifact(env,{fetcher=globalThis.fetch,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,logicalPoint=env.KINGDOM_LOGICAL_POINT_CAPTURE==='true'}={}){
  assert.equal(env.GITHUB_REPOSITORY,'catillatio/test');
  assert.equal(env.GITHUB_REF,'refs/heads/release/production');
  assert.match(env.GITHUB_SHA??'',/^[a-f0-9]{40}$/);
@@ -12,7 +12,7 @@ export async function waitForRecoveryArtifact(env,{fetcher=globalThis.fetch,wait
  }
  assert.ok(env.GH_TOKEN&&!/[\r\n]/.test(env.GH_TOKEN));
  const digest=/^(?:sha256:)?([a-f0-9]{64})$/.exec(env.KINGDOM_RECOVERY_ARTIFACT_DIGEST??'');assert.ok(digest);
- const name='kingdom-recovery-'+env.GITHUB_RUN_ID+'-'+env.GITHUB_RUN_ATTEMPT;
+ const name=(logicalPoint?'kingdom-logical-recovery-':'kingdom-recovery-')+env.GITHUB_RUN_ID+'-'+env.GITHUB_RUN_ATTEMPT;
  const url='https://api.github.com/repos/catillatio/test/actions/runs/'+env.GITHUB_RUN_ID+'/artifacts?per_page=100&name='+encodeURIComponent(name);
  const deadline=now()+60000;
  for(let attempt=0;attempt<13;attempt++){

@@ -3,8 +3,8 @@ import {railwayClient} from './registrar-config.mjs';
 import {uuid} from './protocol.mjs';
 
 export const logicalWorkerLimits=Object.freeze({vCPUs:2,memoryGB:8});
-// The one-time estimate approval applies only to the isolated Gabe profile.
-// `run.mjs` admits this logical backup path only for that exact release tree.
+// Maximum incremental estimate for one protected logical capture. Periodic
+// recovery also needs a separately approved monthly spend and cadence.
 export const logicalCostCeiling=1;
 const monthMinutes=30*24*60;
 const compute=(limits,minutes)=>(limits.vCPUs*20+limits.memoryGB*10)*minutes/monthMinutes;

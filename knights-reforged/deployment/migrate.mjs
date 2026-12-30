@@ -17,12 +17,15 @@ const approval=await requireReleaseProof();
 const config=loadConfig(); // Validate private Railway target before connecting.
 if(approval?.application){
   const {assertApplicationState}=await import('./release/application-state.mjs');
+  const {applicationBootstrapProfile,isCompatibleApplication,gabeRecoveryProfile}=await import('./release/application-policy.mjs');
   const db=createDatabase(config.databaseUrl);
-  const safetyTimer=approval.application.profile==='gabe-recovery-v1'?setTimeout(()=>{
-    console.error('The bounded read-only password-recovery pre-deploy check timed out.');process.exit(1);
+  const bounded=approval.application.profile===gabeRecoveryProfile||isCompatibleApplication(approval.application.profile);
+  const safetyTimer=bounded?setTimeout(()=>{
+    console.error('The bounded read-only application pre-deploy check timed out.');process.exit(1);
   },45_000):undefined;
   try{
-    await assertApplicationState(db,process.env,{schemaDigest:approval.application.schemaDigest,sourceState:approval.application.recovery.sourceState});
+    await assertApplicationState(db,process.env,{schemaDigest:approval.application.schemaDigest,sourceState:approval.application.recovery.sourceState,
+      requireNoActiveRecovery:approval.application.profile===applicationBootstrapProfile});
     assert.ok(Date.now()<Date.parse(approval.expiresAt),'The application-only approval expired during inspection.');
     console.log('Read-only application release checks passed.');
   }catch{throw new Error('Application-only database admission failed.');}
