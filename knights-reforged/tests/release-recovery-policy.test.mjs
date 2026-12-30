@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import {createHash,generateKeyPairSync} from 'node:crypto';
 import {test} from 'node:test';
+import {gunzipSync,gzipSync} from 'node:zlib';
 import {applicationInputs,readProtectedRecoveryPoint,recoveryPointReceipt,restoreEvidenceFloor} from '../deployment/release/application-authority.mjs';
 import {applicationBootstrapProfile,applicationProofDeadline,applicationProofProtocol,checkApplicationProof,
  compatibleApplicationProfile,recoveryPointProfile,riskBasedApplicationProfile} from '../deployment/release/application-policy.mjs';
 import {inspectApplicationChange,inspectBootstrapChange} from '../deployment/release/application-change.mjs';
 import {bootstrapReverseApplication,rollbackInputs} from '../deployment/release/code-rollback.mjs';
 import {imageRepository,imagePolicy} from '../deployment/release/image-policy.mjs';
-import {verifyBootstrapRuntime} from '../deployment/release/image.mjs';
+import {registryClient,verifyBootstrapRuntime} from '../deployment/release/image.mjs';
 import {restoreDefaultPreDeploy} from '../deployment/release/image-deploy.mjs';
 import {prepareRollbackCommand} from '../deployment/release/rollback-command.mjs';
 import {bootstrapPredecessor,bootstrapRollbackProtocol,codeRollbackProtocol,qualifiedRollbackTarget,verifyRollbackProof} from '../deployment/release/rollback-proof.mjs';
@@ -244,4 +245,91 @@ test('a healthy guarded reverse restores only the exact pre-deploy command witho
  const foreign=fixture('foreign');
  await assert.rejects(restoreDefaultPreDeploy(target,id,reference,temporary,foreign));
  assert.ok(!foreign.calls.includes('KingdomImageCommit'));
+});
+
+test('bootstrap accepts only the authenticated WORKDIR timestamp delta for the reviewed OS',async()=>{
+ // Exact 93-byte layers from artifacts 18125540325 and 18199337414, audited in run 52655169857.
+ const oldGzip=Buffer.from('H4sIAAAAAAAA/0osKNBnoDEwMDAwMDc1BdMGBgboNJhtaGpsaGJmZmhsaMJgYGhgYGzAoGBKa4eBQGlxSWIRg4EBpeage24UjIJRMAoGOQAEAAD//2BJYv8ABgAA','base64');
+ const newGzip=Buffer.from('H4sIAAAAAAAA/+zPuw3AMAgGYUbJBjlk//I83sDKY/8oLt1GSCn4mqNC0MfYLRhAk2aBtXN2FReqrbrhUNw2RR/2us+rHwZf96zPpZTSzz0BAAD//5fPD4wABgAA','base64');
+ const os=[
+  'ec942b7e34ffedd8bc90eaa194d0b91defc1448e9ba4e797e025c7fcb0bbc7c2','e30e0df2eac5f8d495f2d325d55f7cab6eea2db4f2673227285a4256473a92f5',
+  'f2345991c2d691e26069b64262fcf5a2ed1935a9d38f62036ca20647380901e1','24dc44f70919ec8256f01328063cb6b2e9c523d7e5ccf08482a3b3d806a72a81',
+  '637e406e5d4c6031f12d106edc7e4ae244f96d77b93e400866c423a5ad58503f',
+ ].map(value=>'sha256:'+value);
+ const from=bootstrapPredecessor.imageReference,to=env.KINGDOM_RELEASE_IMAGE_REFERENCE;
+ const dig=bytes=>'sha256:'+createHash('sha256').update(bytes).digest('hex');
+ function fixture({blob=newGzip,changeInfo=()=>{},changeConfig=()=>{},gameHash=hex}={}){
+  const values=new Map(),blobs=new Map();
+  const requests=[];
+  const specs=[[from,oldGzip,'2026-12-29T07:35:40.518555771Z'],[to,blob,'2026-12-30T01:09:53.012724974Z']];
+  for(const [reference,gzip,created] of specs){
+   const diffIds=[...os,dig(gunzipSync(gzip)),...Array(11).fill(dig(Buffer.from('runtime layer')))];
+   const config={os:'linux',architecture:'amd64',config:{WorkingDir:'/app'},rootfs:{type:'layers',diff_ids:diffIds},
+    history:Array.from({length:17},(_,i)=>i===5?{created,created_by:'WORKDIR /app',comment:'buildkit.dockerfile.v0'}:{created_by:'fixture'})};
+   if(reference===to)changeConfig(config);
+   const configBytes=Buffer.from(JSON.stringify(config));
+   const descriptor=(bytes,mediaType)=>{const digest=dig(bytes);blobs.set(digest,bytes);return {digest,size:bytes.length,mediaType};};
+   const configDescriptor=descriptor(configBytes,'application/vnd.docker.container.image.v1+json');
+   const layers=Array(17).fill({});layers[5]=descriptor(gzip,'application/vnd.docker.image.rootfs.diff.tar.gzip');
+   const info={Id:configDescriptor.digest,Os:'linux',Architecture:'amd64',Config:{WorkingDir:'/app',User:'node'},RootFS:{Layers:diffIds}};
+   if(reference===to)changeInfo(info);
+   values.set(reference,{info,manifest:{config:configDescriptor,layers}});
+  }
+  return {requests,run:async(_binary,args)=>{
+   const reference=[from,to].find(value=>args.includes(value));assert.ok(reference);
+   if(args[0]==='image')return JSON.stringify([values.get(reference).info]);
+   assert.ok(args.includes('--pull=never')&&args.includes('--read-only')&&args.includes('none'));
+   return reference===to?gameHash:hex;
+  },registry:{manifest:async digest=>{
+   const reference=imageRepository+'@'+digest;requests.push(reference);return {value:values.get(reference).manifest};
+  },blob:async({digest,size},limit)=>{
+   const bytes=blobs.get(digest);assert.equal(bytes.length,size);assert.ok(size<=limit);return bytes;
+  }}};
+ }
+ const good=fixture();
+ assert.deepEqual(await verifyBootstrapRuntime(from,to,good),{workdirTimestampNormalized:true});
+ assert.deepEqual(good.requests,[from,to]);
+ await assert.rejects(verifyBootstrapRuntime(from,to,{run:good.run}),/Authenticated WORKDIR/);
+ const fileChange=fixture({gameHash:alternate});
+ await assert.rejects(verifyBootstrapRuntime(from,to,fileChange),/built game runtime/);
+ assert.equal(fileChange.requests.length,0);
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeInfo:x=>{x.Config.User='root';}})),/runtime configuration/);
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeInfo:x=>{x.RootFS.Layers[0]='sha256:'+alternate;}})),/reviewed OS base/);
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeInfo:x=>{x.Id='sha256:'+alternate;}})));
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeConfig:x=>{x.history[5].created_by='RUN mkdir /app';}})));
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeConfig:x=>{x.history[5].created='2020-01-01T00:00:00Z';}})));
+
+ const tar=gunzipSync(newGzip);
+ tar.write('0000777\0',100,'latin1');
+ tar.fill(32,148,156);
+ tar.write(tar.subarray(0,512).reduce((sum,byte)=>sum+byte,0).toString(8).padStart(6,'0')+'\0 ',148,'latin1');
+ const modeChange=gzipSync(tar);modeChange[9]=0xff;
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({blob:modeChange})),{code:'WORKDIR_EVIDENCE_REJECTED'});
+ const extraMember=Buffer.concat([newGzip,gzipSync(Buffer.alloc(1))]);
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({blob:extraMember})));
+});
+
+test('registry blob access authenticates bytes without forwarding credentials to the CDN',async()=>{
+ const bytes=Buffer.from('bounded fixture');
+ const digest='sha256:'+createHash('sha256').update(bytes).digest('hex');
+ const descriptor={size:bytes.length,digest};
+ function fixture({origin='https://pkg-containers.githubusercontent.com',content=bytes}={}){
+  return registryClient('fixture-only',{fetcher:async (url,options)=>{
+   if(url.includes('/token?')){
+    assert.equal(options.headers.authorization,'Basic '+Buffer.from('catillatio:fixture-only').toString('base64'));
+    return Response.json({token:'fixture-bearer'});
+   }
+   if(url.includes('/blobs/')){
+    assert.equal(options.headers.authorization,'Bearer fixture-bearer');assert.equal(options.redirect,'manual');
+    return new Response(null,{status:307,headers:{location:origin+'/fixture'}});
+   }
+   assert.equal(url,origin+'/fixture');assert.deepEqual(options.headers,{'accept-encoding':'identity'});
+   assert.equal(options.redirect,'error');
+   return new Response(content);
+  }});
+ }
+ assert.deepEqual(await fixture().blob(descriptor,512),bytes);
+ await assert.rejects(fixture({origin:'https://untrusted.invalid'}).blob(descriptor,512));
+ await assert.rejects(fixture({content:Buffer.alloc(bytes.length)}).blob(descriptor,512));
+ await assert.rejects(fixture().blob(descriptor,bytes.length-1));
 });

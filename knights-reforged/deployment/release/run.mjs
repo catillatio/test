@@ -192,7 +192,8 @@ async function main(){
   if(bootstrap){
    assert.deepEqual(imageRollbackPin(prior),{prepareRunId:bootstrapPredecessor.prepareRunId,artifactId:bootstrapPredecessor.imageArtifactId,
     artifactDigest:bootstrapPredecessor.artifactZipDigest,candidateDigest:bootstrapPredecessor.candidateDigest});
-   await verifyBootstrapRuntime(prior.candidate.reference,image.candidate.reference);
+   await verifyBootstrapRuntime(prior.candidate.reference,image.candidate.reference,
+    {registry:registryClient(process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN)});
   }
   return imageRollbackPin(prior);
  }

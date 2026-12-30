@@ -6,6 +6,7 @@ import {execFile} from 'node:child_process';
 import {mkdir,readFile,writeFile,mkdtemp,rm,readdir,lstat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {crc32,inflateRawSync} from 'node:zlib';
 import {candidateDigest} from './candidate.mjs';
 import {checkImageRequest,checkImageRequestShape,checkNoImageRequest,checkImageCandidate,checkImageIdentity,imageRepository,imagePackage,imageDigest,imagePolicy,definitionDigest,imageRegistrySetup} from './image-policy.mjs';
 
@@ -68,7 +69,15 @@ export async function checkBuildTree(root=new URL('../../',import.meta.url).path
 export function registryClient(token,{fetcher=globalThis.fetch,requireReadOnly=false}={}){
  assert.ok(typeof token==='string'&&token.trim()&&!/[\r\n]/.test(token));
  let bearer;
- const get=async(url,headers={})=>fetcher(url,{headers,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(30000)});
+ const get=async(url,headers={},redirect='error',signal)=>fetcher(url,{headers,redirect,cache:'no-store',
+  signal:AbortSignal.any([AbortSignal.timeout(30000),...(signal?[signal]:[])])});
+ async function pullHeaders(signal){
+  if(!bearer){
+   const response=await get('https://ghcr.io/token?service=ghcr.io&scope='+encodeURIComponent(packageScope),{authorization:'Basic '+Buffer.from('catillatio:'+token).toString('base64')},'error',signal);
+   const value=JSON.parse((await checkedResponse(response)).toString('utf8'));assert.ok(typeof value.token==='string'&&value.token&&!/[\r\n]/.test(value.token));bearer=value.token;
+  }
+  return {authorization:'Bearer '+bearer};
+ }
  return {
   async privatePackage(){
    const response=await get(packageApi,{authorization:'Bearer '+token,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'});
@@ -77,14 +86,27 @@ export function registryClient(token,{fetcher=globalThis.fetch,requireReadOnly=f
    if(requireReadOnly)assert.deepEqual((response.headers.get('x-oauth-scopes')??'').split(',').map(s=>s.trim()).filter(Boolean).sort(),['read:packages']);
    return true;
   },
-  async manifest(digest){
+  async manifest(digest,signal){
    assert.match(digest,imageDigest);
-   if(!bearer){
-    const response=await get('https://ghcr.io/token?service=ghcr.io&scope='+encodeURIComponent(packageScope),{authorization:'Basic '+Buffer.from('catillatio:'+token).toString('base64')});
-    const value=JSON.parse((await checkedResponse(response)).toString('utf8'));assert.ok(typeof value.token==='string'&&value.token&&!/[\r\n]/.test(value.token));bearer=value.token;
-   }
-   const response=await get('https://ghcr.io/v2/catillatio/'+imagePackage+'/manifests/'+digest,{authorization:'Bearer '+bearer,accept:media.join(', ')});
+   const response=await get('https://ghcr.io/v2/catillatio/'+imagePackage+'/manifests/'+digest,{...await pullHeaders(signal),accept:media.join(', ')},'error',signal);
    const raw=await checkedResponse(response);return {raw,value:checkRegistryManifest(raw,digest,response.headers.get('docker-content-digest'))};
+  },
+  async blob({digest,size},limit,signal){
+   assert.match(digest,imageDigest);
+   assert.ok(Number.isSafeInteger(size)&&size>0&&size<=limit);
+   const encoding={'accept-encoding':'identity'};
+   let response=await get('https://ghcr.io/v2/catillatio/'+imagePackage+'/blobs/'+digest,{...await pullHeaders(signal),...encoding},'manual',signal);
+   if(response.status===302||response.status===307){
+    const location=new URL(response.headers.get('location'));
+    await response.body?.cancel();
+    assert.equal(location.origin,'https://pkg-containers.githubusercontent.com');
+    assert.ok(!location.username&&!location.password&&!location.hash);
+    response=await get(location.href,encoding,'error',signal);
+   }
+   assert.ok([null,'identity'].includes(response.headers.get('content-encoding')));
+   const raw=await checkedResponse(response,size);
+   assert.equal(raw.length,size);assert.equal(sha256(raw),digest);
+   return raw;
   }
  };
 }
@@ -117,7 +139,54 @@ async function gameRuntimeHash(fs,crypto){
  return hash.digest('hex');
 }
 
-export async function verifyBootstrapRuntime(previous,candidate,{run=command}={}){
+// The five OS diffIDs from the verified Node linux/amd64 config 98f9bb57….
+// The timestamp exception applies only to the reviewed WORKDIR layer above this base.
+const bootstrapOsLayers=[
+ 'sha256:ec942b7e34ffedd8bc90eaa194d0b91defc1448e9ba4e797e025c7fcb0bbc7c2',
+ 'sha256:e30e0df2eac5f8d495f2d325d55f7cab6eea2db4f2673227285a4256473a92f5',
+ 'sha256:f2345991c2d691e26069b64262fcf5a2ed1935a9d38f62036ca20647380901e1',
+ 'sha256:24dc44f70919ec8256f01328063cb6b2e9c523d7e5ccf08482a3b3d806a72a81',
+ 'sha256:637e406e5d4c6031f12d106edc7e4ae244f96d77b93e400866c423a5ad58503f',
+];
+// SHA-256 of the audited single-directory 1536-byte tar with only its mtime
+// and checksum fields zeroed. This pins every other header and padding byte.
+const bootstrapWorkdirTar='sha256:d0c6ad4f9419df4936d24edf0d415ce50e2ac2732bf8bc8498bc8a6ac7e3b21f';
+
+async function verifyBootstrapWorkdir(reference,image,registry,signal){
+ const index=bootstrapOsLayers.length;
+ const {value:manifest}=await registry.manifest(reference.split('@')[1],signal);
+ assert.equal(manifest.config.digest,image.id);
+ assert.equal(manifest.config.mediaType,'application/vnd.docker.container.image.v1+json');
+ assert.equal(manifest.layers.length,image.layers.length);
+ const config=JSON.parse(await registry.blob(manifest.config,32*1024,signal));
+ assert.equal(config.os,'linux');assert.equal(config.architecture,'amd64');
+ assert.equal(config.config.WorkingDir,'/app');
+ assert.equal(config.rootfs.type,'layers');assert.deepEqual(config.rootfs.diff_ids,image.layers);
+ const history=config.history.filter(entry=>entry.empty_layer!==true);
+ assert.equal(history.length,image.layers.length);
+ assert.equal(history[index].created_by,'WORKDIR /app');
+ assert.equal(history[index].comment,'buildkit.dockerfile.v0');
+
+ const layer=manifest.layers[index];
+ assert.equal(layer.mediaType,'application/vnd.docker.image.rootfs.diff.tar.gzip');
+ const gzip=await registry.blob(layer,512,signal);
+ assert.equal(gzip.subarray(0,10).toString('hex'),'1f8b08000000000000ff');
+ const deflate=gzip.subarray(10,-8);
+ const {buffer:tar,engine}=inflateRawSync(deflate,{maxOutputLength:1536,info:true});
+ assert.equal(engine.bytesWritten,deflate.length);
+ assert.equal(tar.length,1536);
+ assert.equal(gzip.readUInt32LE(gzip.length-4),tar.length);
+ assert.equal(gzip.readUInt32LE(gzip.length-8),crc32(tar));
+ assert.equal(sha256(tar),image.layers[index]);
+ const mtime=tar.toString('latin1',136,148),checksum=tar.toString('latin1',148,156);
+ assert.match(mtime,/^[0-7]{11}\0$/);assert.match(checksum,/^[0-7]{6}\0 $/);
+ assert.equal(Number.parseInt(mtime,8),Math.floor(Date.parse(history[index].created)/1000));
+ assert.equal(Number.parseInt(checksum,8),tar.subarray(0,512).reduce((sum,byte,i)=>sum+(i>=148&&i<156?32:byte),0));
+ tar.fill(0,136,156);
+ assert.equal(sha256(tar),bootstrapWorkdirTar,'The bootstrap WORKDIR layer changed outside build timestamp metadata.');
+}
+
+export async function verifyBootstrapRuntime(previous,candidate,{run=command,registry}={}){
  assert.notEqual(previous,candidate);
  const inspect=async reference=>{
   assert.ok(reference.startsWith(imageRepository+'@'));assert.match(reference.split('@')[1]??'',imageDigest);
@@ -133,9 +202,29 @@ export async function verifyBootstrapRuntime(previous,candidate,{run=command}={}
   const hash=(await run('docker',['run','--pull=never','--rm','--network','none','--read-only','--cap-drop','ALL',
    '--security-opt','no-new-privileges','--entrypoint','node',reference,'--input-type=module','-e',script],{timeout:60000})).trim();
   assert.match(hash,/^[a-f0-9]{64}$/);
-  return {baseLayers:layers.slice(0,-runtimeLayers),config,hash};
+  return {id:info.Id,layers,baseLayers:layers.slice(0,-runtimeLayers),config,hash};
  };
- assert.deepEqual(await inspect(previous),await inspect(candidate),'The one-time bootstrap changed the built game runtime.');
+ const before=await inspect(previous),after=await inspect(candidate);
+ assert.deepEqual(before.config,after.config,'The one-time bootstrap changed the runtime configuration.');
+ assert.equal(before.hash,after.hash,'The one-time bootstrap changed the built game runtime.');
+ if(before.baseLayers.length===after.baseLayers.length&&before.baseLayers.every((layer,i)=>layer===after.baseLayers[i]))
+  return {workdirTimestampNormalized:false};
+
+ assert.ok(registry,'Authenticated WORKDIR layer evidence is required.');
+ for(const image of [before,after]){
+  assert.match(image.id,imageDigest);
+  assert.equal(image.layers.length,17);
+  assert.deepEqual(image.baseLayers.slice(0,-1),bootstrapOsLayers,'The one-time bootstrap changed the reviewed OS base.');
+ }
+ const signal=AbortSignal.timeout(45000);
+ try{
+  await verifyBootstrapWorkdir(previous,before,registry,signal);
+  await verifyBootstrapWorkdir(candidate,after,registry,signal);
+  signal.throwIfAborted();
+ }catch{
+  throw Object.assign(new Error('The authenticated bootstrap WORKDIR evidence was rejected.'),{code:'WORKDIR_EVIDENCE_REJECTED'});
+ }
+ return {workdirTimestampNormalized:true};
 }
 
 async function dockerAccess(token,operation,{run=command}={}){
