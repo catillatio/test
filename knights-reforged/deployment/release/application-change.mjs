@@ -27,6 +27,21 @@ const zeroOid='0'.repeat(40);
 const canonicalPath=/^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)*$/;
 const docs=/^knights-reforged\/docs\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.md$/;
 
+export const reviewedStorageRuntimeSha='371faede6af7f7cacacb89cee50d39ea7006fdf4';
+// Freeze the complete raw Git delta for the combined #128 and #129 rollout.
+// Both blob IDs, modes, entry order, and the absence of any other path matter.
+const reviewedStorageDiff='a972be685f999f66f77a326fcf21b4720968a95e7fe45fc2e38e0f38f82c6d6d';
+
+function applicationChange(raw,baselineSha,candidateSha,classification,changedFiles){
+ const digest=createHash('sha256').update(`kingdom-application-change-v1\0${baselineSha}\0${candidateSha}\0`).update(raw).digest('hex');
+ return {digest,classification,changedFiles};
+}
+
+export function inspectReviewedStorageChange(raw,baselineSha,candidateSha){
+ if(!Buffer.isBuffer(raw)||raw.length>64*1024||createHash('sha256').update(raw).digest('hex')!==reviewedStorageDiff)return null;
+ return applicationChange(raw,baselineSha,candidateSha,'compatible',10);
+}
+
 function moduleName(path,directory,extension){
  const prefix='knights-reforged/'+directory+'/';
  if(path.startsWith(prefix)&&path.endsWith(extension))return path.slice(prefix.length,path.length-extension.length);
@@ -61,8 +76,7 @@ export function inspectApplicationChange(raw,baselineSha,candidateSha){
   tiers.add(classifyPath(path));
  }
  assert.ok(tiers.has('presentation')||tiers.has('compatible'),'No eligible application changes.');
- const digest=createHash('sha256').update(`kingdom-application-change-v1\0${baselineSha}\0${candidateSha}\0`).update(raw).digest('hex');
- return {digest,classification:tiers.has('compatible')?'compatible':'presentation',changedFiles:paths.size};
+ return applicationChange(raw,baselineSha,candidateSha,tiers.has('compatible')?'compatible':'presentation',paths.size);
 }
 
 // A one-time controller upgrade must not also change the running product.

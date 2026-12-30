@@ -8,7 +8,7 @@ import {imageDigest,imageRepository} from './image-policy.mjs';
 import {boundedBody,command} from './image.mjs';
 import {archiveDownloadURL,selectRecoveryArchive} from './rehearsal.mjs';
 import {railwayClient} from './registrar-config.mjs';
-import {applicationAdmissionMs,applicationBootstrapProfile,bootstrapReverseReserveMs,compatibleApplicationProfile,gabeRecoveryProfile,isCompatibleApplication,recoveryAgeFor,recoveryPointProfile,snapshotAgeFor,snapshotMinRemainingMs} from './application-policy.mjs';
+import {applicationAdmissionMs,applicationBootstrapProfile,bootstrapReverseReserveMs,compatibleApplicationProfile,gabeRecoveryProfile,isCompatibleApplication,recoveryAgeFor,recoveryPointProfile,riskBasedApplicationProfile,snapshotAgeFor,snapshotMinRemainingMs} from './application-policy.mjs';
 
 const repository='catillatio/test',branch='release/production';
 const artifactLimit=65536,receiptEntry='recovery-authentication.json';
@@ -84,15 +84,27 @@ export function applicationInputs(env){
  return input;
 }
 
-export async function checkCompatibleChange(input,candidateSha,{runCommand=command}={}){
+export async function checkCompatibleChange(input,candidateSha,{runCommand=command,preflight=false,verifiedBootstrapSha}={}){
  assert.ok(isCompatibleApplication(input.profile));
- const {inspectApplicationChange,inspectBootstrapChange}=await import('./application-change.mjs');
+ const {inspectApplicationChange,inspectBootstrapChange,inspectReviewedStorageChange,reviewedStorageRuntimeSha}=await import('./application-change.mjs');
  assert.match(candidateSha??'',sha);assert.match(input.baselineSha??'',sha);
+ assert.notEqual(input.baselineSha,candidateSha,'Review requires two distinct commit identities.');
  await runCommand('git',['merge-base','--is-ancestor',input.baselineSha,candidateSha]);
  const raw=await runCommand('git',['diff','--raw','-z','--no-abbrev','--no-renames','--no-ext-diff','--no-textconv','--no-relative','--ignore-submodules=none',input.baselineSha,candidateSha,'--'],
   {trim:false,encoding:'buffer',maxBuffer:1024*1024});
+ const storage=input.profile===riskBasedApplicationProfile&&inspectReviewedStorageChange(raw,input.baselineSha,candidateSha);
+ if(storage){
+  assert.ok(preflight||input.baselineSha===verifiedBootstrapSha,'The reviewed storage rollout requires the signed forward bootstrap deployment.');
+  const buildPaths=['src','views','public','rulesets','migrations','deployment','Dockerfile','.dockerignore','package.json','package-lock.json','tsconfig.json'];
+  const controllerPaths=['application-authority.mjs','application-change.mjs','run.mjs'];
+  try{
+   await runCommand('git',['diff','--quiet','--no-ext-diff','--no-textconv','--ignore-submodules=none',reviewedStorageRuntimeSha,input.baselineSha,'--',
+    ...buildPaths.map(path=>':(top)knights-reforged/'+path),
+    ...controllerPaths.map(path=>':(top,exclude)knights-reforged/deployment/release/'+path)]);
+  }catch{throw new Error('The bootstrap runtime differs from the reviewed storage predecessor.');}
+ }
  const inspect=input.profile===applicationBootstrapProfile?inspectBootstrapChange:inspectApplicationChange;
- const change=inspect(raw,input.baselineSha,candidateSha);
+ const change=storage||inspect(raw,input.baselineSha,candidateSha);
  assert.equal(change.digest,input.changeDigest,'The owner-reviewed deployed-to-candidate diff changed.');
  return change;
 }

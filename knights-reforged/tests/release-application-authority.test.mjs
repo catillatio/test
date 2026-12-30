@@ -3,7 +3,7 @@ import {createHash,generateKeyPairSync} from 'node:crypto';
 import {test} from 'node:test';
 import {applicationBackupQuery,applicationInputs,checkCompatibleChange,readApplicationBackup,readApplicationRecovery,readCompatibleReview,readProtectedLogical} from '../deployment/release/application-authority.mjs';
 import {imageRepository} from '../deployment/release/image-policy.mjs';
-import {applicationProofProtocol,compatibleApplicationProfile} from '../deployment/release/application-policy.mjs';
+import {applicationProofProtocol,compatibleApplicationProfile,riskBasedApplicationProfile} from '../deployment/release/application-policy.mjs';
 import {inspectApplicationChange} from '../deployment/release/application-change.mjs';
 import {signProof,verifyProof} from '../deployment/release/proof.mjs';
 import {proof,runtimeEnv} from './fixtures/release-image.mjs';
@@ -70,6 +70,51 @@ test('compatible dispatch binds an owner-reviewed exact ancestry and raw Git del
  assert.deepEqual(history,['merge-base','diff']);
  await assert.rejects(checkCompatibleChange({...reviewed,changeDigest:hex},sha,{runCommand}),/reviewed deployed-to-candidate diff changed/);
  await assert.rejects(checkCompatibleChange(reviewed,sha,{runCommand:async()=>{throw Error('missing baseline');}}),/missing baseline/);
+});
+
+// The exact combined Git delta before rebasing onto the controller. Keep this
+// fixture independent of the production commitment and the developer's refs.
+const storageDelta=Buffer.from(`:100644 100644 2a8d19d63bf019ced0abd605e4156c8a01db622d 61bc1e798b377bd2ed9c54f0ba73cceff0ce9a71 M	knights-reforged/scripts/ci/test-manifest.json
+:100644 100644 da1f12694d88266b7ffd31b227de6db873cf20a4 e575e11de5ec7f21f3a436b2acfbf3ec2d344be3 M	knights-reforged/src/bot-economy.ts
+:100644 100644 fd08669460a914f9f0fb7c2c52233a53c385b52e 74a9a51584d67d2d36b26576573ba3054b4b4991 M	knights-reforged/src/combat.ts
+:100644 100644 299e96865da2acdef05a946574e3b0cffd82ceba 19192cbfb51ea1cc66d449ad4cfd9f1adee6b6af M	knights-reforged/src/economy.ts
+:100644 100644 999425fbe778773e13855d0db57f331c46836739 36aee707583a396d6967f340c919913612786d5b M	knights-reforged/src/estate.ts
+:100644 100644 6c0a77c3d3f0a59c03108f39f0c27c59dc6eebf7 19ea44df961e3ff9850a9d5e7c298007014b4299 M	knights-reforged/src/land.ts
+:000000 100644 0000000000000000000000000000000000000000 371615ba99ac453a5aaf8a3eb6f7fb75c2421344 A	knights-reforged/tests/land-idle-settlement.test.ts
+:100644 100644 9fb9bea87642c8ef054461d2a2e15429b7892d7a f6bddda8a512b617414aa0260b3743c71d3541e9 M	knights-reforged/tests/phase5-bot-combat.test.ts
+:100644 100644 7d3c6f0f983f3c5ca85112345d91e30f904f8bb2 0f3260d3fac3e5b6919f19e410301d5834891f9b M	knights-reforged/tests/phase5-bot-economy.test.ts
+:100644 100644 7687462589ce128e8580881ca50dd27025ab3012 f0cfb1d89b1f5355aa9f0eab5481ccc2af431adb M	knights-reforged/tests/public-branding.test.mjs
+`.replace(/[\t\n]/g,'\0'));
+
+test('the exact Land and NPC rollout requires the reviewed runtime and the signed bootstrap predecessor',async()=>{
+ const exactDigest=createHash('sha256').update(`kingdom-application-change-v1\0${baselineSha}\0${sha}\0`).update(storageDelta).digest('hex');
+ const release={...compatibleInput,profile:riskBasedApplicationProfile,changeDigest:exactDigest};
+ const use=(raw=storageDelta,drift=false)=>async(executable,args)=>{
+  assert.equal(executable,'git');
+  if(args[0]==='merge-base')assert.deepEqual(args,['merge-base','--is-ancestor',baselineSha,sha]);
+  else if(args.includes('--raw'))return raw;
+  else{
+   assert.deepEqual(args.slice(0,8),['diff','--quiet','--no-ext-diff','--no-textconv','--ignore-submodules=none',
+    '371faede6af7f7cacacb89cee50d39ea7006fdf4',baselineSha,'--']);
+   for(const path of ['src','migrations','deployment','rulesets','Dockerfile','package-lock.json'])assert.ok(args.includes(':(top)knights-reforged/'+path));
+   if(drift)throw new Error('Changed protected runtime.');
+  }
+ };
+ const expected={digest:exactDigest,classification:'compatible',changedFiles:10};
+ assert.deepEqual(await checkCompatibleChange(release,sha,{runCommand:use(),preflight:true}),expected);
+ assert.deepEqual(await checkCompatibleChange(release,sha,{runCommand:use(),verifiedBootstrapSha:baselineSha}),expected);
+ await assert.rejects(checkCompatibleChange(release,sha,{runCommand:use()}),/signed forward bootstrap/);
+ await assert.rejects(checkCompatibleChange(release,sha,{runCommand:use(),verifiedBootstrapSha:originalSha}),/signed forward bootstrap/);
+ await assert.rejects(checkCompatibleChange(release,sha,{runCommand:use(storageDelta,true),verifiedBootstrapSha:baselineSha}),/runtime differs/);
+ await assert.rejects(checkCompatibleChange({...release,changeDigest:hex},sha,{runCommand:use(),verifiedBootstrapSha:baselineSha}),/reviewed deployed-to-candidate diff changed/);
+ await assert.rejects(checkCompatibleChange({...release,profile:compatibleApplicationProfile},sha,{runCommand:use(),verifiedBootstrapSha:baselineSha}),/requires the full release lane/);
+ const changed=string=>Buffer.from(string.replace(/[\t\n]/g,'\0'));
+ for(const raw of [storageDelta.subarray(storageDelta.indexOf(0,storageDelta.indexOf(0)+1)+1),
+  changed(storageDelta.toString().replace(' 19192cb',' 29192cb')),
+  changed(storageDelta.toString().replace('100644 100644','100644 100755')),
+  Buffer.concat([storageDelta,changed(`:100644 100644 ${sha} ${baselineSha} M\tknights-reforged/public/realm-theme.css\n`)])]){
+  await assert.rejects(checkCompatibleChange(release,sha,{runCommand:use(raw),verifiedBootstrapSha:baselineSha}),/requires the full release lane|regular Git blobs/);
+ }
 });
 
 test('runtime review is the unedited owner-authored record for the exact image pair',async()=>{

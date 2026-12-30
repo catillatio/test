@@ -11,6 +11,10 @@ bridge with its original freshness and rollback safeguards. Production
 qualification and recovery cadence remain held. See the
 [release and recovery contract](../release-upload/COMPATIBLE_APPLICATION_RELEASES.md).
 
+The first Land and NPC storage rollout has a separate exact Git delta and
+requires the signed forward bootstrap deployment as its live predecessor.
+The routine path rules for other changes stay in force.
+
 ### Isolated password recovery and logical recovery point — 2026-12-28 UTC
 
 The isolated Gabe candidate retains the reviewed password recovery changes and
