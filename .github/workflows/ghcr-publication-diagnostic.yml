@@ -1,158 +1,133 @@
-name: GHCR publication diagnostic
+name: Exact bootstrap sixth-layer evidence
 on: workflow_dispatch
-permissions: {}
+permissions:
+  packages: read
 jobs:
   inspect:
     if: >-
       github.repository == 'catillatio/test' &&
-      github.ref == 'refs/heads/release/production' &&
+      github.ref == 'refs/heads/ops/bootstrap-sixth-layer-audit-20261230' &&
       github.event_name == 'workflow_dispatch' &&
+      github.actor == 'catillatio' &&
+      github.triggering_actor == 'catillatio' &&
       github.run_attempt == '1'
-    environment: production
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
-      - name: Check the failed publication and rollback pin read-only
-        shell: bash
+      - name: Read the authenticated image configs and exact sixth-layer archives
         env:
-          KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ github.token }}
         run: |
-          set +x
-          unset NODE_DEBUG NODE_DEBUG_NATIVE
-          node --input-type=module <<'NODE'
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
           import {createHash} from 'node:crypto';
+          import {writeFile} from 'node:fs/promises';
+          import {join} from 'node:path';
 
           const repository = 'catillatio/kingdom-come-deploy-canary';
-          const attemptedTag = '13501409f84ffda2061330c9c7609ea19be3c16f-47713355329-1';
-          const rollbackDigest = 'sha256:2659dbd820f938d1f0ffd55e567dbb8a5a1fdbc0444bcad6155f4c3692bad792';
-          const manifestTypes = [
-            'application/vnd.oci.image.manifest.v1+json',
-            'application/vnd.docker.distribution.manifest.v2+json',
-            'application/vnd.oci.image.index.v1+json',
-            'application/vnd.docker.distribution.manifest.list.v2+json',
+          const registry = 'https://ghcr.io/v2/' + repository;
+          const manifestType = 'application/vnd.docker.distribution.manifest.v2+json';
+          const configType = 'application/vnd.docker.container.image.v1+json';
+          const layerType = 'application/vnd.docker.image.rootfs.diff.tar.gzip';
+          const pins = [
+            {
+              role: 'predecessor',
+              manifest: 'sha256:7b485ed97fbadff1e6ce5e69af350508e3df6286f1a5e74c81559bb7f29b897e',
+              config: 'sha256:a7f68f6adf570024fadd326d24c93650357607e5d5b7a0f221e8d239d0ee1efd',
+              configBytes: 12745,
+              layer: 'sha256:118b106defecc14cb529d9e0353cf68e61f60c94f96c8d4125bdc5c3673a6e58',
+            },
+            {
+              role: 'candidate',
+              manifest: 'sha256:b498a578cf537804893db13d80f21ca933503cfb0ab943e84304fc6cbd69b915',
+              config: 'sha256:5a82aba65c37eb67b93f1b290f795dfa9a948d3f1516067cc85a4df6fbaa426e',
+              configBytes: 12742,
+              layer: 'sha256:aaa8d1e7daca6e0cc95207ee9d6eadeb70317e2aa6739afbed31c4ef8d3aceae',
+            },
           ];
-          const report = (stage, {http, result, digest}) => {
-            console.log(JSON.stringify({stage, http, result, digest}));
-          };
+          const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+          const get = (url, headers = {}) => fetch(url, {
+            headers: {...headers, 'accept-encoding': 'identity'},
+            redirect: 'manual',
+            cache: 'no-store',
+            signal: AbortSignal.timeout(12_000),
+          });
 
-          function httpResult(response) {
-            const status = response.status;
-            if (status === 401) return 'AUTHENTICATION_DENIED';
-            if (status === 429 || (status === 403 &&
-                (response.headers.get('x-ratelimit-remaining') === '0' ||
-                 response.headers.has('retry-after')))) return 'RATE_LIMITED';
-            if (status === 403) return 'ACCESS_DENIED';
-            if (status === 404) return 'NOT_FOUND_OR_HIDDEN';
-            if (status >= 300 && status < 400) return 'REDIRECT_REJECTED';
-            if (status >= 500) return 'UPSTREAM_ERROR';
-            return status === 200 ? 'RESPONSE_UNVERIFIED' : 'UNEXPECTED_HTTP_STATUS';
+          async function body(response, limit) {
+            if (!response.ok) {
+              await response.body?.cancel();
+              throw Object.assign(new Error('Read failed'), {httpStatus: response.status});
+            }
+            assert.ok([null, 'identity'].includes(response.headers.get('content-encoding')));
+            const chunks = [];
+            let size = 0;
+            for await (const chunk of response.body) {
+              size += chunk.length;
+              assert.ok(size <= limit);
+              chunks.push(chunk);
+            }
+            return Buffer.concat(chunks, size);
           }
 
-          async function get(url, authorization, accept = 'application/json', extraHeaders = {}) {
-            let response;
-            try {
-              response = await fetch(url, {
-                method: 'GET', headers: {authorization, accept, ...extraHeaders}, redirect: 'manual',
-                cache: 'no-store', signal: AbortSignal.timeout(15_000),
-              });
-            } catch {
-              return {http: null, result: 'REQUEST_UNVERIFIED'};
+          async function blob(digest, bytes, headers) {
+            let response = await get(registry + '/blobs/' + digest, headers);
+            if (response.status === 307 || response.status === 302) {
+              const location = new URL(response.headers.get('location'));
+              assert.equal(location.origin, 'https://pkg-containers.githubusercontent.com');
+              assert.ok(!location.username && !location.password && !location.hash);
+              await response.body?.cancel();
+              response = await get(location);
             }
-            const http = response.status;
-            const result = httpResult(response);
-            if (http !== 200 && http !== 404) {
-              await response.body?.cancel().catch(() => {});
-              return {http, result};
-            }
-            try {
-              const chunks = [];
-              let size = 0;
-              for await (const chunk of response.body) {
-                size += chunk.length;
-                if (size > 2_000_000) throw new Error('Response exceeds limit');
-                chunks.push(chunk);
-              }
-              const bytes = Buffer.concat(chunks, size);
-              return {http, result, bytes, data: JSON.parse(bytes.toString('utf8')),
-                contentDigest: response.headers.get('docker-content-digest')};
-            } catch {
-              return {http, result};
-            }
+            const raw = await body(response, bytes);
+            assert.equal(raw.length, bytes);
+            assert.equal(sha(raw), digest);
+            return raw;
           }
 
-          async function inspectManifest(reference, authorization, expectedDigest) {
-            const {http, result, data, bytes, contentDigest} = await get(
-              'https://ghcr.io/v2/' + repository + '/manifests/' + reference,
-              authorization, manifestTypes.join(', '),
-            );
-            if (http === 404 && Array.isArray(data?.errors) &&
-                data.errors.some(error => error?.code === 'MANIFEST_UNKNOWN')) {
-              return {http, result: 'MANIFEST_UNKNOWN'};
-            }
-            if (http !== 200 || !bytes) return {http, result};
-            const digest = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
-            if (digest !== contentDigest || (expectedDigest && digest !== expectedDigest) ||
-                data?.schemaVersion !== 2 || !manifestTypes.includes(data.mediaType)) {
-              return {http, result: 'MANIFEST_IDENTITY_UNVERIFIED'};
-            }
-            return {http, result: 'MANIFEST_VERIFIED', digest};
-          }
-
-          async function main() {
-            const token = process.env.KINGDOM_IMAGE_REGISTRY_READ_TOKEN;
-            if (!token || token !== token.trim() || /[\r\n]/.test(token)) {
-              report('credential', {result: 'MISSING_OR_MALFORMED_SECRET'});
-              return false;
-            }
-
-            const scope = encodeURIComponent('repository:' + repository + ':pull');
-            const [metadata, authorization] = await Promise.all([
-              get('https://api.github.com/users/catillatio/packages/container/kingdom-come-deploy-canary',
-                'Bearer ' + token, 'application/vnd.github+json', {'X-GitHub-Api-Version': '2022-11-28'}),
-              get('https://ghcr.io/token?service=ghcr.io&scope=' + scope,
-                'Basic ' + Buffer.from('catillatio:' + token).toString('base64')),
-            ]);
-            const isPrivatePackage = metadata.http === 200 &&
-              metadata.data?.name === 'kingdom-come-deploy-canary' &&
-              metadata.data.package_type === 'container' && metadata.data.visibility === 'private';
-            report('private_package', {
-              http: metadata.http,
-              result: isPrivatePackage ? 'PRIVATE_PACKAGE_VERIFIED' :
-                (metadata.http === 200 && metadata.data ? 'PACKAGE_IDENTITY_OR_VISIBILITY_MISMATCH' : metadata.result),
-            });
-
-            const bearer = authorization.data?.token;
-            const issued = authorization.http === 200 && typeof bearer === 'string' &&
-              /^[A-Za-z0-9._~+/=-]+$/.test(bearer);
-            report('registry_pull_authorization', {
-              http: authorization.http, result: issued ? 'PULL_TOKEN_ISSUED' : authorization.result,
-            });
-            if (!issued) {
-              report('attempted_tag', {result: 'PULL_AUTHORIZATION_UNVERIFIED'});
-              report('rollback_manifest', {result: 'PULL_AUTHORIZATION_UNVERIFIED'});
-              return false;
-            }
-
-            const [tag, rollback] = await Promise.all([
-              inspectManifest(attemptedTag, 'Bearer ' + bearer),
-              inspectManifest(rollbackDigest, 'Bearer ' + bearer, rollbackDigest),
-            ]);
-            const pullVerified = [tag, rollback].some(entry => entry.result === 'MANIFEST_VERIFIED');
-            for (const entry of [tag, rollback]) {
-              if (entry.result === 'MANIFEST_UNKNOWN') {
-                entry.result = pullVerified ? 'MANIFEST_MISSING_PULL_CONFIRMED' : 'NOT_FOUND_OR_HIDDEN';
-              }
-            }
-            report('attempted_tag', tag);
-            report('rollback_manifest', rollback);
-            return isPrivatePackage && rollback.result === 'MANIFEST_VERIFIED' &&
-              ['MANIFEST_VERIFIED', 'MANIFEST_MISSING_PULL_CONFIRMED'].includes(tag.result);
-          }
-
+          let stage = 'PULL_AUTHORIZATION';
           try {
-            if (!await main()) process.exitCode = 1;
-          } catch {
-            report('diagnostic', {result: 'UNVERIFIED'});
+            const token = process.env.REGISTRY_READ_TOKEN;
+            assert.ok(token && token === token.trim() && !/[\r\n]/.test(token));
+            const login = Buffer.from('catillatio:' + token).toString('base64');
+            const scope = encodeURIComponent('repository:' + repository + ':pull');
+            const response = await get('https://ghcr.io/token?service=ghcr.io&scope=' + scope,
+              {authorization: 'Basic ' + login});
+            const {token: bearer} = JSON.parse(await body(response, 32000));
+            assert.match(bearer ?? '', /^[A-Za-z0-9._~+/=-]+$/);
+            const headers = {authorization: 'Bearer ' + bearer};
+            const evidence = [];
+            for (const pin of pins) {
+              stage = 'MANIFEST_' + pin.role;
+              const response = await get(registry + '/manifests/' + pin.manifest, {...headers, accept: manifestType});
+              const bytes = await body(response, 20000);
+              assert.equal(response.headers.get('docker-content-digest'), pin.manifest);
+              assert.equal(sha(bytes), pin.manifest);
+              const manifest = JSON.parse(bytes);
+              assert.equal(manifest.schemaVersion, 2);
+              assert.equal(manifest.mediaType, manifestType);
+              assert.equal(manifest.layers?.length, 17);
+              assert.deepEqual(manifest.config, {mediaType: configType, size: pin.configBytes, digest: pin.config});
+              assert.deepEqual(manifest.layers[5], {mediaType: layerType, size: 93, digest: pin.layer});
+              stage = 'CONFIG_' + pin.role;
+              const config = await blob(pin.config, pin.configBytes, headers);
+              stage = 'LAYER_' + pin.role;
+              const layer = await blob(pin.layer, 93, headers);
+              evidence.push({role: pin.role, manifest: bytes.toString('base64'), config: config.toString('base64'),
+                layer: layer.toString('base64')});
+              console.log('KR_LAYER_BLOBS_AUTHENTICATED ' + JSON.stringify({role: pin.role, manifest: pin.manifest,
+                config: pin.config, layer: pin.layer}));
+            }
+            await writeFile(join(process.env.RUNNER_TEMP, 'kingdom-bootstrap-layer-evidence.json'),
+              JSON.stringify({schema: 'kingdom-bootstrap-suffix-evidence-v1', images: evidence}) + '\n', {flag: 'wx', mode: 0o600});
+          } catch (error) {
+            const status = Number.isInteger(error?.httpStatus) ? error.httpStatus : null;
+            console.error('KR_LAYER_INSPECTION_FAILED ' + JSON.stringify({stage, status}));
             process.exitCode = 1;
           }
-          NODE
+          JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kingdom-bootstrap-layer-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kingdom-bootstrap-layer-evidence.json
+          if-no-files-found: error
+          retention-days: 7
