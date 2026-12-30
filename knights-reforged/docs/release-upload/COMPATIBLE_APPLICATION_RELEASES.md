@@ -127,6 +127,28 @@ approval. Further incident recovery requires a newly qualified recovery point
 and separate protected review. The one-shot route does not enable the routine
 lane or approve the recovery cadence.
 
+## First Land and NPC storage release
+
+The `compatible-application-v2` controller can review the combined Land #128
+and NPC #129 delta immediately after the signed forward bootstrap. Admission
+matches a single commitment to the ten reviewed Git entries, including each
+file mode and the original and replacement blob. It also checks the bootstrap
+runtime against protected `371faede6af7f7cacacb89cee50d39ea7006fdf4`, allowing
+only the three controller files used for this check to differ within the build
+inputs. The safety job checks the scope and the owner's review. The protected
+job also verifies the live deployment's signed bootstrap proof and exact
+configured bootstrap SHA before it can issue a release proof.
+
+The read-only catalog, ruleset, privilege, milestone, privacy and recovery epoch
+checks run unchanged. Land settlement, ledger posting and estate purchase are
+imported transitively, but those writers are outside the executed pre-deploy
+checks. The combined application review must still confirm exact payout and
+ownership under overlap, old and new NPC receipt and battle replay, and complete
+human and mixed snapshots. The same qualified source point can serve the product
+release while its v2 freshness, epoch and retention checks pass. The product
+release does not capture a backup or create a restore copy. Its qualified
+code-only rollback is the authenticated bootstrap image.
+
 ## Cost admission and rollout
 
 Prefer supported daily native snapshots with weekly off-volume capture and

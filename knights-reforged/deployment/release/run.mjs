@@ -231,7 +231,10 @@ async function main(){
     assert.match(process.env.KINGDOM_RELEASE_BOOTSTRAP_SHA??'',/^[a-f0-9]{40}$/);
     await imageCommand('git',['merge-base','--is-ancestor',process.env.KINGDOM_RELEASE_BOOTSTRAP_SHA,application.baselineSha]);
    }
-   change=await checkCompatibleChange(application,settings.sha);
+   const verifiedBootstrapSha=previous.protocol===applicationProofProtocol&&
+    previous.application?.profile===applicationBootstrapProfile&&previous.application.direction==='forward'
+    ?process.env.KINGDOM_RELEASE_BOOTSTRAP_SHA:undefined;
+   change=await checkCompatibleChange(application,settings.sha,{verifiedBootstrapSha});
    compatibilityReview=await readCompatibleReview(application,change,process.env);
    rollback=await verifyRoutinePredecessor(previous);
   }else{

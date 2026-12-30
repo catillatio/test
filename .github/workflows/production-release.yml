@@ -189,7 +189,7 @@ jobs:
           try {
             const input=applicationInputs(process.env);
             if(isCompatibleApplication(input.profile)){
-              const change=await checkCompatibleChange(input,process.env.GITHUB_SHA);
+              const change=await checkCompatibleChange(input,process.env.GITHUB_SHA,{preflight:true});
               await readCompatibleReview(input,change,process.env);
               console.log('APPLICATION_RELEASE_REVIEW: '+JSON.stringify({...change,reviewCommentId:input.reviewCommentId,compatibilityDigest:input.compatibilityDigest}));
             }
