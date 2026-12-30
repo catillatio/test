@@ -6,7 +6,7 @@ on:
       operation:
         description: 'Source or image release, read-only archive verification, or isolated registrar configuration.'
         type: choice
-        options: [release, image-prepare, image-release, image-code-rollback, archive-verify, archive-authenticate, registrar-config-inspect, registrar-config-commit]
+        options: [release, image-prepare, image-release, image-code-rollback, image-bootstrap-inspect, archive-verify, archive-authenticate, registrar-config-inspect, registrar-config-commit]
         default: release
         required: true
       promote:
@@ -27,15 +27,19 @@ on:
         type: boolean
         default: false
       image_run_id:
-        description: 'Image release only: successful exact-commit image-prepare run ID.'
+        description: 'Image release or bootstrap inspection: successful exact-commit image-prepare run ID.'
         type: string
         default: ''
       image_artifact_id:
-        description: 'Image release only: exact immutable candidate artifact ID from that run.'
+        description: 'Image release or bootstrap inspection: exact immutable candidate artifact ID from that run.'
         type: string
         default: ''
       image_manifest_digest:
-        description: 'Image release only: sha256 platform-manifest digest from that candidate.'
+        description: 'Image release or bootstrap inspection: sha256 platform-manifest digest from that candidate.'
+        type: string
+        default: ''
+      image_candidate_digest:
+        description: 'Bootstrap inspection only: exact candidate fingerprint from the prepared image artifact.'
         type: string
         default: ''
       image_install_registry_credentials:
@@ -113,7 +117,7 @@ jobs:
           KINGDOM_IMAGE_INSTALL_REGISTRY_CREDENTIALS: ${{ inputs.image_install_registry_credentials }}
           KINGDOM_IMAGE_EXCLUSIVE_WINDOW: ${{ inputs.image_exclusive_window }}
       - name: Validate image request shape before protected authorization
-        if: startsWith(inputs.operation, 'image-') && inputs.operation != 'image-code-rollback'
+        if: startsWith(inputs.operation, 'image-') && inputs.operation != 'image-code-rollback' && inputs.operation != 'image-bootstrap-inspect'
         run: node knights-reforged/deployment/release/image.mjs validate-request-shape
         env:
           KINGDOM_IMAGE_OPERATION: ${{ inputs.operation }}
@@ -126,6 +130,16 @@ jobs:
           REGISTRAR_CONFIG_PATCH_ID: ${{ inputs.registrar_patch_id }}
           REGISTRAR_CONFIG_APPROVAL_TOKEN: ${{ inputs.registrar_approval_token }}
           REGISTRAR_CONFIG_EXCLUSIVE_WINDOW: ${{ inputs.registrar_exclusive_window }}
+      - name: Reject mixed bootstrap inspection inputs
+        if: >-
+          (inputs.operation != 'image-bootstrap-inspect' && inputs.image_candidate_digest != '') ||
+          (inputs.operation == 'image-bootstrap-inspect' &&
+          (inputs.promote || inputs.image_install_registry_credentials || inputs.image_exclusive_window ||
+           inputs.image_run_id == '' || inputs.image_artifact_id == '' || inputs.image_manifest_digest == '' || inputs.image_candidate_digest == '' ||
+           inputs.registrar_patch_id != '' || inputs.registrar_approval_token != '' || inputs.registrar_exclusive_window ||
+           inputs.rehearsal != '' || inputs.record_rehearsal || inputs.expected_recipient != '' ||
+           inputs.application_only != '' || inputs.rollback_from != ''))
+        run: exit 1
       - name: Validate separate code-only rollback request shape
         if: inputs.operation == 'image-code-rollback' || inputs.rollback_from != ''
         run: node knights-reforged/deployment/release/code-rollback.mjs validate
@@ -803,3 +817,115 @@ jobs:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           KINGDOM_RELEASE_SIGNING_KEY: ${{ secrets.KINGDOM_RELEASE_SIGNING_KEY }}
           KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
+  image-bootstrap-inspect:
+    needs: safety
+    if: inputs.operation == 'image-bootstrap-inspect' && github.run_attempt == '1' && github.ref == 'refs/heads/release/production'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false, ref: '${{ github.sha }}'}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: {node-version: '24.22.0'}
+      - name: Authenticate both pinned images and run the exact rollback comparator
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KINGDOM_IMAGE_REGISTRY_READ_TOKEN: ${{ secrets.KINGDOM_IMAGE_REGISTRY_READ_TOKEN }}
+          KINGDOM_RELEASE_OWNER: ${{ vars.KINGDOM_RELEASE_OWNER }}
+          KINGDOM_GAME_IMAGE_ENABLED: ${{ vars.KINGDOM_GAME_IMAGE_ENABLED }}
+          KINGDOM_IMAGE_RUN_ID: ${{ inputs.image_run_id }}
+          KINGDOM_IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
+          KINGDOM_IMAGE_MANIFEST_DIGEST: ${{ inputs.image_manifest_digest }}
+          KINGDOM_IMAGE_CANDIDATE_DIGEST: ${{ inputs.image_candidate_digest }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {isDeepStrictEqual} from 'node:util';
+          import {authenticateImage, command, readImageArtifact, verifyBootstrapRuntime} from './knights-reforged/deployment/release/image.mjs';
+          import {currentProtectedHead} from './knights-reforged/deployment/release/rehearsal.mjs';
+
+          const pins = [
+            {
+              sha: '803840392ee588ca37f03b2199c3c76c52531ee4',
+              run: '52473872071',
+              artifact: '18125540325',
+              zip: 'sha256:7e0119fc41944f53f0a9c74027707dd90c99eae49aac83668e057ec3515246f1',
+              manifest: 'sha256:7b485ed97fbadff1e6ce5e69af350508e3df6286f1a5e74c81559bb7f29b897e',
+              candidate: '482339477530218d24e8f27e2003ec39fb8d6c5b9fff51471e6a384cbe4dce87',
+            },
+            {
+              sha: process.env.GITHUB_SHA,
+              run: process.env.KINGDOM_IMAGE_RUN_ID,
+              artifact: process.env.KINGDOM_IMAGE_ARTIFACT_ID,
+              manifest: process.env.KINGDOM_IMAGE_MANIFEST_DIGEST,
+              candidate: process.env.KINGDOM_IMAGE_CANDIDATE_DIGEST,
+            },
+          ];
+          const authenticated = [];
+          const observations = [];
+          let stage = 'AUTHORIZATION';
+          try {
+            const owner = process.env.KINGDOM_RELEASE_OWNER;
+            assert.match(owner ?? '', /^[a-zA-Z0-9-]{1,39}$/);
+            for (const actor of [process.env.GITHUB_ACTOR, process.env.GITHUB_TRIGGERING_ACTOR])
+              assert.equal(actor?.toLowerCase(), owner.toLowerCase());
+            const target = pins[1];
+            assert.match(target.sha ?? '', /^[a-f0-9]{40}$/);
+            for (const id of [target.run, target.artifact]) assert.match(id ?? '', /^[1-9][0-9]{0,24}$/);
+            assert.match(target.manifest ?? '', /^sha256:[a-f0-9]{64}$/);
+            assert.match(target.candidate ?? '', /^[a-f0-9]{64}$/);
+            assert.equal(await command('git', ['rev-parse', 'HEAD']), target.sha);
+            assert.notEqual(target.manifest, pins[0].manifest);
+            stage = 'PROTECTED_HEAD';
+            await currentProtectedHead(process.env);
+            for (const pin of pins) {
+              stage = 'IMAGE_ARTIFACT_' + pin.artifact;
+              // Historical SHA is used only to authenticate this read-only input.
+              const env = {...process.env, GITHUB_SHA: pin.sha,
+                KINGDOM_IMAGE_EXCLUSIVE_WINDOW: 'true', KINGDOM_IMAGE_PROMOTE: 'false',
+                KINGDOM_IMAGE_RUN_ID: pin.run, KINGDOM_IMAGE_ARTIFACT_ID: pin.artifact,
+                KINGDOM_IMAGE_MANIFEST_DIGEST: pin.manifest};
+              const options = {expectedCandidate: pin.candidate};
+              const proof = await readImageArtifact(env, options);
+              if (pin.zip) assert.equal(proof.artifactDigest, pin.zip);
+              assert.equal(proof.candidate.prepareRunAttempt, '1');
+              stage = 'IMAGE_AUTHENTICATION_' + pin.artifact;
+              await authenticateImage(proof, env, options);
+              authenticated.push(proof.candidate.reference);
+              console.log('KR_BOOTSTRAP_IMAGE_AUTHENTICATED ' + JSON.stringify({sha: pin.sha,
+                artifactId: pin.artifact, artifactDigest: proof.artifactDigest, manifest: pin.manifest}));
+            }
+            stage = 'RUNTIME_COMPARISON';
+            await verifyBootstrapRuntime(...authenticated, {run: async (bin, args, options) => {
+              const output = await command(bin, args, options);
+              if (args[0] === 'image') {
+                const [image] = JSON.parse(output);
+                delete image.Config.Labels?.['org.opencontainers.image.revision'];
+                observations.push({config: image.Config, base: image.RootFS.Layers.slice(0, -11)});
+              }
+              if (args[0] === 'run') observations.at(-1).runtime = output;
+              return output;
+            }});
+            stage = 'PROTECTED_HEAD';
+            await currentProtectedHead(process.env);
+            console.log('KR_BOOTSTRAP_RUNTIME_PARITY_PASS');
+          } catch (error) {
+            const [previous, candidate] = observations;
+            if (stage === 'RUNTIME_COMPARISON' && error?.code === 'ERR_ASSERTION' &&
+                previous?.runtime && candidate?.runtime) {
+              console.log('KR_BOOTSTRAP_RUNTIME_MISMATCH ' + JSON.stringify({
+                baseLayersEqual: isDeepStrictEqual(previous.base, candidate.base),
+                sixthLayerEqual: previous.base[5] === candidate.base[5],
+                runtimeConfigurationEqual: isDeepStrictEqual(previous.config, candidate.config),
+                gameBytesAndMetadataEqual: previous.runtime === candidate.runtime,
+              }));
+            } else {
+              console.log('KR_BOOTSTRAP_RUNTIME_INSPECTION_FAILED ' + stage);
+            }
+            process.exitCode = 1;
+          }
+          JS
