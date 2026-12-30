@@ -169,10 +169,16 @@ test('populated realm: real sparse purchases, paid lots/journals, shared income,
   for(const {account_id,command_id,result:record}of purchases){
    assert.equal(record.policy,livingEconomy.id);assert.ok(record.plan.cost+record.plan.topup<=Math.min(5000,Math.floor(record.goldBefore*.05),2*(record.propertyNetBefore-record.upkeepBefore)));
    if(record.plan.kind==='equipment'){
+    assert.equal(record.landPurchaseTransactionId,undefined);
     const lot=(await r.db.query('SELECT acquired_quantity,remaining_quantity,unit_cost FROM inventory_lots WHERE character_id=$1 AND command_id=$2',[record.botId,command_id])).rows;assert.equal(lot.length,1);assert.equal(lot[0]!.acquired_quantity,1);assert.equal(lot[0]!.remaining_quantity,1);assert.equal(lot[0]!.unit_cost,record.plan.cost);
     assert.equal((await r.db.query('SELECT count(*)::int AS n FROM inventory_transactions WHERE character_id=$1 AND command_id=$2 AND kind=\'buy\'',[record.botId,command_id])).rows[0]!.n,1);
    }else{
     const holding=(await r.db.query('SELECT * FROM land_holdings WHERE id=$1',[record.acquiredId])).rows[0]!;assert.equal(holding.unit_price,record.plan.cost);assert.equal(holding.quantity,1);assert.equal(holding.character_id,record.botId);
+    assert.match(record.landPurchaseTransactionId,/^[0-9a-f-]{36}$/);
+    const posting=await r.db.query(`SELECT t.command_id,t.reason,t.ruleset_id,e.amount,e.balance_after
+      FROM economy_transactions t JOIN economy_entries e ON e.transaction_id=t.id
+      WHERE t.id=$1 AND e.character_id=$2`,[record.landPurchaseTransactionId,record.botId]);
+    assert.deepEqual(posting.rows,[{command_id,reason:'land_purchase',ruleset_id:holding.ruleset_id,amount:-record.plan.cost,balance_after:record.goldAfter}]);
    }
    assert.equal((await r.db.query('SELECT login_disabled FROM accounts WHERE id=$1',[account_id])).rows[0]!.login_disabled,true);
   }
