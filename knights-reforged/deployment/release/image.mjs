@@ -197,7 +197,16 @@ async function verifyBootstrapWorkdir(reference,image,registry,signal){
  assert.equal(sha256(tar),image.layers[index]);
  const mtime=tar.toString('latin1',136,148),checksum=tar.toString('latin1',148,156);
  assert.match(mtime,/^[0-7]{11}\0$/);assert.match(checksum,/^[0-7]{6}\0 $/);
- assert.equal(Number.parseInt(mtime,8),Math.floor(Date.parse(history[index].created)/1000));
+ const created=history[index].created;
+ assert.match(created,/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/);
+ const createdMs=Date.parse(created);
+ assert.ok(Number.isFinite(createdMs));
+ assert.equal(new Date(createdMs).toISOString().slice(0,19),created.slice(0,19));
+ const mtimeSeconds=Number.parseInt(mtime,8);
+ const historySeconds=Math.floor(createdMs/1000);
+ // BuildKit can stamp the directory at WORKDIR start and record history at
+ // completion. Bound their separation by the protected image-prepare job.
+ assert.ok(mtimeSeconds>0&&mtimeSeconds<=historySeconds&&historySeconds-mtimeSeconds<=15*60);
  assert.equal(Number.parseInt(checksum,8),tar.subarray(0,512).reduce((sum,byte,i)=>sum+(i>=148&&i<156?32:byte),0));
  tar.fill(0,136,156);
  assert.equal(sha256(tar),bootstrapWorkdirTar,'The bootstrap WORKDIR layer changed outside build timestamp metadata.');
