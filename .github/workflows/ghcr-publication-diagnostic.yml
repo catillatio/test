@@ -39,10 +39,10 @@ jobs:
             },
             {
               role: 'candidate',
-              manifest: 'sha256:b498a578cf537804893db13d80f21ca933503cfb0ab943e84304fc6cbd69b915',
-              config: 'sha256:5a82aba65c37eb67b93f1b290f795dfa9a948d3f1516067cc85a4df6fbaa426e',
-              configBytes: 12742,
-              layer: 'sha256:aaa8d1e7daca6e0cc95207ee9d6eadeb70317e2aa6739afbed31c4ef8d3aceae',
+              manifest: 'sha256:722ba42d2d20e8bee04338c2eee7ffc9da777ebff2a3c417ebc74441cfd15bbf',
+              config: 'sha256:43256c0141d62c5785b014f98d469383ed5f39b4bf616ae4e571e02fcf2e1cc2',
+              configBytes: 12739,
+              layer: 'sha256:e05e38728bddbeb378ad0079153adf6576e23565c43ea71505c8488610dbb1b3',
             },
           ];
           const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
