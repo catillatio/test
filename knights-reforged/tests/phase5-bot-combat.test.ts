@@ -144,7 +144,14 @@ test('real bot duels: identity/escrow/resource rejection, wallet and XP conserva
   // attack/purchase share existing locks, escrow and wallet accounting.
   window=nextWindow(actor.id,+now+livingCombat.intervalMs);now=new Date(window*livingCombat.intervalMs+1000);
   const outcomes=await Promise.all([attemptBotDuel(r.db,true,actor.id,window,target.id),attemptBotDuel(r.db,true,actor.id,window,target.id),runBotEconomy(r.db,true),settleDueBotIncome(r.db,true),r.command(owner,'/api/v1/battles',{targetCharacterId:target.id,actorCharacterId:actor.id,autonomousPolicy:livingCombat.id})]);
-  const humanAttack=outcomes[4];assert.equal(humanAttack.statusCode,200,humanAttack.body);const humanBattle=(await r.db.query('SELECT attacker_id,result FROM battles WHERE id=$1',[humanAttack.json().battleId])).rows[0]!;assert.equal(humanBattle.attacker_id,owner.id);assert.equal(humanBattle.result.botDuelPolicyId,undefined);
+  const humanAttack=outcomes[4];assert.equal(humanAttack.statusCode,200,humanAttack.body);const humanBattle=(await r.db.query('SELECT attacker_id,snapshot,result FROM battles WHERE id=$1',[humanAttack.json().battleId])).rows[0]!;
+  assert.equal(humanBattle.attacker_id,owner.id);
+  assert.equal(humanBattle.result.botDuelPolicyId,undefined);
+  assert.equal(humanBattle.snapshot.format,undefined);
+  for(const side of [humanBattle.snapshot.attacker,humanBattle.snapshot.defender]){
+   assert.ok(Array.isArray(side.quests));
+   assert.ok(Array.isArray(side.land.properties));
+  }
   await attemptBotDuel(r.db,true,actor.id,window,target.id);
   const complete=await snapshot(r.db);await attemptBotDuel(r.db,true,actor.id,window,target.id);assert.deepEqual(await snapshot(r.db),complete);
   // A bounded 24-hour run, including hourly housekeeping, paid purchases and
@@ -177,6 +184,13 @@ test('real bot duels: identity/escrow/resource rejection, wallet and XP conserva
   let wins=0,losses=0,gold=0,xp=0,levels=0,modelXp=0;
   const targetTimes=new Map<string,number[]>(),daily=new Map<string,number>();
   for(const row of battles){const b=row.result,s=row.snapshot,computed=resolveAlphaCombat(s.attacker,s.defender,b.attackRoll,b.defenseRoll);
+   assert.equal(s.format,'autonomous-duel-inputs-v1');
+   assert.equal(s.attacker.id,b.attackerId);
+   assert.equal(s.defender.id,b.defenderId);
+   for(const side of ['attacker','defender'] as const){
+    const fields=side==='attacker'?['attack','attackEquipment']:['defense','defenseEquipment'];
+    assert.deepEqual(Object.keys(s[side]).sort(),['id','name','level','health','maxHealth','gold','army',...fields].sort());
+   }
    assert.equal(b.outcome,computed.outcome);assert.equal(b.attackerDamage,computed.attackerDamage);assert.equal(b.defenderDamage,computed.defenderDamage);
    assert.deepEqual(b.attackEquipment,s.attacker.attackEquipment.selected);assert.deepEqual(b.defenseEquipment,s.defender.defenseEquipment.selected);assert.equal(b.attackerArmy,s.attacker.army.participants);assert.equal(b.defenderArmy,s.defender.army.participants);
    assert.equal(b.bountyClaim,null);assert.equal(b.defenderXp,0);assert.equal(b.spiritSpent,alpha.combat.spiritCost);

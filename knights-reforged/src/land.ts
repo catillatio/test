@@ -67,23 +67,34 @@ export async function accrueHolding(sql:Sql,batch:HoldingRow,through:Date,reason
 }
 
 export async function settleLand(sql: Sql, characterId: string, now: Date, rulesetId = progressionEconomy.id): Promise<boolean> {
-  const batches = await holdings(sql, characterId, true);
   await sql.query('INSERT INTO land_accounts(character_id) VALUES($1) ON CONFLICT DO NOTHING', [characterId]);
-  // Adopt the earliest existing unpaid boundary without rewriting old cursors.
-  // Later purchases join this clock; their first payment is explicitly prorated.
-  if(batches.length)await sql.query(`INSERT INTO income_cycles(character_id,next_payment_at)
-    VALUES($1,$2) ON CONFLICT DO NOTHING`,[characterId,new Date(Math.min(...batches.map(b=>+new Date(b.accrued_through)))+3600000)]);
-  const cycle=(await sql.query('SELECT next_payment_at FROM income_cycles WHERE character_id=$1 FOR UPDATE',[characterId])).rows[0];
+  const readCycle = async () => (await sql.query<{ next_payment_at: Date }>(
+    'SELECT next_payment_at FROM income_cycles WHERE character_id=$1 FOR UPDATE', [characterId])).rows[0];
+  let cycle = await readCycle();
+  let batches: HoldingRow[] | undefined;
+  if (!cycle) {
+    // Adopt the earliest unpaid boundary for legacy portfolios.
+    batches = await holdings(sql, characterId, true);
+    if (batches.length) {
+      const nextPayment = new Date(Math.min(...batches.map(batch => +new Date(batch.accrued_through))) + 3600000);
+      await sql.query(`INSERT INTO income_cycles(character_id,next_payment_at)
+        VALUES($1,$2) ON CONFLICT DO NOTHING`, [characterId, nextPayment]);
+      cycle = await readCycle();
+    }
+  }
   let generated=0n,settled=false;
   if(cycle&&+new Date(cycle.next_payment_at)<=+now){
+    batches ??= await holdings(sql, characterId, true);
     const due=+new Date(cycle.next_payment_at);
     const through=new Date(due+Math.floor((+now-due)/3600000)*3600000);
     generated=await accrueHoldings(sql,batches,through,'shared_cycle');
     settled=batches.some(batch=>+through>+new Date(batch.accrued_through));
     await sql.query('UPDATE income_cycles SET next_payment_at=$2 WHERE character_id=$1',[characterId,new Date(+through+3600000)]);
   }
-  const account = (await sql.query(`UPDATE land_accounts SET pending_gold=pending_gold+$2::numeric
-    WHERE character_id=$1 RETURNING pending_gold`, [characterId, generated.toString()])).rows[0]!;
+  const account = (generated
+    ? await sql.query(`UPDATE land_accounts SET pending_gold=pending_gold+$2::numeric
+      WHERE character_id=$1 RETURNING pending_gold`, [characterId, generated.toString()])
+    : await sql.query('SELECT pending_gold FROM land_accounts WHERE character_id=$1 FOR UPDATE', [characterId])).rows[0]!;
   if (generated) await recordRetained(sql,characterId,generated,'land_income');
   const wallet = (await sql.query('SELECT balance FROM wallets WHERE character_id=$1', [characterId])).rows[0]!;
   const credited = landCreditAmount(wallet.balance, BigInt(account.pending_gold));

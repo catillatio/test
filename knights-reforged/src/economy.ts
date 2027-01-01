@@ -18,6 +18,7 @@ export async function ledger(sql: Sql, commandId: string | null, reason: string,
     await sql.query('INSERT INTO economy_entries(id,transaction_id,character_id,amount,balance_after) VALUES($1,$2,$3,$4,$5)',
       [randomUUID(), transactionId, change.characterId, change.amount, row.balance]);
   }
+  return transactionId;
 }
 
 export async function recordRetained(sql: Sql, characterId: string, amount: bigint, reason: string, commandId: string | null = null) {

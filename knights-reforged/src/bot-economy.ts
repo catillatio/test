@@ -119,9 +119,11 @@ export async function runBotEconomy(db:Database,enabled:boolean){
     reserve:maintenance.reserve_gold,arrears:maintenance.arrears_gold,paused:maintenance.paused,inventory,holdings:Object.fromEntries(holdings.map(h=>[h.property_id,h.quantity]))};
    const plan=planEconomy(snapshot,key);
    let acquiredId:string|null=null;
+   let landPurchaseTransactionId:string|undefined;
    if(plan.kind==='land'){
     const purchase=await buyEstate(sql,id,row.attained_level,plan.id,1,key,current);
     if(purchase.cost!==plan.cost)throw new Error('Autonomous property price changed.');acquiredId=purchase.holdingId;
+    landPurchaseTransactionId=purchase.transactionId;
    }else if(plan.kind==='equipment'){
     const purchase=await purchaseItems(sql,id,row.attained_level,{[plan.id]:1},key,current);
     if(purchase.cost!==plan.cost)throw new Error('Autonomous item price changed.');
@@ -135,6 +137,7 @@ export async function runBotEconomy(db:Database,enabled:boolean){
    if(plan.kind!=='wait')await sql.query('UPDATE characters SET state_version=state_version+1 WHERE id=$1',[id]);
    await sql.query('UPDATE command_receipts SET result=$3 WHERE account_id=$1 AND command_id=$2',[row.account_id,key,{
     policy:policyId,botId:id,window,plan,acquiredId,goldBefore:gold,goldAfter:after,
+    ...(landPurchaseTransactionId?{landPurchaseTransactionId}:{}),
     reserveBefore:maintenance.reserve_gold,reserveAfter:maintained.reserve_gold,upkeepBefore:maintenance.hourly_rate,upkeepAfter:maintained.hourly_rate,
     propertyNetBefore:snapshot.propertyNet,nextDecisionAt:new Date((window+livingEconomy.slotsPerDecision)*livingEconomy.intervalMs).toISOString()}]);
    return plan.kind==='wait'?'waiting':'purchased';

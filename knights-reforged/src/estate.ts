@@ -47,7 +47,7 @@ export async function buyEstate(sql:Sql,characterId:string,level:number,property
   if (owned+quantity>alpha.limits.property) throw new GameError('LAND_LIMIT','The property ownership limit has been reached.',409);
   let prices:number[];try{prices=propertyQuote(property.price,owned,quantity);}catch(error){if(!(error instanceof RangeError))throw error;throw new GameError('TRANSACTION_LIMIT','That progressive purchase exceeds the carried-gold transaction limit. Choose a smaller available quantity.',409);}const cost=prices.reduce((n,price)=>n+price,0);
   if(!Number.isSafeInteger(cost)||cost>2147483647)throw new GameError('TRANSACTION_LIMIT','That batch exceeds the carried-gold transaction limit. Buy a smaller quantity.',409);
-  await ledger(sql,commandId,'land_purchase',[{characterId,amount:-cost}],alpha.id);
+  const transactionId=await ledger(sql,commandId,'land_purchase',[{characterId,amount:-cost}],alpha.id);
   await sql.query('INSERT INTO income_cycles(character_id,next_payment_at) VALUES($1,$2) ON CONFLICT DO NOTHING',[characterId,new Date(+now+3600000)]);
   let first='';
   // Each differently priced unit has a durable acquisition cost and the same
@@ -57,7 +57,7 @@ export async function buyEstate(sql:Sql,characterId:string,level:number,property
     await sql.query(`INSERT INTO land_holdings(id,character_id,property_id,property_name,ruleset_id,quantity,original_quantity,unit_price,hourly_income,hourly_upkeep,interval_seconds,acquired_at,accrued_through)
       VALUES($1,$2,$3,$4,$5,1,1,$6,$7,$8,3600,$9,$9)`,[id,characterId,propertyId,propertyName(property.id,property.name),alpha.id,price,property.hourlyIncome,property.hourlyUpkeep,now]);
   }
-  return {holdingId:first,cost};
+  return {holdingId:first,cost,transactionId};
 }
 
 export async function sellEstate(sql:Sql,characterId:string,propertyId:string,quantity:number,commandId:string,now:Date) {
