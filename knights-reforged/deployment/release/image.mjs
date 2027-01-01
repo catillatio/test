@@ -120,14 +120,30 @@ export async function probeImage(reference,definition,{run=command,dockerConfig}
 }
 // Run inside the already authenticated linux/amd64 image. Compare actual
 // runtime bytes and metadata, excluding only the one-time admission surface.
-async function gameRuntimeHash(fs,crypto){
+export async function gameRuntimeHash(fs,crypto,successor){
+ // Only this literal declaration can differ. Both complete files must match
+ // their reviewed hashes, and both must hash as the original after folding.
+ let protocolSeen=false;
  const excluded=new Set(['deployment/image-identity.json','deployment/migrate.mjs','deployment/release/application-policy.mjs','deployment/release/application-state.mjs']);
  const hash=crypto.createHash('sha256');
  async function walk(path){
   if(excluded.has(path))return;
   const stat=await fs.lstat(path);
   hash.update(JSON.stringify([path,stat.mode,stat.uid,stat.gid])+'\n');
-  if(stat.isDirectory()){
+  if(path==='deployment/release/protocol.mjs'){
+   if(!stat.isFile())throw new Error('Missing regular release protocol.');
+   const bytes=await fs.readFile(path);
+   const original='4d17d962c2962848169e739c4854be8ddf2ceb8fc6ce409d46f68c7bb756b33e';
+   const corrected='fee9c143c7fe8819db999f63fa178fcb72d14d1af1e1d286877253b94f950191';
+   const digest=data=>crypto.createHash('sha256').update(data).digest('hex');
+   if(digest(bytes)!==(successor?corrected:original))throw new Error('Unexpected release protocol.');
+   const canonical=successor?Buffer.from(bytes.toString().replace(
+    'export const logicalArtifactLimitBytes=5_000_000_000,logicalCiphertextLimitBytes=logicalArtifactLimitBytes-50_000_000;',
+    'export const logicalCiphertextLimitBytes=2_950_000_000;')):bytes;
+   if(digest(canonical)!==original)throw new Error('Substantive release protocol difference.');
+   hash.update(String(canonical.length)+'\n').update(canonical);
+   protocolSeen=true;
+  }else if(stat.isDirectory()){
    for(const name of (await fs.readdir(path)).sort())await walk(path==='.'?name:path+'/'+name);
   }else if(stat.isSymbolicLink())hash.update(JSON.stringify(await fs.readlink(path))+'\n');
   else{
@@ -136,6 +152,7 @@ async function gameRuntimeHash(fs,crypto){
   }
  }
  await walk('.');
+ if(!protocolSeen)throw new Error('Missing release protocol.');
  return hash.digest('hex');
 }
 
@@ -198,7 +215,7 @@ export async function verifyBootstrapRuntime(previous,candidate,{run=command,reg
   // The unchanged runtime Dockerfile adds ten COPY layers and one RUN layer.
   const runtimeLayers=11;
   assert.ok(Array.isArray(layers)&&layers.length>runtimeLayers&&layers.every(layer=>imageDigest.test(layer)));
-  const script='import * as fs from "node:fs/promises";import * as crypto from "node:crypto";console.log(await ('+gameRuntimeHash.toString()+')(fs,crypto));';
+  const script='import * as fs from "node:fs/promises";import * as crypto from "node:crypto";console.log(await ('+gameRuntimeHash.toString()+')(fs,crypto,'+(reference===candidate)+'));';
   const hash=(await run('docker',['run','--pull=never','--rm','--network','none','--read-only','--cap-drop','ALL',
    '--security-opt','no-new-privileges','--entrypoint','node',reference,'--input-type=module','-e',script],{timeout:60000})).trim();
   assert.match(hash,/^[a-f0-9]{64}$/);

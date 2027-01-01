@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import {applicationBackupQuery,applicationInputs,checkCompatibleChange,readApplicationBackup,readApplicationRecovery,readCompatibleReview,readProtectedLogical} from '../deployment/release/application-authority.mjs';
 import {imageRepository} from '../deployment/release/image-policy.mjs';
 import {applicationProofProtocol,compatibleApplicationProfile,riskBasedApplicationProfile} from '../deployment/release/application-policy.mjs';
-import {inspectApplicationChange} from '../deployment/release/application-change.mjs';
+import {captureCorrection,inspectApplicationChange} from '../deployment/release/application-change.mjs';
 import {signProof,verifyProof} from '../deployment/release/proof.mjs';
 import {proof,runtimeEnv} from './fixtures/release-image.mjs';
 
@@ -92,12 +92,14 @@ test('the exact Land and NPC rollout requires the reviewed runtime and the signe
  const use=(raw=storageDelta,drift=false)=>async(executable,args)=>{
   assert.equal(executable,'git');
   if(args[0]==='merge-base')assert.deepEqual(args,['merge-base','--is-ancestor',baselineSha,sha]);
-  else if(args.includes('--raw'))return raw;
+  else if(args.includes('--raw')&&args.at(-1)==='--')return raw;
   else{
-   assert.deepEqual(args.slice(0,8),['diff','--quiet','--no-ext-diff','--no-textconv','--ignore-submodules=none',
+   assert.deepEqual(args.slice(0,12),['diff','--raw','-z','--no-abbrev','--no-renames','--no-ext-diff','--no-textconv','--no-relative','--ignore-submodules=none',
     '371faede6af7f7cacacb89cee50d39ea7006fdf4',baselineSha,'--']);
    for(const path of ['src','migrations','deployment','rulesets','Dockerfile','package-lock.json'])assert.ok(args.includes(':(top)knights-reforged/'+path));
-   if(drift)throw new Error('Changed protected runtime.');
+   assert.deepEqual(args.filter(arg=>arg.includes('exclude')),['application-authority','application-change'].map(n=>':(top,exclude)knights-reforged/deployment/release/'+n+'.mjs'));
+   return Buffer.from(Object.entries(captureCorrection).map(([path,oid])=>
+    `:100644 100644 ${sha} ${drift?baselineSha:oid} M\0${path}\0`).join(''));
   }
  };
  const expected={digest:exactDigest,classification:'compatible',changedFiles:10};

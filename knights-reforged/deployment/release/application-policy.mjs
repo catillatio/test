@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {digest,sha,uuid} from './protocol.mjs';
+import {digest,logicalCiphertextLimitBytes,sha,uuid} from './protocol.mjs';
 import {imageRepository,imageDigest} from './image-policy.mjs';
 
 export const applicationProofProtocol='kingdom-application-release-proof-v1';
@@ -68,7 +68,7 @@ function checkLogicalBackup(logical,recovery,env,issued,expiry,profile){
  assert.match(logical.jobId??'',/^gh_[1-9][0-9]{0,15}_1_[a-f0-9]{32}$/);
  for(const key of ['ciphertextSha256','plaintextSha256'])assert.match(logical[key]??'',digest);
  for(const key of ['plaintextBytes','ciphertextBytes'])assert.ok(Number.isSafeInteger(logical[key])&&logical[key]>100000);
- assert.ok(logical.ciphertextBytes>logical.plaintextBytes);
+ assert.ok(logical.ciphertextBytes>logical.plaintextBytes&&logical.ciphertextBytes<=logicalCiphertextLimitBytes);
  assert.match(logical.recipient??'',ageRecipient);
  for(const key of ['recipient','sourceClusterDigest','sourceState'])assert.equal(logical[key],recovery[key],'The backup and verified recovery evidence disagree.');
  if(env.KINGDOM_BACKUP_RECIPIENT!==undefined)assert.equal(logical.recipient,env.KINGDOM_BACKUP_RECIPIENT);

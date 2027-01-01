@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {digest,logicalCiphertextLimitBytes,sha,uuid} from './protocol.mjs';
+import {digest,logicalArtifactLimitBytes,logicalCiphertextLimitBytes,sha,uuid} from './protocol.mjs';
 import {imageDigest,imageRepository} from './image-policy.mjs';
 import {boundedBody,command} from './image.mjs';
 import {archiveDownloadURL,selectRecoveryArchive} from './rehearsal.mjs';
@@ -86,7 +86,7 @@ export function applicationInputs(env){
 
 export async function checkCompatibleChange(input,candidateSha,{runCommand=command,preflight=false,verifiedBootstrapSha}={}){
  assert.ok(isCompatibleApplication(input.profile));
- const {inspectApplicationChange,inspectBootstrapChange,inspectReviewedStorageChange,reviewedStorageRuntimeSha}=await import('./application-change.mjs');
+ const {inspectApplicationChange,inspectBootstrapChange,inspectReviewedStorageChange,reviewedStorageRuntimeSha,checkStoragePredecessor}=await import('./application-change.mjs');
  assert.match(candidateSha??'',sha);assert.match(input.baselineSha??'',sha);
  assert.notEqual(input.baselineSha,candidateSha,'Review requires two distinct commit identities.');
  await runCommand('git',['merge-base','--is-ancestor',input.baselineSha,candidateSha]);
@@ -96,11 +96,11 @@ export async function checkCompatibleChange(input,candidateSha,{runCommand=comma
  if(storage){
   assert.ok(preflight||input.baselineSha===verifiedBootstrapSha,'The reviewed storage rollout requires the signed forward bootstrap deployment.');
   const buildPaths=['src','views','public','rulesets','migrations','deployment','Dockerfile','.dockerignore','package.json','package-lock.json','tsconfig.json'];
-  const controllerPaths=['application-authority.mjs','application-change.mjs','run.mjs'];
+  const controllerPaths=['application-authority.mjs','application-change.mjs'];
   try{
-   await runCommand('git',['diff','--quiet','--no-ext-diff','--no-textconv','--ignore-submodules=none',reviewedStorageRuntimeSha,input.baselineSha,'--',
+   checkStoragePredecessor(await runCommand('git',['diff','--raw','-z','--no-abbrev','--no-renames','--no-ext-diff','--no-textconv','--no-relative','--ignore-submodules=none',reviewedStorageRuntimeSha,input.baselineSha,'--',
     ...buildPaths.map(path=>':(top)knights-reforged/'+path),
-    ...controllerPaths.map(path=>':(top,exclude)knights-reforged/deployment/release/'+path)]);
+    ...controllerPaths.map(path=>':(top,exclude)knights-reforged/deployment/release/'+path)],{trim:false,encoding:'buffer',maxBuffer:64*1024}));
   }catch{throw new Error('The bootstrap runtime differs from the reviewed storage predecessor.');}
  }
  const inspect=input.profile===applicationBootstrapProfile?inspectBootstrapChange:inspectApplicationChange;
@@ -327,7 +327,7 @@ export async function readProtectedLogical(input,env,{fetcher=globalThis.fetch,n
  step(release,'Promote a compatible application image after independent recovery and read-only checks','skipped');
  assert.equal(String(artifact.id),input.artifactId);assert.equal(artifact.name,(recoveryPoint?'kingdom-logical-recovery-':'kingdom-recovery-')+input.runId+'-1');
  assert.equal(artifact.expired,false);assert.equal(artifact.digest,input.artifactDigest);
- assert.ok(Number.isSafeInteger(artifact.size_in_bytes)&&artifact.size_in_bytes>0&&artifact.size_in_bytes<=3_000_000_000);
+ assert.ok(Number.isSafeInteger(artifact.size_in_bytes)&&artifact.size_in_bytes>0&&artifact.size_in_bytes<=logicalArtifactLimitBytes);
  assert.equal(artifact.workflow_run?.id,run.id);assert.equal(artifact.workflow_run.head_sha,env.GITHUB_SHA);
  assert.equal(artifact.workflow_run.head_branch,branch);assert.equal(artifact.workflow_run.repository_id,repositoryId);
  assert.equal(artifact.workflow_run.head_repository_id,repositoryId);
@@ -379,6 +379,7 @@ export async function readProtectedRecoveryPoint(input,settings,env,profile,{fet
  assert.ok(capture<=observed&&observed-capture<snapshotAgeFor(profile),'The logical recovery point is outside the release freshness window.');
  const archive=await readProtectedLogical({runId:input.runId,artifactId:logical.backupArtifactId,artifactDigest:logical.backupArtifactDigest},
   {...env,GITHUB_SHA:run.head_sha},{fetcher,now,recoveryPoint:true});
+ assert.ok(archive.size_in_bytes<=logical.ciphertextBytes+logicalArtifactLimitBytes-logicalCiphertextLimitBytes,'Logical artifact exceeds its packaging allowance.');
  assert.equal(timestamp(archive.expires_at),timestamp(logical.expiresAt));
  assert.ok(timestamp(artifact.expires_at)>=timestamp(archive.expires_at),'The receipt expires before its archive.');
  return logical;

@@ -10,7 +10,7 @@ import http from 'node:http';import https from 'node:https';
 import net from 'node:net';import tls from 'node:tls';
 import dns from 'node:dns';import dgram from 'node:dgram';
 import child from 'node:child_process';import workers from 'node:worker_threads';
-import {backupDumpWindowMs,checkJobReport,logicalCiphertextLimitBytes,releaseBudget,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
+import {backupDumpWindowMs,checkJobReport,releaseBudget,requestLifetimeMs} from '../../deployment/release/protocol.mjs';
 
 const mode=process.env.FIXTURE_MODE;
 const stalledRestore=['restore_stalls','restore_backend_lingers','restore_backend_unreadable'].includes(mode);
@@ -55,7 +55,7 @@ for(const [module,names]of[[http,['request','get']],[https,['request','get']],[n
  [child,['spawn','exec','execFile','fork','spawnSync','execSync','execFileSync']],[workers,['Worker']]])for(const name of names)module[name]=block;
 syncBuiltinESMExports();globalThis.fetch=block;
 
-const status={accounts:452,bots:450,active_bots:450,schemaHead:request.mode==='verify'||mode.startsWith('later_')?'055_achievement_gold_lookup.sql':'054_account_erasure.sql',initialized:true,sourceBytes:mode==='logical_source_larger_than_cap'?'20700000000':'2000000',clusterId:'1234567890'};
+const status={accounts:452,bots:450,active_bots:450,schemaHead:request.mode==='verify'||mode.startsWith('later_')?'055_achievement_gold_lookup.sql':'054_account_erasure.sql',initialized:true,sourceBytes:mode.startsWith('logical_large_')?'20700000000':'2000000',clusterId:'1234567890'};
 const plain={sha256:'1'.repeat(64),bytes:200000},cipher={sha256:'2'.repeat(64),bytes:200500};
 const temporary='/offline-worker-only/kingdom-release-fixture';
 const snapshot='00000003-0000001B-1';
@@ -171,7 +171,10 @@ const fixture={
   const lateFailure=['','encryption_space_lost','download_space_lost','decryption_space_lost','restore_space_lost'][stage];
   if(mode===lateFailure)return {bavail:reserve+planned,bsize:1n};
   if(stage===0){
-   if(mode==='logical_source_larger_than_cap')return {bavail:7000000000n,bsize:1n};
+   if(mode.startsWith('logical_large_')){
+    const available={logical_large_ceiling:12000000000n,logical_large_scratch:8000000000n,logical_large_low:7000000000n}[mode];
+    return {bavail:available/4096n,bsize:4096n};
+   }
    if(['below_rounded_limit','exact_rounded_limit','above_rounded_limit'].includes(mode)){
     // 2,002,944 + 2,068,480 + 4,096, before reserve.
     const limit=33763n;
@@ -268,7 +271,7 @@ const fixture={
   const restoring=executable==='pg_restore'&&args[0]!=='--list';
   currentTool=upgrade?'copy-migration-check':restoring?'restore-copy':executable==='pg_dump'?'backup':'other';
   let output='',failed=false;
-  const expectedCap=executable==='pg_dump'?(mode==='logical_source_larger_than_cap'?logicalCiphertextLimitBytes-1024*1024:2000000):
+  const expectedCap=executable==='pg_dump'?({logical_large_ceiling:4948726256,logical_large_scratch:3932372992}[mode]??2000000):
    executable==='age-keygen'&&args[0]==='-o'?4096:
    executable==='age'?args[0]==='--encrypt'?265616:200000:undefined;
   assert.equal(cap,expectedCap===undefined?undefined:'--fsize='+expectedCap+':'+expectedCap);

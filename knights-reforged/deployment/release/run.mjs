@@ -7,7 +7,7 @@ import {join,dirname} from 'node:path';
 import {spawn} from 'node:child_process';
 import {releaseInputs} from './guard.mjs';
 import {candidateDigest} from './candidate.mjs';
-import {backupDumpWindowMs,checkRequest,checkJobReport,checkGrantExpiry,copyName,logicalCiphertextLimitBytes,logicalObjectPrefix,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
+import {backupDumpWindowMs,checkRequest,checkJobReport,checkGrantExpiry,copyName,logicalArtifactLimitBytes,logicalCiphertextLimitBytes,logicalObjectPrefix,protocol,releaseBudget,requestLifetimeMs,reportDeadline} from './protocol.mjs';
 import {getFile,getReport,fileDigest} from './transfer.mjs';
 import {recoveryStore} from './store.mjs';
 import {readSignedProof,signProof} from './proof.mjs';
@@ -22,7 +22,7 @@ import {applicationInputs,checkCompatibleChange,readApplicationPoint,readApplica
 import {applicationAdmissionMs,applicationBootstrapProfile,applicationCoverageDeadline,applicationProofDeadline,bootstrapReverseReserveMs,applicationProofProtocol,checkApplicationDiff,checkApplicationProof,checkGabeTree,
  gabeProductPaths,gabeRecoveryProfile,imageRollbackPin,isCompatibleApplication,recoveryPointProfile,riskBasedApplicationProfile,snapshotMinRemainingMs} from './application-policy.mjs';
 import {waitForRecoveryArtifact} from './wait-recovery-artifact.mjs';
-import {checkLogicalCost} from './logical-cost.mjs';
+import {checkLogicalCost,checkLogicalRunnerSpace} from './logical-cost.mjs';
 import {bootstrapPredecessor} from './rollback-proof.mjs';
 
 const base=new URL('../../',import.meta.url).pathname;
@@ -267,6 +267,7 @@ async function main(){
   assert.equal(backupKey,logicalObjectPrefix(settings.sha,request.jobId)+'realm.dump.age');
   checkJobReport(report,request);
   assert.ok(report.backup.encryptedBytes<=logicalCiphertextLimitBytes);
+  assert.ok(artifact.size_in_bytes<=report.backup.encryptedBytes+logicalArtifactLimitBytes-logicalCiphertextLimitBytes);
   assert.deepEqual(await fileDigest(folder+'/realm.dump.age'),{sha256:report.backup.encryptedSha256,bytes:report.backup.encryptedBytes});
   return {backupArtifactId:String(artifact.id),backupArtifactDigest:artifact.digest,jobId:request.jobId,expiresAt:new Date(artifact.expires_at).toISOString(),
    capturedAt:report.logical.capturedAt,sourceState:report.logical.sourceState,sourceClusterDigest:report.sourceClusterDigest,recipient:report.backup.recipient,
@@ -288,7 +289,9 @@ async function main(){
    if(evidence)await during('BACKUP_RESTORE_VERIFICATION',async()=>{
     const retentionDays=await store.checkLogicalRetention();
     if(capture)assert.ok(retentionDays>=5,'Logical recovery point needs at least five days of bucket retention.');
-    await checkLogicalCost(settings,process.env,retentionDays);
+    await checkLogicalRunnerSpace(process.env);
+    const estimate=await checkLogicalCost(settings,process.env,retentionDays);
+    console.log('LOGICAL_GUARDED_ESTIMATE_USD: '+estimate.guardedEstimate.toFixed(6));
     if(capture)await store.claimLogicalPoint({sourceSha:settings.sha,runId:process.env.GITHUB_RUN_ID});
    });
    const {request,report,backupKey}=await requestJob(mode,evidence?.recovery);

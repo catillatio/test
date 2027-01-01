@@ -5,10 +5,12 @@ import {gunzipSync,gzipSync} from 'node:zlib';
 import {applicationInputs,readProtectedRecoveryPoint,recoveryPointReceipt,restoreEvidenceFloor} from '../deployment/release/application-authority.mjs';
 import {applicationBootstrapProfile,applicationProofDeadline,applicationProofProtocol,checkApplicationProof,
  compatibleApplicationProfile,recoveryPointProfile,riskBasedApplicationProfile} from '../deployment/release/application-policy.mjs';
-import {inspectApplicationChange,inspectBootstrapChange} from '../deployment/release/application-change.mjs';
+import {readFile} from 'node:fs/promises';
+import {logicalArtifactLimitBytes,logicalCiphertextLimitBytes} from '../deployment/release/protocol.mjs';
+import {captureCorrection,checkStoragePredecessor,inspectApplicationChange,inspectBootstrapChange} from '../deployment/release/application-change.mjs';
 import {bootstrapReverseApplication,rollbackInputs} from '../deployment/release/code-rollback.mjs';
 import {imageRepository,imagePolicy} from '../deployment/release/image-policy.mjs';
-import {registryClient,verifyBootstrapRuntime} from '../deployment/release/image.mjs';
+import {gameRuntimeHash,registryClient,verifyBootstrapRuntime} from '../deployment/release/image.mjs';
 import {restoreDefaultPreDeploy} from '../deployment/release/image-deploy.mjs';
 import {prepareRollbackCommand} from '../deployment/release/rollback-command.mjs';
 import {bootstrapPredecessor,bootstrapRollbackProtocol,codeRollbackProtocol,qualifiedRollbackTarget,verifyRollbackProof} from '../deployment/release/rollback-proof.mjs';
@@ -29,7 +31,7 @@ const env={GITHUB_REPOSITORY:repository,GITHUB_REF:'refs/heads/'+branch,GITHUB_E
  KINGDOM_BACKUP_KEY_VERIFIED:'true',KINGDOM_BACKUP_RECIPIENT:recipient,KINGDOM_RELEASE_IMAGE_REFERENCE:imageRepository+'@sha256:'+alternate};
 const logical={backupArtifactId:'903',backupArtifactDigest:'sha256:'+hex,capturedAt:date(-24*hour),expiresAt:date(7*day),
  jobId:'gh_902_1_'+'1'.repeat(32),recipient,sourceClusterDigest:alternate,sourceState:hex,
- plaintextBytes:200000,plaintextSha256:hex,ciphertextBytes:200500,ciphertextSha256:alternate};
+ plaintextBytes:2875000000,plaintextSha256:hex,ciphertextBytes:2875800000,ciphertextSha256:alternate};
 const snapshot={id:uuid(5),volumeId:uuid(6),volumeInstanceId:uuid(7),serviceId:uuid(8),createdAt:logical.capturedAt,expiresAt:logical.expiresAt};
 const recovery={archiveId:'904',archiveZipSha256:alternate,authenticationArtifactId:'905',createdAt:date(-30*day),
  recipient,sourceClusterDigest:alternate,sourceState:hex,preservationSha256:alternate};
@@ -124,21 +126,50 @@ test('authenticated logical receipts bind the archived run, capture clock, owner
   return result;
  }
  assert.deepEqual(await consume(),logical);
+ const boundary=await consume(x=>{
+  x.archive.size_in_bytes=logicalArtifactLimitBytes;
+  x.receipt.logical.plaintextBytes=4_948_726_256;
+  x.receipt.logical.ciphertextBytes=logicalCiphertextLimitBytes;
+ });
+ assert.equal(boundary.ciphertextBytes,4_950_000_000);
  for(const mutate of [
   x=>x.run.triggering_actor.login='other',x=>x.jobs[1].steps.at(-1).conclusion='success',x=>x.jobs[1].steps.at(-2).conclusion='success',
   x=>x.jobs[1].steps.splice(-2,1),
   x=>x.archive.digest='sha256:'+alternate,x=>x.archive.expired=true,x=>x.receipt.sourceDatabase='other',
-  x=>x.receipt.logical.capturedAt=date(-31*hour),x=>x.receipt.logical.ciphertextBytes=3_000_000_000,
+  x=>x.receipt.logical.capturedAt=date(-31*hour),x=>x.receipt.logical.ciphertextBytes=logicalCiphertextLimitBytes+1,
+  x=>x.archive.size_in_bytes=logicalArtifactLimitBytes+1,x=>x.archive.size_in_bytes=logical.ciphertextBytes+50_000_001,
   x=>x.artifact.workflow_run.head_sha=sha,x=>x.jobs[1].steps.splice(4,1),
  ])await assert.rejects(consume(mutate));
  await assert.rejects(consume(undefined,{...env,KINGDOM_BACKUP_KEY_VERIFIED:'false'}));
 });
 
+test('the image comparator folds only the pinned one-line size declaration and preserves metadata',async()=>{
+ const current=await readFile(new URL('../deployment/release/protocol.mjs',import.meta.url),'utf8');
+ const previous=current.replace(/^export const logicalArtifactLimitBytes=.*$/m,'export const logicalCiphertextLimitBytes=2_950_000_000;');
+ const runtime=(text,successor,mode=0o100644)=>gameRuntimeHash({
+  lstat:async path=>({mode,uid:1000,gid:1000,isFile:()=>true,isDirectory:()=>!path.endsWith('.mjs')}),
+  readdir:async path=>text===null?[]:[{'.':'deployment',deployment:'release','deployment/release':'protocol.mjs'}[path]],
+  readFile:async()=>Buffer.from(text)
+ },{createHash},successor);
+ const before=await runtime(previous,false);
+ assert.equal(await runtime(current,true),before);
+ assert.notEqual(await runtime(current,true,0o100755),before);
+ for(const [text,side] of [[null,true],[previous,true],[current,false],[current+' ',true],[previous+' ',false]])
+  await assert.rejects(runtime(text,side),/protocol/);
+});
+
 test('bootstrap refuses any product diff, requires exact image/runtime, and retains the old one-hour proof',async()=>{
  const raw=path=>Buffer.from(`:100644 100644 ${sha} ${baseInput.baselineSha} M\0${path}\0`);
  const workflow='.github/workflows/production-release.yml';
- assert.equal(inspectBootstrapChange(raw(workflow),bootstrapPredecessor.sourceSha,sha).classification,'bootstrap');
- assert.throws(()=>inspectBootstrapChange(Buffer.concat([raw(workflow),raw('knights-reforged/src/land.ts')]),bootstrapPredecessor.sourceSha,sha));
+ const delta=Buffer.from(Object.entries(captureCorrection).map(([path,oid])=>`:100644 100644 ${sha} ${oid} M\0${path}\0`).join(''));
+ const bootstrap=changes=>inspectBootstrapChange(Buffer.concat([raw(workflow),changes]),bootstrapPredecessor.sourceSha,sha);
+ assert.equal(bootstrap(delta).classification,'bootstrap');
+ checkStoragePredecessor(delta);
+ for(const altered of [delta.subarray(0,-1),Buffer.alloc(0),Buffer.from(delta.toString().replace('100644','100755')),
+  Buffer.from(delta.toString().replace(Object.values(captureCorrection)[0],baseInput.baselineSha)),
+  Buffer.concat([delta,delta]),Buffer.concat([delta,raw('knights-reforged/src/land.ts')])]){
+  assert.throws(()=>bootstrap(altered));assert.throws(()=>checkStoragePredecessor(altered));
+ }
  assert.throws(()=>inspectApplicationChange(raw(workflow),bootstrapPredecessor.sourceSha,sha));
  const info={Os:'linux',Architecture:'amd64',Config:{User:'node',Labels:{'org.opencontainers.image.revision':sha}},RootFS:{Layers:Array(12).fill('sha256:'+hex)}};
  const to=env.KINGDOM_RELEASE_IMAGE_REFERENCE;

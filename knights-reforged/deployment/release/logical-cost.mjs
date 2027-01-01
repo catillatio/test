@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {railwayClient} from './registrar-config.mjs';
-import {uuid} from './protocol.mjs';
+import {statfs} from 'node:fs/promises';
+import {logicalArtifactLimitBytes,logicalCiphertextLimitBytes,uuid} from './protocol.mjs';
 
 export const logicalWorkerLimits=Object.freeze({vCPUs:2,memoryGB:8});
 // Maximum incremental estimate for one protected logical capture. Periodic
@@ -12,19 +13,36 @@ const compute=(limits,minutes)=>(limits.vCPUs*20+limits.memoryGB*10)*minutes/mon
 // observed post-dump period. Traffic and Linux caching were both present.
 // Preserve that reserve when assessing the same live source and release cap.
 const sourceMemoryReserve=0.131;
+// Shared bootstrap allowance. Run 53055185459 used ~$0.01530 of sampled
+// worker + primary resources. Include its own $0.131 tail and round up.
+const priorAttemptReserve=0.147;
+
+// The upload and independent extraction overlap on the hosted runner.
+// Budget both on either mount even when the provider co-locates the paths.
+export async function checkLogicalRunnerSpace(env,{space=statfs}={}){
+ for(const path of [env.GITHUB_WORKSPACE,env.RUNNER_TEMP]){
+  assert.ok(path);
+  const {bavail,bsize}=await space(path,{bigint:true});
+  const required=2n*BigInt(logicalArtifactLimitBytes)+128n*1024n*1024n;
+  assert.ok(bsize>0n&&bavail*bsize>required,'Insufficient runner scratch for the retained logical archive.');
+ }
+}
 
 // Direct-phase model at published decimal-GB rates. General database memory
 // after the dump, transport overhead beyond the allowance and provider setup
 // are not measured by these phase clocks. This is not a billing guarantee.
 export function logicalCostModel({worker,source,game,retentionDays,rolloutSeconds}){
- const transfer=3.05*0.05;
- const storage=2.95*0.015*(retentionDays+1)/30;
+ // Reserve 4% wire overhead (previously 0.10 GB on 2.95 GB) and a
+ // partial lifecycle day. Always price the maximum, even on smaller disks.
+ const encryptedGB=logicalCiphertextLimitBytes/1_000_000_000;
+ const transfer=encryptedGB*1.04*0.05;
+ const storage=encryptedGB*0.015*(retentionDays+1)/30;
  const workerCost=compute(worker,24);
  const sourceCost=compute(source,12.75);
  const rollout=compute(game,rolloutSeconds/60);
  const directPhaseTotal=transfer+storage+workerCost+sourceCost+rollout;
- return {transfer,storage,worker:workerCost,source:sourceCost,rollout,directPhaseTotal,sourceMemoryReserve,
-  guardedEstimate:directPhaseTotal+sourceMemoryReserve};
+ return {transfer,storage,worker:workerCost,source:sourceCost,rollout,directPhaseTotal,sourceMemoryReserve,priorAttemptReserve,
+  guardedEstimate:directPhaseTotal+sourceMemoryReserve+priorAttemptReserve};
 }
 
 const limitQuery=`query KingdomLogicalCost($projectId:String!,$environmentId:String!,$worker:String!,$source:String!,$game:String!){

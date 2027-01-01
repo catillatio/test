@@ -577,6 +577,8 @@ jobs:
         timeout-minutes: 6
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
+          # Encrypted bytes cannot benefit from a second compression pass.
+          compression-level: 0
           name: kingdom-logical-recovery-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             .release-artifacts/realm.dump.age
