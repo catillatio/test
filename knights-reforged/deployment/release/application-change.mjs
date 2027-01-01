@@ -83,7 +83,7 @@ export function inspectApplicationChange(raw,baselineSha,candidateSha){
 // No other change to the protected predecessor tree can ride with #133.
 export const captureCorrection=Object.freeze({
  'knights-reforged/deployment/release/application-policy.mjs':'82e6ee3829a16c712c37b41302f17865a7bc7276',
- 'knights-reforged/deployment/release/image.mjs':'c617811a0a1e1966ccb08e166c0afdd2beb9ca1a',
+ 'knights-reforged/deployment/release/image.mjs':'ce5178c1b6c19e929361ce76f8fdf33a26b0d040',
  'knights-reforged/deployment/release/logical-cost.mjs':'4787060ed5df877b94eeb17439b2e127e09efc37',
  'knights-reforged/deployment/release/protocol.mjs':'f5701a8b5be605cbc760eeba949229165e637d9f',
  'knights-reforged/deployment/release/run.mjs':'75ab75deab858f1500a23ead23cb4677927ced38',

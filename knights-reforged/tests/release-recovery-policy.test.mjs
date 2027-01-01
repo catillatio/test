@@ -279,9 +279,9 @@ test('a healthy guarded reverse restores only the exact pre-deploy command witho
 });
 
 test('bootstrap accepts only the authenticated WORKDIR timestamp delta for the reviewed OS',async()=>{
- // Exact 93-byte layers from artifacts 18125540325 and 18199337414, audited in run 52655169857.
+ // Exact 93-byte layers from images 18125540325 and 18371232019, authenticated in run 53067647268.
  const oldGzip=Buffer.from('H4sIAAAAAAAA/0osKNBnoDEwMDAwMDc1BdMGBgboNJhtaGpsaGJmZmhsaMJgYGhgYGzAoGBKa4eBQGlxSWIRg4EBpeage24UjIJRMAoGOQAEAAD//2BJYv8ABgAA','base64');
- const newGzip=Buffer.from('H4sIAAAAAAAA/+zPuw3AMAgGYUbJBjlk//I83sDKY/8oLt1GSCn4mqNC0MfYLRhAk2aBtXN2FReqrbrhUNw2RR/2us+rHwZf96zPpZTSzz0BAAD//5fPD4wABgAA','base64');
+ const newGzip=Buffer.from('H4sIAAAAAAAA/0osKNBnoDEwMDAwMDc1BdMGBgboNJhtaGpsaGpqbmxmZMRgYGhgYGzKoGBKa4eBQGlxSWIRg4EBpeage24UjIJRMAoGOQAEAAD//8YnDYAABgAA','base64');
  const os=[
   'ec942b7e34ffedd8bc90eaa194d0b91defc1448e9ba4e797e025c7fcb0bbc7c2','e30e0df2eac5f8d495f2d325d55f7cab6eea2db4f2673227285a4256473a92f5',
   'f2345991c2d691e26069b64262fcf5a2ed1935a9d38f62036ca20647380901e1','24dc44f70919ec8256f01328063cb6b2e9c523d7e5ccf08482a3b3d806a72a81',
@@ -292,7 +292,7 @@ test('bootstrap accepts only the authenticated WORKDIR timestamp delta for the r
  function fixture({blob=newGzip,changeInfo=()=>{},changeConfig=()=>{},gameHash=hex}={}){
   const values=new Map(),blobs=new Map();
   const requests=[];
-  const specs=[[from,oldGzip,'2026-12-29T07:35:40.518555771Z'],[to,blob,'2026-12-30T01:09:53.012724974Z']];
+  const specs=[[from,oldGzip,'2026-12-29T07:35:40.518555771Z'],[to,blob,'2027-01-01T00:47:19.601700692Z']];
   for(const [reference,gzip,created] of specs){
    const diffIds=[...os,dig(gunzipSync(gzip)),...Array(11).fill(dig(Buffer.from('runtime layer')))];
    const config={os:'linux',architecture:'amd64',config:{WorkingDir:'/app'},rootfs:{type:'layers',diff_ids:diffIds},
@@ -328,7 +328,15 @@ test('bootstrap accepts only the authenticated WORKDIR timestamp delta for the r
  await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeInfo:x=>{x.RootFS.Layers[0]='sha256:'+alternate;}})),/reviewed OS base/);
  await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeInfo:x=>{x.Id='sha256:'+alternate;}})));
  await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeConfig:x=>{x.history[5].created_by='RUN mkdir /app';}})));
- await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeConfig:x=>{x.history[5].created='2020-01-01T00:00:00Z';}})));
+ for(const created of ['2020-01-01T00:00:00Z','2027-01-01T01:05:00Z','2027-02-30T00:47:19Z','missing timestamp']){
+  await assert.rejects(verifyBootstrapRuntime(from,to,fixture({changeConfig:x=>{x.history[5].created=created;}})),
+   {code:'WORKDIR_EVIDENCE_REJECTED'});
+ }
+
+ const badChecksum=gunzipSync(newGzip);
+ badChecksum[153]=badChecksum[153]===48?49:48;
+ const checksumChange=gzipSync(badChecksum);checksumChange[9]=0xff;
+ await assert.rejects(verifyBootstrapRuntime(from,to,fixture({blob:checksumChange})),{code:'WORKDIR_EVIDENCE_REJECTED'});
 
  const tar=gunzipSync(newGzip);
  tar.write('0000777\0',100,'latin1');
