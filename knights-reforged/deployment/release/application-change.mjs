@@ -79,9 +79,32 @@ export function inspectApplicationChange(raw,baselineSha,candidateSha){
  return applicationChange(raw,baselineSha,candidateSha,tiers.has('compatible')?'compatible':'presentation',paths.size);
 }
 
+// Pin the reviewed capture correction on both sides of the bootstrap.
+// No other change to the protected predecessor tree can ride with #133.
+export const captureCorrection=Object.freeze({
+ 'knights-reforged/deployment/release/application-policy.mjs':'82e6ee3829a16c712c37b41302f17865a7bc7276',
+ 'knights-reforged/deployment/release/image.mjs':'c617811a0a1e1966ccb08e166c0afdd2beb9ca1a',
+ 'knights-reforged/deployment/release/logical-cost.mjs':'4787060ed5df877b94eeb17439b2e127e09efc37',
+ 'knights-reforged/deployment/release/protocol.mjs':'f5701a8b5be605cbc760eeba949229165e637d9f',
+ 'knights-reforged/deployment/release/run.mjs':'75ab75deab858f1500a23ead23cb4677927ced38',
+ 'knights-reforged/deployment/release/wait-recovery-artifact.mjs':'22194803e9df457d43014b827186573e82489668',
+ 'knights-reforged/deployment/release/worker.mjs':'d4820d6c5e012d398e639c6ed02efd00f914a656',
+});
+export function checkStoragePredecessor(raw){
+ assert.ok(Buffer.isBuffer(raw)&&raw.length<=64*1024);
+ const fields=raw.toString('latin1').split('\0'),remaining=new Set(Object.keys(captureCorrection));
+ assert.equal(fields.pop(),'');
+ for(let i=0;i<fields.length;i+=2){
+  const entry=ordinaryChange.exec(fields[i]),path=fields[i+1];
+  assert.ok(entry&&entry[1]!==zeroOid&&entry[1]!==entry[2]&&remaining.delete(path)&&captureCorrection[path]===entry[2]);
+ }
+ assert.equal(remaining.size,0);
+}
+
 // A one-time controller upgrade must not also change the running product.
 // Keep this exact scope distinct from the ordinary compatible allowlist.
 const bootstrapPaths=new Set([
+ ...Object.keys(captureCorrection),
  '.github/workflows/production-release.yml',
  ...['migrate.mjs','release/application-authority.mjs','release/application-change.mjs','release/application-policy.mjs','release/application-state.mjs',
   'release/code-rollback.mjs','release/image.mjs','release/run.mjs','release/rollback-proof.mjs','release/store.mjs',
@@ -90,6 +113,7 @@ const bootstrapPaths=new Set([
   'scripts/ci/test-manifest.json','tests/fixtures/release-controller.mjs','tests/release-application-authority.test.mjs',
   'tests/release-application-change.test.mjs','tests/release-application-state.test.mjs','tests/release-failures.test.mjs','tests/release-image-artifacts.test.mjs',
   'tests/release-artifacts.test.mjs','tests/release-deadlines.test.mjs',
+  'tests/fixtures/release-worker.mjs','tests/release-logical-cost.test.mjs','tests/release-worker-substages.test.mjs',
   'tests/release-rollback-guard.test.mjs','tests/release-recovery-policy.test.mjs'].map(name=>'knights-reforged/'+name),
 ]);
 export function inspectBootstrapChange(raw,baselineSha,candidateSha){
@@ -101,11 +125,13 @@ export function inspectBootstrapChange(raw,baselineSha,candidateSha){
  for(let i=0;i<fields.length;i+=2){
   const [,oldMode,newMode,oldOid,newOid,kind]=/^:([0-9]{6}) ([0-9]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AM])$/.exec(fields[i])??[];
   const path=fields[i+1];
+  if(Object.hasOwn(captureCorrection,path))assert.equal(newOid,captureCorrection[path],'Unreviewed capture change.');
   assert.ok(bootstrapPaths.has(path)&&!paths.has(path),'The bootstrap may change only reviewed release machinery.');
   assert.ok(newMode==='100644'&&newOid!==zeroOid&&oldOid!==newOid&&
     (kind==='M'&&oldMode==='100644'&&oldOid!==zeroOid||kind==='A'&&oldMode==='000000'&&oldOid===zeroOid));
   paths.add(path);
  }
+ assert.ok(Object.keys(captureCorrection).every(path=>paths.has(path)),'Incomplete capture correction.');
  assert.ok(paths.has('.github/workflows/production-release.yml'),'The bootstrap requires the protected controller change.');
  const digest=createHash('sha256').update(`kingdom-bootstrap-change-v1\0${baselineSha}\0${candidateSha}\0`).update(raw).digest('hex');
  return {digest,classification:'bootstrap',changedFiles:paths.size};

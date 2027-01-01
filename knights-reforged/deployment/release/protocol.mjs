@@ -6,7 +6,7 @@ export const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}
 export const digest=/^[a-f0-9]{64}$/;
 export const sha=/^[a-f0-9]{40}$/;
 export const protocol='kingdom-release-job-v2';
-export const logicalCiphertextLimitBytes=2_950_000_000;
+export const logicalArtifactLimitBytes=5_000_000_000,logicalCiphertextLimitBytes=logicalArtifactLimitBytes-50_000_000;
 export const logicalRecoveryRoot='kingdom-logical/';
 export function logicalObjectPrefix(commit,jobId){
  assert.match(commit,sha);

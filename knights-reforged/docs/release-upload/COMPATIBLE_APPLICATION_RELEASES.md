@@ -100,7 +100,10 @@ normal PR review, exact trusted merge, owner Production approval and
 `compatible-bootstrap-v1` profile accepts only the verified prior deployment
 and image and a Git delta limited to reviewable release machinery. It compares
 base layers, runtime configuration and unchanged built game bytes against two
-authenticated images. The independent approved review must bind the candidate
+authenticated images. Only the archive bound declaration in the shared protocol
+can differ outside the existing controller exclusions. The comparator checks both
+whole-file hashes, restores the single old declaration in memory, and verifies
+the original hash again. File metadata must still agree. The independent approved review must bind the candidate
 and explicitly attest to runtime parity, both-direction rollback and the
 controller review. No gameplay, schema, operator or archive cutover is part of
 bootstrap. Conditional create of a durable claim permits one stage for that
@@ -134,8 +137,8 @@ and NPC #129 delta immediately after the signed forward bootstrap. Admission
 matches a single commitment to the ten reviewed Git entries, including each
 file mode and the original and replacement blob. It also checks the bootstrap
 runtime against protected `371faede6af7f7cacacb89cee50d39ea7006fdf4`, allowing
-only the three controller files used for this check to differ within the build
-inputs. The safety job checks the scope and the owner's review. The protected
+only the two comparison modules and the seven pinned capture correction
+blobs within the build inputs. Missing pins and other changed paths fail closed. The safety job checks the scope and the owner's review. The protected
 job also verifies the live deployment's signed bootstrap proof and exact
 configured bootstrap SHA before it can issue a release proof.
 
@@ -148,6 +151,32 @@ human and mixed snapshots. The same qualified source point can serve the product
 release while its v2 freshness, epoch and retention checks pass. The product
 release does not capture a backup or create a restore copy. Its qualified
 code-only rollback is the authenticated bootstrap image.
+
+## Logical capture bounds
+
+The encrypted file gets at most 4,950,000,000 bytes inside a 5,000,000,000-byte
+ZIP envelope. The remaining 50 MB covers the manifest and packaging. Use one
+conditional PUT and no recompression of encrypted logical points. Both downloads
+and the encrypted digest, age round trip and archive list remain mandatory.
+The runner checks space for two concurrent copies and 128 MiB before claiming
+the UTC day. The daily claim remains consumed even on worker failure.
+
+The worker solves for the largest dump within source bytes, the encrypted limit
+and free blocks after reserving 128 MiB. Count a 64 KiB header allowance,
+16 bytes per 64 KiB chunk plus one extra tag, a 4 KiB identity and per-file
+rounding. At 4 KiB blocks, full admission requires more than 10,032,955,392 free
+bytes for up to 4,948,726,256 plaintext bytes. Less space lowers the file limit.
+Before opening the snapshot require space for at least 125% of the unfinished
+2,948,951,424-byte dump or the full smaller source. Recheck each later phase.
+These are capacity ceilings. Neither the completion size nor throughput is
+guaranteed. Stop on a size or time failure without retrying.
+
+At the reviewed maxima the Railway estimate is $0.6522 for this attempt's
+direct phases, including 4% transport overhead and eight object-days, plus
+$0.131 for source memory and $0.147 reserved for failed run 53055185459
+including its own memory tail. The $0.9302 total must remain within $1 at
+live limits. GitHub minutes and storage are separate. This estimate neither
+authorizes a schedule nor guarantees the eventual invoice.
 
 ## Cost admission and rollout
 

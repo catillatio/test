@@ -29,13 +29,31 @@ const identityLimitBytes=4096n;
 // chunk and a 64 KiB header allowance. RLIMIT_FSIZE enforces the result
 // even if a later age build needs a different amount of overhead.
 const ciphertextLimit=plainBytes=>plainBytes+((plainBytes+65535n)/65536n+1n)*16n+65536n;
-// Allow one MiB for age stream overhead within the absolute logical limit.
-const logicalPlaintextLimit=BigInt(logicalCiphertextLimitBytes)-1024n*1024n;
-async function requireScratch(folder,...newFiles){
- const {bavail,bsize}=await statfs(folder,{bigint:true});
+function fitsScratch({bavail,bsize},...newFiles){
  assert.ok(bavail>=0n&&bsize>0n,'Invalid temporary filesystem capacity.');
  const allocation=newFiles.reduce((sum,bytes)=>sum+(bytes+bsize-1n)/bsize*bsize,0n);
- assert.ok(bavail*bsize>scratchReserveBytes+allocation,'Insufficient temporary verification space.');
+ return bavail*bsize>scratchReserveBytes+allocation;
+}
+async function requireScratch(folder,...newFiles){
+ assert.ok(fitsScratch(await statfs(folder,{bigint:true}),...newFiles),'Insufficient temporary verification space.');
+}
+async function logicalDumpLimit(folder,sourceBytes){
+ // Solve for the largest enforceable file given the actual volume, including
+ // both live files, age framing, identity, block rounding and untouched reserve.
+ const capacity=await statfs(folder,{bigint:true});
+ const ceiling=BigInt(logicalCiphertextLimitBytes);
+ let low=0n,high=sourceBytes<ceiling?sourceBytes:ceiling;
+ while(low<high){
+  const plain=(low+high+1n)/2n,cipher=ciphertextLimit(plain);
+  if(cipher<=ceiling&&fitsScratch(capacity,plain,cipher,identityLimitBytes))low=plain;
+  else high=plain-1n;
+ }
+ // Run 53055185459 hit this limit without finishing. Require at least
+ // 25% room above that lower bound, or room for the entire smaller source.
+ const floor=2_948_951_424n*5n/4n;
+ assert.ok(low>=(sourceBytes<floor?sourceBytes:floor),'Insufficient logical archive growth headroom.');
+ console.log('LOGICAL_ARCHIVE_LIMIT: plaintext='+low+' encrypted='+ciphertextLimit(low));
+ return low;
 }
 
 function startWorkerBudget(request){
@@ -376,8 +394,8 @@ async function verifyRealm(request,source,restore,budget){
   // of its size. The kernel refuses writes beyond the ceiling.
   const sourceBytes=BigInt(sourceStatus.sourceBytes);
   assert.ok(sourceBytes>100000n&&sourceBytes<=BigInt(Number.MAX_SAFE_INTEGER),'Invalid source size for temporary verification.');
-  const dumpLimit=logical&&sourceBytes>logicalPlaintextLimit?logicalPlaintextLimit:sourceBytes;
-  await requireScratch(folder,dumpLimit,ciphertextLimit(dumpLimit),identityLimitBytes);
+  const dumpLimit=logical?await logicalDumpLimit(folder,sourceBytes):sourceBytes;
+  if(!logical)await requireScratch(folder,dumpLimit,ciphertextLimit(dumpLimit),identityLimitBytes);
   const dump=join(folder,'realm.dump'),encrypted=join(folder,'realm.dump.age'),downloaded=join(folder,'downloaded.dump.age'),restored=join(folder,'restored.dump'),identity=join(folder,'restore.agekey');
   gate='read-only-backup';
   const dumpArchive=snapshot=>{

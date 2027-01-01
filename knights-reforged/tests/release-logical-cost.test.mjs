@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {checkLogicalCost,logicalCostCeiling,logicalCostModel} from '../deployment/release/logical-cost.mjs';
+import {checkLogicalCost,checkLogicalRunnerSpace,logicalCostCeiling,logicalCostModel} from '../deployment/release/logical-cost.mjs';
 
 const serviceId=digit=>`${digit.repeat(8)}-1111-4111-8111-${digit.repeat(12)}`;
 const settings={projectId:serviceId('1'),environmentId:serviceId('2'),workerServiceId:serviceId('3'),gameServiceId:serviceId('4')};
@@ -11,8 +11,19 @@ const effective=({vCPUs,memoryGB})=>({containers:{cpu:vCPUs,memoryBytes:memoryGB
 test('logical release models direct phases separately from the previously observed source memory reserve',()=>{
  const model=logicalCostModel({worker,source:full,game:full,retentionDays:7,rolloutSeconds:345});
  assert.equal(logicalCostCeiling,1);
- assert.ok(model.directPhaseTotal>0.53&&model.directPhaseTotal<0.54);
- assert.ok(model.guardedEstimate>0.66&&model.guardedEstimate<0.68);
+ assert.equal(model.transfer.toFixed(4),'0.2574');
+ assert.equal(model.storage.toFixed(4),'0.0198');
+ assert.equal(model.directPhaseTotal.toFixed(4),'0.6522');
+ assert.equal(model.priorAttemptReserve,0.147);
+ assert.equal(model.sourceMemoryReserve,0.131);
+ assert.equal(model.guardedEstimate.toFixed(4),'0.9302');
+});
+
+test('logical runner requires room for export and extraction on both paths before the claim',async()=>{
+ const env={GITHUB_WORKSPACE:'work',RUNNER_TEMP:'temp'};
+ const check=low=>checkLogicalRunnerSpace(env,{space:async path=>({bavail:10134217728n+(low===path?0n:1n),bsize:1n})});
+ await check();
+ for(const path of ['work','temp'])await assert.rejects(check(path),/runner scratch/);
 });
 
 test('logical release checks the effective worker cap and production target before any dispatch',async()=>{
@@ -27,9 +38,10 @@ test('logical release checks the effective worker cap and production target befo
    assert.match(query,/^query/);assert.equal(variables.worker,settings.workerServiceId);return data;
   }});
  };
- assert.equal((await run()).guardedEstimate.toFixed(4),'0.6703');
+ assert.equal((await run()).guardedEstimate.toFixed(4),'0.9302');
  for(const change of [d=>{d.workerLimits.containers.memoryBytes=8_000_000_001;},d=>{d.workerLimits=null;},d=>{d.workerLimits={...worker};},
   d=>{d.workerLimits.containers.cpu=2.01;},d=>{d.workerLimits.containers.memoryBytes=7.5;},d=>{d.worker.restartPolicyType='ON_FAILURE';},
   d=>{d.worker.activeDeployments=[{instances:[{status:'RUNNING'}]}];},d=>{d.pending.edges=[{node:{id:serviceId('8')}}];},
-  d=>{d.sourceLimits=effective({vCPUs:80,memoryGB:80});}])await assert.rejects(run(change));
+  // This would pass if the cost of the failed attempt were omitted.
+  d=>{d.sourceLimits=effective({vCPUs:34,memoryGB:34});}])await assert.rejects(run(change));
 });

@@ -84,10 +84,21 @@ test('logical backup verifies readback from its exact snapshot without using any
  assert.ok(requestLifetimeMs('logical')<requestLifetimeMs('prepare'));
 });
 
-test('logical backup applies a source-independent file cap and stops on a failed one-byte conditional duplicate',()=>{
- const capped=run('logical_source_larger_than_cap',{jobMode:'logical'});
+test('logical backup bounds both age framing and block-rounded peak storage before dumping',()=>{
+ const capped=run('logical_large_ceiling',{jobMode:'logical'});
  assert.equal(capped.status,0,capped.stderr);
  assert.equal(capped.trace.filter(step=>step==='encrypted-upload').length,1);
+ assert.match(capped.stdout,/plaintext=4948726256 encrypted=4950000000/);
+ const smaller=run('logical_large_scratch',{jobMode:'logical'});
+ assert.equal(smaller.status,0,smaller.stderr);
+ assert.match(smaller.stdout,/plaintext=3932372992 encrypted=3933398608/);
+ const insufficient=run('logical_large_low',{jobMode:'logical'});
+ assert.equal(insufficient.status,1);
+ assert.ok(insufficient.trace.includes('temporary-cleanup'));
+ for(const step of ['source-snapshot-export','backup','encrypted-upload','report-upload'])assert.ok(!insufficient.trace.includes(step));
+});
+
+test('logical backup stops on a failed one-byte conditional duplicate',()=>{
  const failure=run('logical_conditional_rejected',{jobMode:'logical'});
  assert.equal(failure.status,1);
  assert.equal(failure.trace.filter(step=>step==='encrypted-upload').length,1);

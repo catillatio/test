@@ -154,6 +154,14 @@ function visibilityFixture(responses){
  }}};
 }
 const visibleResponse=()=>({total_count:1,artifacts:[structuredClone(visibilityArtifact)]});
+test('logical receipt visibility enforces the ZIP envelope without limiting full recovery',async()=>{
+ const read=(size,logicalPoint=true)=>waitForRecoveryArtifact(visibilityEnv,{logicalPoint,fetcher:async()=>Response.json({
+  total_count:1,artifacts:[{...visibilityArtifact,size_in_bytes:size,name:logicalPoint?'kingdom-logical-recovery-123-1':visibilityArtifact.name}]})});
+ await read(5_000_000_000);
+ await assert.rejects(read(5_000_000_001));
+ await read(5_000_000_001,false);
+ assert.match(workflow,/compression-level: 0\s+name: kingdom-logical-recovery-/);
+});
 test('exact recovery receipt succeeds without waiting or mutation',async()=>{
  const f=visibilityFixture([visibleResponse()]);assert.equal((await waitForRecoveryArtifact(visibilityEnv,f.options)).id,456);assert.equal(f.requests.length,1);assert.deepEqual(f.waits,[]);
 });

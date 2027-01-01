@@ -2,6 +2,7 @@
 // fallback, reruns a backup, or exposes GitHub responses/credentials in logs.
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
+import {logicalArtifactLimitBytes} from './protocol.mjs';
 
 export async function waitForRecoveryArtifact(env,{fetcher=globalThis.fetch,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,logicalPoint=env.KINGDOM_LOGICAL_POINT_CAPTURE==='true'}={}){
  assert.equal(env.GITHUB_REPOSITORY,'catillatio/test');
@@ -27,6 +28,7 @@ export async function waitForRecoveryArtifact(env,{fetcher=globalThis.fetch,wait
     const artifact=data.artifacts[0];assert.ok(Number.isSafeInteger(artifact.id));assert.equal(String(artifact.id),env.KINGDOM_RECOVERY_ARTIFACT_ID);
     assert.equal(artifact.name,name);assert.equal(artifact.expired,false);
     assert.ok(Number.isSafeInteger(artifact.size_in_bytes)&&artifact.size_in_bytes>0);
+    if(logicalPoint||env.KINGDOM_APPLICATION_ONLY)assert.ok(artifact.size_in_bytes<=logicalArtifactLimitBytes);
     assert.equal(artifact.digest,'sha256:'+digest[1]);
     assert.ok(Number.isSafeInteger(artifact.workflow_run?.id));assert.equal(String(artifact.workflow_run.id),env.GITHUB_RUN_ID);assert.equal(artifact.workflow_run.head_sha,env.GITHUB_SHA);
     assert.ok(now()<deadline);return artifact;
